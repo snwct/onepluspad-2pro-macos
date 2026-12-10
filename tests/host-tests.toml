@@ -603,6 +603,11 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "power-pen-link"
+paths = ["drivers/soc/power/PenLink.h", "drivers/soc/power/ErhaiPower.cpp", "drivers/soc/power/tests/pen_link.cpp"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power drivers/soc/power/tests/pen_link.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "pump-i2c"
 paths = ["drivers/soc/power/pump/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/pump drivers/soc/power/pump/tests/i2c.cpp -o $OUT/t && $OUT/t"

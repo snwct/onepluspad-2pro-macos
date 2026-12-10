@@ -10,6 +10,7 @@
 #include "ChargeModel.h"
 #include "ChargeControls.h"
 #include "PumpLink.h"
+#include "PenLink.h"
 #include "UsbcWake.h"
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
@@ -63,6 +64,15 @@ struct PumpLinkState {
     PumpPower power;
 };
 static PumpLinkState pumpLink;
+// The pen charger driver's side (PenLink.h). Wake callback uses lock-free atomics like pumpLink;
+// bridge state lives under runtime.lock and is driven solely by worker().
+struct PenLinkState {
+    void (*wake)(void *);
+    void *ctx;
+    uint32_t calls;
+    PenHboostBridge bridge;
+};
+static PenLinkState penLink;
 static erhaipower::UsbcWakeSlot usbcWake;
 static erhaipower::UsbcWakeTracker usbcWakeTracker;
 // While a pump session is wanted or closing the battery manager is read this often: the session takes the gauge
@@ -97,6 +107,24 @@ extern "C" bool erhai_power_pump_attach(void (*wake)(void *), void *ctx) {
 extern "C" void erhai_power_pump_detach(void) {
     __atomic_store_n(&pumpLink.wake, nullptr, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&pumpLink.calls, __ATOMIC_SEQ_CST)) IODelay(10);
+}
+static void wakePen() {
+    __atomic_add_fetch(&penLink.calls, 1, __ATOMIC_SEQ_CST);
+    void (*wake)(void *) = __atomic_load_n(&penLink.wake, __ATOMIC_SEQ_CST);
+    void *ctx = __atomic_load_n(&penLink.ctx, __ATOMIC_SEQ_CST);
+    if (wake) wake(ctx);
+    __atomic_sub_fetch(&penLink.calls, 1, __ATOMIC_SEQ_CST);
+}
+extern "C" bool erhai_power_pen_attach(void (*wake)(void *), void *ctx) {
+    if (!wake || __atomic_load_n(&penLink.wake, __ATOMIC_SEQ_CST)) return false;
+    __atomic_store_n(&penLink.ctx, ctx, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&penLink.wake, wake, __ATOMIC_SEQ_CST);
+    return true;
+}
+extern "C" void erhai_power_pen_detach(void) {
+    __atomic_store_n(&penLink.wake, nullptr, __ATOMIC_SEQ_CST);
+    // Drain any in-progress wake callback using the same 10 us spin as erhai_power_pump_detach (ErhaiPower.cpp).
+    while (__atomic_load_n(&penLink.calls, __ATOMIC_SEQ_CST)) IODelay(10);
 }
 extern "C" bool sm8750_usbc_wake_attach(void (*wake)(void *), void *ctx) {
     return usbcWake.attach(wake, ctx);
@@ -144,6 +172,23 @@ extern "C" void erhai_power_pump_power(const PumpPower *power) {
     pumpLink.power = *power;
     IOLockUnlock(lock);
 }
+extern "C" uint32_t erhai_power_pen_hboost_request(uint8_t code) {
+    IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
+    if (!lock) return 0;
+    IOLockLock(lock);
+    const uint32_t seq = penLink.bridge.submit(code);
+    signal();
+    IOLockUnlock(lock);
+    return seq;
+}
+extern "C" void erhai_power_pen_hboost_state(PenHboostState *out) {
+    IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
+    *out = {};
+    if (!lock) return;
+    IOLockLock(lock);
+    *out = penLink.bridge.snapshot();
+    IOLockUnlock(lock);
+}
 static void link(void *, int up) {
     IOLockLock(runtime.lock);
     if (runtime.up != bool(up)) { runtime.up = up; ++runtime.epoch; }
@@ -153,7 +198,8 @@ static void link(void *, int up) {
 static void receive(void *, const uint8_t *bytes, uint32_t size) {
     if (!bytes || size < 12 || size > sizeof(Frame::bytes)) return;
     uint32_t owner = pbat_le32(bytes), generation;
-    if ((owner != PBM_OWNER && owner != SM8750_CONTRACT_OWNER && !(portEvents && owner == USBC_PAN_OWNER)) ||
+    if ((owner != PBM_OWNER && owner != SM8750_CONTRACT_OWNER &&
+         !(portEvents && owner == USBC_PAN_OWNER) && owner != kPenHboostOwner) ||
         sm8750_qrtr_charger_pd(&generation) != pdUp) return;
     IOLockLock(runtime.lock);
     if (runtime.up && runtime.count < slots) {
@@ -217,6 +263,10 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     flag("FirstQueryQueued", false); flag("FirstScalarReply", false);
     runtime.service->removeProperty("LastValidSampleUptimeMS");
     invalidate();
+    IOLockLock(runtime.lock);
+    const bool penChanged = penLink.bridge.onReset(pd, ready);
+    IOLockUnlock(runtime.lock);
+    if (penChanged) wakePen();
 }
 static void field(const char *name, int f, bool isSigned = false) {
     const PbmState &b = session.battery;
@@ -332,8 +382,21 @@ static void sample(uint64_t now) {
     }
 }
 
+static void dispatchPen(const Frame &f) {
+    uint32_t retCode = 0;
+    if (!decodePenHboostResp(f.bytes, f.size, &retCode)) return;
+    IOLockLock(runtime.lock);
+    const bool notify = penLink.bridge.onReply(retCode);
+    IOLockUnlock(runtime.lock);
+    if (notify) wakePen();
+}
+
 static void dispatch(const Frame &f, uint64_t now) {
     if (f.epoch != session.epoch || f.pd != session.pd || !session.ready) return;
+    if (pbat_le32(f.bytes) == kPenHboostOwner) {
+        dispatchPen(f);
+        return;
+    }
     Sm8750ChargeContract &c = session.contract;
     if (pbat_le32(f.bytes) == USBC_PAN_OWNER) {
         if (usbc_pan_receive(&session.port, f.bytes, f.size) == UsbcPanNotified) {
@@ -654,6 +717,24 @@ static void publishPresence() {
     __atomic_store_n(word, UsbcPresence::next(*word, c.status_valid, c.connected), __ATOMIC_RELEASE);
 }
 
+static void pumpPen(bool ready, uint64_t now) {
+    IOLockLock(runtime.lock);
+    const PenHboostBridge::Action act = penLink.bridge.nextAction(ready, now);
+    IOLockUnlock(runtime.lock);
+    bool notify = act.notify;
+    if (act.send) {
+        uint8_t bytes[kPenHboostMsgBytes];
+        encodePenHboostReq(bytes, act.code);
+        const int rc = sm8750_adsp_send(runtime.channel, bytes, sizeof bytes);
+        if (rc) {
+            IOLockLock(runtime.lock);
+            if (penLink.bridge.onSendResult(act.seq, act.code, rc)) notify = true;
+            IOLockUnlock(runtime.lock);
+        }
+    }
+    if (notify) wakePen();
+}
+
 static void worker(void *, wait_result_t) {
     IOLockLock(runtime.lock);
     while (!runtime.registered) IOLockSleep(runtime.lock, &runtime.registered, THREAD_UNINT);
@@ -692,6 +773,7 @@ static void worker(void *, wait_result_t) {
         }
         uint64_t now = uptimeMs();
         if (ready) pump(now);
+        pumpPen(ready, now);
         feedPump(now);
         publishPresence();
         IOLockLock(runtime.lock);
@@ -721,13 +803,15 @@ static void worker(void *, wait_result_t) {
         if (!runtime.count && !runtime.wake) {
             uint64_t deadline;
             unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 1000;
+            const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
+            if (penWait && penWait < delay) delay = penWait;
             const bool pumping = ready && (session.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running);
             // A pump session's refresh comes on time, without DarkWake timer coalescing (timer_call.c).
             if (pumping && session.refresh > now && session.refresh - now < delay)
                 delay = unsigned(session.refresh - now);
             uint64_t sleepStart = uptimeMs();
             clock_interval_to_deadline(delay, kMillisecondScale, &deadline);
-            if (pumping) {
+            if (pumping || penWait) {
                 assert_wait_deadline_with_leeway(reinterpret_cast<event_t>(&runtime.wake), THREAD_UNINT,
                                                  TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
                 IOLockUnlock(runtime.lock);
@@ -795,6 +879,7 @@ static bool start(IOService *service) {
     if (!ch) return false;
     __atomic_store_n(&snapshotLock, runtime.lock, __ATOMIC_RELEASE);
     wakePump();   // a pump that attached before this start hands its report over now
+    wakePen();    // a pen charger that attached before this start reads readiness now
     usbcWake.notify();
     service->registerService();
     return true;
