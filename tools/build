@@ -366,15 +366,21 @@ def input_version():
 
 def power_version():
     board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
-    # [power] includes [power.pump]; the pump driver also reads [usb.host] and checks [thermal] connector names.
+    # [power] includes [power.pump]; the pump driver also reads [usb.host] and checks [thermal] connector names;
+    # the board pen charger driver reads [stylus.charger] and links ErhaiPower.
     inputs = {
         'power': board['power'],
         'usb_host': board['usb']['host'],
         'thermal_connectors': sorted(c['name'] for c in board['thermal']['connectors']),
+        'stylus_charger': board['stylus']['charger'],
     }
     state = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode())
-    power = REPO / 'drivers/soc/power'
-    files = sorted(p for p in power.rglob('*') if p.is_file() and p.suffix in ('.cpp', '.c', '.h', '.json', '.py'))
+    files = []
+    for root in (REPO / 'drivers/soc/power', REPO / 'drivers/board/erhai/pen-charger'):
+        files += sorted(p for p in root.rglob('*')
+                        if p.is_file() and 'tests' not in p.relative_to(root).parts
+                        and p.suffix in ('.cpp', '.c', '.h', '.json', '.py'))
+    files.append(REPO / 'drivers/common/tlmm/Sm8750TlmmIrq.h')
     state.update(audio_tools()['compiler_inputs']('power'))
     for path in files:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
@@ -513,7 +519,7 @@ def _driver_artifacts(output, group, persistent=False):
         'bluetooth': ['Sm8750Bluetooth'],
         'wifi': ['Sm8750Wifi', 'Sm8750WifiEthernet'],
         'audio': ['ErhaiAdsp', 'ErhaiAudio', 'ErhaiAudioOutput'],
-        'power': ['ErhaiPower', 'ErhaiPump'],
+        'power': ['ErhaiPower', 'ErhaiPump', 'ErhaiPenCharger'],
         'keyboard': ['ErhaiKeyboard'],
         'torch': ['Sm8750Torch'],
         'dp': ['Sm8750Dp'],
@@ -597,6 +603,7 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
     if 'power' in missing:
         in_container(output, inputs, image, '/project/drivers/soc/power/compile.py')
         in_container(output, inputs, image, '/project/drivers/soc/power/pump/compile.py')
+        in_container(output, inputs, image, '/project/drivers/board/erhai/pen-charger/compile.py')
 
     for group in missing:
         ver = versions[group]

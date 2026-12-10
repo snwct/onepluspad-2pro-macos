@@ -101,6 +101,17 @@ paths = ["drivers/board/erhai/backlight/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/backlight drivers/board/erhai/backlight/tests/backlight.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "erhai-pen-charger"
+paths = ["drivers/board/erhai/pen-charger/", "drivers/soc/power/PenLink.h", "drivers/soc/power/pump/TimedI2c.h", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/board/erhai/pen-charger/compile.py --header boards/erhai/board.toml "$OUT/ErhaiPenChargerBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" -Idrivers/board/erhai/pen-charger -Idrivers/soc/power -Idrivers/soc/power/pump \
+  drivers/board/erhai/pen-charger/tests/pen_charger.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "ramblock-data-unmap"
 paths = ["drivers/common/ramblock/", "drivers/soc/ufs/RootUnmap.h"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/common/ramblock/tests/data-unmap.cpp -o $OUT/t && $OUT/t"

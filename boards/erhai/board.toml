@@ -327,6 +327,28 @@ input_overcurrent_ua = 4500000
 # The primary pump's io-channel-names, in that order (battery, then USB): [thermal] connector names.
 connectors = ["battery-connector", "usb-connector"]
 
+[stylus.charger]
+# Linux sm8750-erhai.dts &i2c_hub_3 / pen-charger@41 (CPS8601), sm8750.dtsi hub_i2c3_data_clk,
+# and stock OPD2413 DTBO fragment@76/77 (project 24926): 100 kHz I2C at 0x41 on gpio70/71,
+# falling-edge IRQ on gpio172 (bias-pull-up), and four active-high TLMM control lines.
+tlmm = 0x0f100000
+address = 0x41
+i2c_pins = [70, 71]
+irq_gpio = 172
+sleep_gpio = 106
+scan_gpio = 56
+sw_en_gpio = 105
+off_state_gpio = 107
+# Protection thresholds (sm8750-erhai.dts pen-charger@41: oplus,{ocp,ovp,lvp,fod}-threshold).
+ocp_threshold = 500
+ovp_threshold = 12000
+lvp_threshold = 4000
+fod_threshold = 400
+# ADSP PMIC GLINK hboost rail (stock DTBO fragment@76 qcom,hboost_{default,attach}_volt_mv
+# and linux-sm8750 drivers/power/supply/cps8601.c CPS8601_HBOOST_{DEFAULT,ATTACH}_CODE).
+hboost_default_mv = 7000
+hboost_attach_mv = 10000
+
 [thermal]
 # Linux sm8750-erhai.dts pmk8550_vadc channel@747 and channel@74c: the connector NTCs on PMIH0108
 # (SID 7), qcom,adc5-gen4, ratiometric (100 kOhm pull-up), hw-settle-time 200 us and no
