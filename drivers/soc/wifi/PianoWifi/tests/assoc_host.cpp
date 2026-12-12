@@ -153,6 +153,61 @@ static void testRegulatory()
     chanListFallback(list, false);
     CHECK(list.count == 13 && list.radar == 0);
   }
+  {   // regChannel::indoor, regChannelMaxBw() across CN rules, 2.4 GHz bounds, and regBuildChannels()
+    RegDomain cn;
+    cn.seen = true;
+    cn.alpha2[0] = 'C';
+    cn.alpha2[1] = 'N';
+    cn.maxBw24 = 40;
+    cn.maxBw5 = 160;
+    cn.ruleCount = 4;
+    cn.rule[0] = {2402, 2482, 40, 20, 0};
+    cn.rule[1] = {5150, 5250, 80, 23, kRegRuleFlagIndoorOnly};
+    cn.rule[2] = {5250, 5350, 80, 20, kRegRuleFlagRadar};
+    cn.rule[3] = {5725, 5850, 80, 33, 0};
+    RegChannel ch;
+    CHECK(regChannel(cn, 5180, ch) && ch.indoor && !ch.radar && !ch.passive);
+    CHECK(regChannel(cn, 5260, ch) && !ch.indoor && ch.radar && ch.passive);
+    CHECK(regChannel(cn, 5745, ch) && !ch.indoor && !ch.radar && !ch.passive);
+    CHECK(regChannelMaxBw(cn, 5180) == 80 && regChannelMaxBw(cn, 5240) == 80);
+    CHECK(regChannelMaxBw(cn, 5260) == 80 && regChannelMaxBw(cn, 5320) == 80);
+    CHECK(regChannelMaxBw(cn, 5745) == 80 && regChannelMaxBw(cn, 5805) == 80);
+    CHECK(regChannelMaxBw(cn, 5825) == 20);   // ch 165 has no 40/80 MHz block
+    CHECK(regChannelMaxBw(cn, 5500) == 0);    // disallowed in CN
+    CHECK(regChannelMaxBw(cn, 2412) == 40 && regChannelMaxBw(cn, 2437) == 40 && regChannelMaxBw(cn, 2472) == 40);
+    // 2.4 GHz domain restricted to 20 MHz, dropped rules, and CCK-only rules fall back to 20 MHz.
+    RegDomain narrow24 = cn;
+    narrow24.maxBw24 = 20;
+    CHECK(regChannelMaxBw(narrow24, 2412) == 20 && regChannelMaxBw(narrow24, 2437) == 20);
+    RegDomain dropped = cn;
+    dropped.rulesDropped = 1;
+    CHECK(regChannelMaxBw(dropped, 5180) == 20 && regChannelMaxBw(dropped, 2437) == 20);
+    RegDomain noOfdm = cn;
+    noOfdm.rule[0].flags = kRegRuleFlagNoOfdm;
+    CHECK(regChannelMaxBw(noOfdm, 2437) == 20);
+    // Built snapshot carries exact CN allowed channels, flags, and bonded widths.
+    struct piano_wifi_reg_channels snap = {};
+    regBuildChannels(cn, snap);
+    CHECK(snap.version == PIANO_WIFI_REG_CHANNELS_VERSION && snap.count == 13 + 4 + 4 + 5);
+    bool saw36 = false, saw52 = false, saw165 = false;
+    for (uint32_t i = 0; i < snap.count; ++i) {
+      if (snap.channels[i].frequency == 5180) {
+        saw36 = (snap.channels[i].flags == PIANO_WIFI_REG_CHAN_INDOOR && snap.channels[i].max_bw_mhz == 80);
+      } else if (snap.channels[i].frequency == 5260) {
+        saw52 = (snap.channels[i].flags == (PIANO_WIFI_REG_CHAN_RADAR | PIANO_WIFI_REG_CHAN_PASSIVE) &&
+                 snap.channels[i].max_bw_mhz == 80);
+      } else if (snap.channels[i].frequency == 5825) {
+        saw165 = (snap.channels[i].flags == 0 && snap.channels[i].max_bw_mhz == 20);
+      }
+    }
+    CHECK(saw36 && saw52 && saw165);
+    // A rule with kRegRuleFlagNo20Mhz is rejected by regChannel() just like regBondedBand().
+    RegEvent no20({}, {{5170, 5250, 20, 20, kRegRuleFlagNo20Mhz}}, true);
+    RegDomain regNo20;
+    CHECK(regParse(regNo20, no20.payload(), no20.payloadLength(), true));
+    RegChannel blocked;
+    CHECK(!regChannel(regNo20, 5180, blocked));
+  }
 }
 
 static void testChanListCommand()

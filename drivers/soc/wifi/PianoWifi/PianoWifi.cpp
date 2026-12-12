@@ -2964,6 +2964,8 @@ void linkTeardown()
 // that moves with every change of it. Only the radio's thread writes it; PianoWifi80211 reads it (piano_wifi_country).
 volatile uint32_t gCountryNow;
 uint32_t gRegPublished;   // the accepted regulatory events (Link::regAccepted) the published domain covers
+IOLock *gProfileLock;
+struct piano_wifi_reg_channels gRegChannels;   // guarded by gProfileLock; updated before gCountryNow
 // A change of the front end's (SET 51): its serial (31:16) and country (15:0), posted by piano_wifi_set_country; the answer: the
 // serial (31:16) and the result (15:0, 0 or an errno). The radio's thread takes a request (gCountryTaken) and runs it on the
 // link (gCountryServing, 0 when none).
@@ -2993,6 +2995,16 @@ void publishRegDomain(IOService *owner, unsigned level)
          (reg.rule[i].flags & kRegRuleFlagDisabled) ? " disabled" : "", (reg.rule[i].flags & kRegRuleFlagNoIr) ? " passive" : "",
          (reg.rule[i].flags & kRegRuleFlagRadar) ? " radar" : "");
   owner->setProperty("piano-wifi-regulatory-country", reg.alpha2);
+  // Publish regulatory channels under gProfileLock before updating gCountryNow so readers observing the new country
+  // generation already see the matching channel table.
+  struct piano_wifi_reg_channels snapshot = {};
+  regBuildChannels(reg, snapshot);
+  if (gProfileLock) {
+    IOLockLock(gProfileLock);
+    snapshot.generation = gRegChannels.generation + 1;
+    gRegChannels = snapshot;
+    IOLockUnlock(gProfileLock);
+  }
   const uint32_t chars = uint32_t(uint8_t(reg.alpha2[0])) << 8 | uint8_t(reg.alpha2[1]);
   const uint32_t was = __atomic_load_n(&gCountryNow, __ATOMIC_ACQUIRE);
   if ((was & 0xffffu) != chars) __atomic_store_n(&gCountryNow, ((((was >> 16) + 1) & 0xffffu) << 16) | chars, __ATOMIC_RELEASE);
@@ -3355,7 +3367,6 @@ void parkRadio()
 // machdep.piano_wifi_join: written once by root (the LaunchDaemon com.unixnu.piano-wifi-join, from the root-only file
 // /private/var/db/piano-wifi/profile) with a struct piano_wifi_profile; read by anyone as a status line of lengths only. No byte
 // of the name, the addresses or the passphrase is ever logged or returned; the profile is wiped when the radio stops.
-IOLock *gProfileLock;
 piano_wifi_profile gProfile;
 uint32_t gProfileGeneration;   // under gProfileLock
 bool gProfileSet;
@@ -4402,6 +4413,20 @@ extern "C" int piano_wifi_country(char *alpha2, uint32_t *generation)
   alpha2[1] = char(now);
   alpha2[2] = 0;
   if (generation) *generation = now >> 16;
+  return 0;
+}
+
+extern "C" int piano_wifi_reg_channels(struct piano_wifi_reg_channels *out)
+{
+  if (!out) return EINVAL;
+  bzero(out, sizeof *out);
+  out->version = PIANO_WIFI_REG_CHANNELS_VERSION;
+  if (!gProfileLock) return ENOENT;
+  IOLockLock(gProfileLock);
+  const struct piano_wifi_reg_channels copy = gRegChannels;
+  IOLockUnlock(gProfileLock);
+  if (!copy.count) return ENOENT;
+  *out = copy;
   return 0;
 }
 

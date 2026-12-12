@@ -73,6 +73,7 @@ struct Rig {
   State st;
   std::vector<uint8_t> scratch = std::vector<uint8_t>(kScratchBytes);
   Req rq{};
+  const struct piano_wifi_reg_channels *reg = nullptr;
   Answer ask(bool set, int32_t type, uint32_t length, bool buffer = true)
   {
     std::memset(&rq, 0, sizeof rq);
@@ -80,7 +81,7 @@ struct Rig {
     rq.type = type;
     rq.length = length;
     rq.data = buffer ? User::kBase : 0;
-    return handle(st, kId, set, rq, io, scratch.data());
+    return handle(st, kId, set, rq, io, scratch.data(), reg);
   }
   uint32_t u32(uint32_t at) const
   {
@@ -587,9 +588,62 @@ int main()
     r.user.mem.resize(kChannelsInfoBytes + 64, 0xa5);
     a = r.ask(false, kChannelsInfo, kChannelsInfoBytes);
     CHECK(a.error == 0 && a.wrote == kChannelsInfoBytes && r.u32(kChannelsInfoCountAt) == 22);
-    CHECK(r.at(kChannelsInfoChannelAt)[0] == 1 && r.at(kChannelsInfoChannelAt + 21 * kChannelsInfoStride)[0] == 165);
+    // Default CHANNELS_INFO writes channels contiguously at unit stride without touching Indoor/DFS/Passive/40/80 arrays.
+    CHECK(r.at(kChannelsInfoChannelAt)[0] == 1 && r.at(kChannelsInfoChannelAt)[1] == 2 &&
+          r.at(kChannelsInfoChannelAt)[13] == 36 && r.at(kChannelsInfoChannelAt)[21] == 165);
+    CHECK(r.at(kChannelsInfoIndoorAt)[0] == 0 && r.at(kChannelsInfoDfsAt)[0] == 0 &&
+          r.at(kChannelsInfoPassiveAt)[0] == 0 && r.at(kChannelsInfo40At)[0] == 0 && r.at(kChannelsInfo80At)[0] == 0);
     CHECK(r.u32(kChannelsInfoBitmapAt) == (kChan20MHz | kChan2GHz | kChanActive));
     CHECK(r.u32(kChannelsInfoBitmapAt + 13 * sizeof(uint32_t)) == (kChan20MHz | kChan5GHz | kChanActive));
+    // Regulatory-backed CHANNELS_INFO and GET 27/254: CN domain (indoor 36-48, DFS/passive 52-64, 80 MHz, ch 165 20 MHz).
+    {
+      struct piano_wifi_reg_channels cn = {};
+      cn.version = PIANO_WIFI_REG_CHANNELS_VERSION;
+      cn.generation = 1;
+      cn.count = 4;
+      cn.channels[0] = {2412, 0, 40};
+      cn.channels[1] = {5180, PIANO_WIFI_REG_CHAN_INDOOR, 80};
+      cn.channels[2] = {5260, PIANO_WIFI_REG_CHAN_RADAR | PIANO_WIFI_REG_CHAN_PASSIVE, 80};
+      cn.channels[3] = {5825, 0, 20};
+      r.reg = &cn;
+      a = r.ask(false, kChannelsInfo, kChannelsInfoBytes);
+      CHECK(a.error == 0 && a.wrote == kChannelsInfoBytes && r.u32(kChannelsInfoCountAt) == 4);
+      CHECK(r.at(kChannelsInfoChannelAt)[0] == 1 && r.at(kChannelsInfoChannelAt)[1] == 36 &&
+            r.at(kChannelsInfoChannelAt)[2] == 52 && r.at(kChannelsInfoChannelAt)[3] == 165);
+      CHECK(r.at(kChannelsInfoIndoorAt)[0] == 0 && r.at(kChannelsInfoIndoorAt)[1] == 1 &&
+            r.at(kChannelsInfoIndoorAt)[2] == 0 && r.at(kChannelsInfoIndoorAt)[3] == 0);
+      CHECK(r.at(kChannelsInfoDfsAt)[1] == 0 && r.at(kChannelsInfoDfsAt)[2] == 1 && r.at(kChannelsInfoDfsAt)[3] == 0);
+      CHECK(r.at(kChannelsInfoPassiveAt)[1] == 0 && r.at(kChannelsInfoPassiveAt)[2] == 1);
+      CHECK(r.at(kChannelsInfo40At)[0] == 1 && r.at(kChannelsInfo40At)[1] == 1 && r.at(kChannelsInfo40At)[2] == 1 &&
+            r.at(kChannelsInfo40At)[3] == 0);
+      CHECK(r.at(kChannelsInfo80At)[0] == 0 && r.at(kChannelsInfo80At)[1] == 1 && r.at(kChannelsInfo80At)[2] == 1 &&
+            r.at(kChannelsInfo80At)[3] == 0);
+      CHECK(r.u32(kChannelsInfoBitmapAt + 0 * sizeof(uint32_t)) == (kChan20MHz | kChan2GHz | kChanActive));
+      CHECK(r.u32(kChannelsInfoBitmapAt + 1 * sizeof(uint32_t)) == (kChan20MHz | kChan5GHz | kChanActive));
+      CHECK(r.u32(kChannelsInfoBitmapAt + 2 * sizeof(uint32_t)) == (kChan20MHz | kChan5GHz));
+      CHECK(r.u32(kChannelsInfoBitmapAt + 3 * sizeof(uint32_t)) == (kChan20MHz | kChan5GHz | kChanActive));
+      for (int32_t reqType : {int32_t(kSupportedChannels), int32_t(kHwSupportedChannels)}) {
+        Answer listA = r.ask(false, reqType, sizeof(ChannelList));
+        CHECK(listA.error == 0 && r.u32(4) == 4);
+        CHECK(r.u32(8 + 0 * 12 + 4) == 1 && r.u32(8 + 0 * 12 + 8) == (kChan20MHz | kChan2GHz | kChanActive));
+        CHECK(r.u32(8 + 1 * 12 + 4) == 36 && r.u32(8 + 1 * 12 + 8) == (kChan20MHz | kChan5GHz | kChanActive));
+        CHECK(r.u32(8 + 2 * 12 + 4) == 52 && r.u32(8 + 2 * 12 + 8) == (kChan20MHz | kChan5GHz));
+        CHECK(r.u32(8 + 3 * 12 + 4) == 165 && r.u32(8 + 3 * 12 + 8) == (kChan20MHz | kChan5GHz | kChanActive));
+      }
+      // US-style 11-channel 2.4 GHz domain: index 11 is 5 GHz ch 36 and must carry kChan5GHz, not kChan2GHz.
+      struct piano_wifi_reg_channels us = {};
+      us.version = PIANO_WIFI_REG_CHANNELS_VERSION;
+      us.generation = 2;
+      for (uint32_t i = 0; i < 11; ++i) us.channels[us.count++] = {uint16_t(2412 + i * 5), 0, 40};
+      us.channels[us.count++] = {5180, 0, 80};
+      r.reg = &us;
+      a = r.ask(false, kChannelsInfo, kChannelsInfoBytes);
+      CHECK(a.error == 0 && r.u32(kChannelsInfoCountAt) == 12);
+      CHECK(r.at(kChannelsInfoChannelAt)[10] == 11 && r.at(kChannelsInfoChannelAt)[11] == 36);
+      CHECK(r.u32(kChannelsInfoBitmapAt + 10 * sizeof(uint32_t)) == (kChan20MHz | kChan2GHz | kChanActive));
+      CHECK(r.u32(kChannelsInfoBitmapAt + 11 * sizeof(uint32_t)) == (kChan20MHz | kChan5GHz | kChanActive));
+      r.reg = nullptr;
+    }
     r.st.gaps = kGapCountryCode;
     CHECK(r.ask(false, kChannelsInfo, kChannelsInfoBytes).error == kErrUnsupported);
     r.st.gaps = kGapChannelsInfo;

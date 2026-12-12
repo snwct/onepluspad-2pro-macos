@@ -666,6 +666,10 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
   const int32_t type = rq.type, value = rq.value;
   const uint32_t length = rq.length;
   if (type == kCountryCode) refreshRegulatoryCountry();
+  struct piano_wifi_reg_channels regChannels = {};
+  const bool wantRegChannels =
+      !set && (type == kChannelsInfo || type == kSupportedChannels || type == kHwSupportedChannels);
+  const bool haveRegChannels = wantRegChannels && piano_wifi_reg_channels(&regChannels) == 0 && regChannels.count > 0;
   const UserIo plain = {nullptr, &PianoWifi80211::userIn, &PianoWifi80211::userOut};
   const UserIo &io = ioOverride ? *ioOverride : plain;
   // F6 (review 2026-11-14): the request carries the interface's name; one naming another interface is refused, even though the
@@ -691,7 +695,7 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
   uint64_t nowNs = 0;
   absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
   fState->nowNs = nowNs;
-  Answer a = handle(*fState, kIdentity, set, rq, io, fScratch);
+  Answer a = handle(*fState, kIdentity, set, rq, io, fScratch, haveRegChannels ? &regChannels : nullptr);
   const uint32_t generation = fState->association.generation, result = fState->association.result;
   const bool traceJoin = !set && type == kAssociateResult && !a.error && generation &&
                          (generation != fPolledGeneration || result != fPolledResult);
@@ -1374,12 +1378,13 @@ void PianoWifi80211::countryChanged(bool force)
   uint32_t generation = 0;
   if (piano_wifi_country(text, &generation)) return;
   IOLockLock(fLock);
+  const bool changed = !fCountryPostedValid || generation != fCountryPosted;
   const bool post = (force || fCountryPostedValid) && generation != fCountryPosted;
   fCountryPosted = generation;
   fCountryPostedValid = true;
   IOLockUnlock(fLock);
+  if (changed) refreshRegulatoryCountry();
   if (!post) return;
-  refreshRegulatoryCountry();
   postEvent(pianowifi::a80211::kEvCountryCodeChanged);
   note80211("%s: PianoWifiCountryV1 the regulatory domain is %s's now: COUNTRY_CODE_CHANGED posted", fIfName, text);
 }

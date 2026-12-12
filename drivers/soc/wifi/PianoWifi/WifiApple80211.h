@@ -341,8 +341,8 @@ struct ChannelList {
 static_assert(sizeof(ChannelList) == 8 + 12 * kChannelsMax, "channel list");
 
 // IO80211's CHANNELS_INFO reply is an out-of-line 0x2720-byte record on 27.3.
-// The parser consumes a 16-bit count at +0x0c, six byte arrays at the offsets
-// below (one 0x190-byte slot per channel), and one 32-bit bitmap array at +0x12d0.
+// The parser consumes a 16-bit count at +0x0c, six consecutive 400-byte (0x190)
+// 1-byte-per-channel arrays at unit stride, and one 32-bit bitmap array at +0x12d0.
 constexpr uint32_t kChannelsInfoBytes = 0x2720;
 constexpr uint32_t kChannelsInfoCountAt = 0x0c;
 constexpr uint32_t kChannelsInfoChannelAt = 0x32e;
@@ -352,7 +352,9 @@ constexpr uint32_t kChannelsInfoPassiveAt = 0x7de;
 constexpr uint32_t kChannelsInfo40At = 0x96e;
 constexpr uint32_t kChannelsInfo80At = 0xafe;
 constexpr uint32_t kChannelsInfoBitmapAt = 0x12d0;
-constexpr uint32_t kChannelsInfoStride = 0x190;
+constexpr uint32_t kChannelsInfoMax = 0x190;
+static_assert(PIANO_WIFI_REG_CHANNELS_MAX <= kChannelsMax && PIANO_WIFI_REG_CHANNELS_MAX <= kChannelsInfoMax,
+              "regulatory channel snapshot fits Apple80211 channel tables");
 
 constexpr uint16_t kChannelFreqs[] = {2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
                                       5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825};
@@ -970,33 +972,55 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
 }
 }  // namespace detail
 
-// The channels this station scans (level 6's list: WifiLink.h, 2.4 GHz 1-13 and the 5 GHz non-radar ones).
-inline uint32_t fillChannelList(ChannelList &out)
+// Supported channels from the firmware's active regulatory domain, falling back to the 22 default 20 MHz channels before
+// the first regulatory event arrives. Each entry carries 20 MHz band flags and kChanActive when not passive.
+inline uint32_t fillChannelList(ChannelList &out, const struct piano_wifi_reg_channels *regulatory = nullptr)
 {
   detail::zero(reinterpret_cast<uint8_t *>(&out), sizeof out);
   out.version = 1;
-  for (uint16_t f : kChannelFreqs) {
-    fillChannel(out.list[out.count], f, 0);
-    out.list[out.count].flags |= kChanActive;
-    ++out.count;
+  const bool haveReg = regulatory && regulatory->count > 0;
+  const uint32_t limit = haveReg ? (regulatory->count <= PIANO_WIFI_REG_CHANNELS_MAX ? regulatory->count
+                                                                                      : PIANO_WIFI_REG_CHANNELS_MAX)
+                                 : kChannelCount;
+  out.count = limit <= kChannelsMax ? limit : kChannelsMax;
+  for (uint32_t i = 0; i < out.count; ++i) {
+    const uint32_t freq = haveReg ? regulatory->channels[i].frequency : kChannelFreqs[i];
+    fillChannel(out.list[i], freq, 0);
+    if (!haveReg || !(regulatory->channels[i].flags & PIANO_WIFI_REG_CHAN_PASSIVE)) out.list[i].flags |= kChanActive;
   }
   return 8 + 12 * out.count;
 }
 
-// The 27.3 CHANNELS_INFO parser reads only the prefix selected by count. Keep
-// every reserved byte zero and advertise the same 22 active 20-MHz channels as
-// the supported-channel answer; no DFS/passive/wide-channel facts are claimed.
-inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity)
+// The 27.3 CHANNELS_INFO parser reads only the prefix selected by count, indexing each 0x190-byte attribute array at unit
+// stride. The channel bitmap carries the same 20 MHz band/active flags as GET 27/254.
+inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity, const struct piano_wifi_reg_channels *regulatory = nullptr)
 {
   if (!out || capacity < kChannelsInfoBytes) return 0;
   detail::zero(out, kChannelsInfoBytes);
-  const uint16_t count = uint16_t(kChannelCount);
+  const bool haveReg = regulatory && regulatory->count > 0;
+  const uint32_t rawCount = haveReg ? (regulatory->count <= PIANO_WIFI_REG_CHANNELS_MAX ? regulatory->count
+                                                                                        : PIANO_WIFI_REG_CHANNELS_MAX)
+                                    : kChannelCount;
+  const uint16_t count = uint16_t(rawCount <= kChannelsInfoMax ? rawCount : kChannelsInfoMax);
   out[kChannelsInfoCountAt] = uint8_t(count);
   out[kChannelsInfoCountAt + 1] = uint8_t(count >> 8);
-  for (uint32_t i = 0; i < kChannelCount; ++i) {
-    const uint8_t channel = uint8_t(channelOfFreq(kChannelFreqs[i]));
-    out[kChannelsInfoChannelAt + i * kChannelsInfoStride] = channel;
-    const uint32_t bitmap = i < 13 ? (kChan20MHz | kChan2GHz | kChanActive) : (kChan20MHz | kChan5GHz | kChanActive);
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t freq = haveReg ? regulatory->channels[i].frequency : kChannelFreqs[i];
+    Channel ch;
+    fillChannel(ch, freq, 0);
+    uint32_t bitmap = ch.flags;
+    out[kChannelsInfoChannelAt + i] = uint8_t(ch.channel);
+    if (haveReg) {
+      const struct piano_wifi_reg_channel &rc = regulatory->channels[i];
+      if (!(rc.flags & PIANO_WIFI_REG_CHAN_PASSIVE)) bitmap |= kChanActive;
+      out[kChannelsInfoIndoorAt + i] = (rc.flags & PIANO_WIFI_REG_CHAN_INDOOR) ? 1 : 0;
+      out[kChannelsInfoDfsAt + i] = (rc.flags & PIANO_WIFI_REG_CHAN_RADAR) ? 1 : 0;
+      out[kChannelsInfoPassiveAt + i] = (rc.flags & PIANO_WIFI_REG_CHAN_PASSIVE) ? 1 : 0;
+      out[kChannelsInfo40At + i] = rc.max_bw_mhz >= 40 ? 1 : 0;
+      out[kChannelsInfo80At + i] = rc.max_bw_mhz >= 80 ? 1 : 0;
+    } else {
+      bitmap |= kChanActive;
+    }
     for (unsigned byte = 0; byte < sizeof bitmap; ++byte)
       out[kChannelsInfoBitmapAt + i * sizeof(uint32_t) + byte] = uint8_t(bitmap >> (8 * byte));
   }
@@ -1004,7 +1028,8 @@ inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity)
 }
 
 // One request. `scratch` holds kScratchBytes. The kext refreshes s.scan first for a SCAN_REQ / SCAN_REQ_MULTIPLE set.
-inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const UserIo &io, uint8_t *scratch)
+inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const UserIo &io, uint8_t *scratch,
+                     const struct piano_wifi_reg_channels *regulatory = nullptr)
 {
   using namespace detail;
   Answer a;
@@ -1254,12 +1279,12 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       a.error = kErrUnsupported;
       return a;
     }
-    a.error = copyOut(rq, io, scratch, fillChannelsInfo(scratch, kScratchBytes), a);
+    a.error = copyOut(rq, io, scratch, fillChannelsInfo(scratch, kScratchBytes, regulatory), a);
     return a;
   case kSupportedChannels:
   case kHwSupportedChannels: {
     ChannelList *l = reinterpret_cast<ChannelList *>(scratch);
-    const uint32_t n = fillChannelList(*l);
+    const uint32_t n = fillChannelList(*l, regulatory);
     a.error = copyOut(rq, io, l, n, a);
     return a;
   }
