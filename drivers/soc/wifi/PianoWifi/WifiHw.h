@@ -1033,12 +1033,16 @@ constexpr uint32_t kStaListenInterval = kAssocListenInterval;   // what the asso
 //   WBM2SW3 (released receive buffers: the receive error ring of this chip's host; WBM2SW1 is never programmed, as that host does)
 //   REO2SW1 (received MSDUs, reordered), REO2SW0 (the reorder unit's exceptions, fragments and BARs), 8-word entries
 //   WBM idle link (host -> WBM: the link descriptors REO and the receive DMA build their lists from), 2-word entries
+//   SW2WBM0 (host -> WBM: returns owned REO exception MSDU link descriptors to the idle list), 8-word entries
+//   Linux ath12k: wifi7/hal_wcn7850.c:205, hal_qcc2072.c:40, wifi7/hal.h:39 (wbm_sw_release_ring_base_lsb = 0x37c),
+//   hal.h:986-990,1013-1017,1266-1267, wifi7/hal_rx.c:535-546.
 constexpr uint32_t kDpTcl1R0 = kUnitTcl + 0x918, kDpTcl1R2 = kUnitTcl + 0x2000;
 constexpr uint32_t kDpWbm2Sw0R0 = kUnitWbm + 0xe08, kDpWbm2Sw0R2 = kUnitWbm + 0x30c8;
 constexpr uint32_t kDpWbm2SwR0Stride = 0xe80 - 0xe08, kDpWbm2SwR2Stride = 8;
 constexpr uint32_t kDpReo2Sw1R0 = kUnitReo + 0x500, kDpReo2Sw1R2 = kUnitReo + 0x3048;
 constexpr uint32_t kDpReo2Sw0R0 = kUnitReo + 0x8c0, kDpReo2Sw0R2 = kUnitReo + 0x3088;
 constexpr uint32_t kDpIdleLinkR0 = kUnitWbm + 0xd3c, kDpIdleLinkR2 = kUnitWbm + 0x30b8;
+constexpr uint32_t kDpSw2Wbm0R0 = kUnitWbm + 0x37c, kDpSw2Wbm0R2 = kUnitWbm + kWbmSwReleaseHp;
 constexpr uint32_t kDpRingIdReo2Sw0 = 0, kDpRingIdReo2Sw1 = 1, kDpRingIdWbm2Sw0 = 128;
 constexpr uint32_t kDpTclEntryWords = 8, kDpWbmEntryWords = 8, kDpReoEntryWords = 8, kDpIdleEntryWords = 2;
 constexpr uint32_t kRingMiscNoRingId = 1u << 0;
@@ -1073,7 +1077,10 @@ constexpr uint32_t kDpTclMetaVdevType = 1, kDpTclMetaVdevShift = 3, kDpTclMetaPd
 // TQM's reason (18:13 for a transmit completion: 0 acknowledged), the REO's push reason (25:24) and error (30:26).
 // A transmit completion on WBM2SW0 has the same first words (the buffer's address info, as no cookie conversion runs) and the
 // TQM's reason in 16:13 of info0.
-constexpr uint32_t kDpRelSrcMask = 0x7, kDpRelSrcTqm = 0, kDpRelSrcRxdma = 1, kDpRelSrcReo = 2, kDpRelSrcFw = 3;
+constexpr uint32_t kDpRelSrcMask = 0x7, kDpRelSrcTqm = 0, kDpRelSrcRxdma = 1, kDpRelSrcReo = 2, kDpRelSrcFw = 3,
+                   kDpRelSrcSw = 4;
+constexpr uint32_t kDpRelBmActShift = 3, kDpRelBmActPutInIdle = 0;
+constexpr uint32_t kDpRelDescTypeShift = 6, kDpRelDescTypeMsduLink = 1;
 constexpr uint32_t kDpTqmReasonShift = 13, kDpTqmReasonMask = 0xf;
 // Cookie conversion (the hardware turning a cookie into a host address through tables in the chip's memory): this host does
 // not set it up, so the release and destination entries keep the address and cookie the host wrote. Its two enables are read

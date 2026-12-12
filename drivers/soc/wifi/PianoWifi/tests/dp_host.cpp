@@ -105,6 +105,7 @@ int main()
   CHECK(kRxRefillEntries == 8192 && kRxMacBufEntries == 4096 && kRxErrDstEntries == 1024);
   CHECK(kDpTclEntries == 512 && kDpTxCompEntries == 1024 && kDpReoEntries == 2048);
   CHECK(kDpReoExcEntries == 128 && kDpRelEntries == 16384 && kDpIdleEntries == 32768 && kDpTxBuffers == 1023);
+  CHECK(kDpLinkReturnEntries == 64 && dp.linkReturn.entries == 64 && dp.linkReturn.words == 8);
   CHECK(httUsed == 17264640u && arena.used == 27260928u && arena.used < kDmaWindowBytesL5);
   CHECK(dp.planned && dp.linkDescs == kDpIdleEntries - 1);
   CHECK((dp.linkBus & 127) == 0);
@@ -140,9 +141,19 @@ int main()
   CHECK(written(chip, kDpWbm2Sw0R2 + 3 * 8) && written(chip, kDpWbm2Sw0R2 + 3 * 8 + 4));
   // every ring's pointers in host memory are distinct
   const volatile uint32_t *ptrs[] = {dp.tcl.theirs, dp.txComp.theirs, dp.reo.theirs, dp.reoExc.theirs, dp.rel3.theirs,
-                                     dp.idle.theirs};
-  for (unsigned i = 0; i < 6; ++i)
-    for (unsigned k = i + 1; k < 6; ++k) CHECK(ptrs[i] != ptrs[k]);
+                                     dp.idle.theirs, dp.linkReturn.theirs};
+  for (unsigned i = 0; i < 7; ++i)
+    for (unsigned k = i + 1; k < 7; ++k) CHECK(ptrs[i] != ptrs[k]);
+  // SW2WBM0 link-descriptor return ring: source ring, 8-word entries, tail pointer address programmed
+  CHECK(kDpSw2Wbm0R0 == 0x00a3437cu && kDpSw2Wbm0R2 == 0x00a37010u);
+  CHECK(chip.regs[kDpSw2Wbm0R0] == uint32_t(dp.linkReturn.bus));
+  CHECK(chip.regs[kDpSw2Wbm0R0 + kRingBaseMsb] ==
+        (uint32_t(dp.linkReturn.bus >> 32) | (kDpLinkReturnEntries * 8) << kRingBaseMsbSizeShift));
+  CHECK(chip.regs[kDpSw2Wbm0R0 + kRingId] == 8);
+  CHECK(chip.regs[kDpSw2Wbm0R0 + kSrcRingTpAddrLo] == uint32_t(dp.linkReturn.theirsBus));
+  CHECK(chip.regs[kDpSw2Wbm0R0 + kSrcRingTpAddrHi] == uint32_t(dp.linkReturn.theirsBus >> 32));
+  CHECK(chip.regs[kDpSw2Wbm0R0 + kRingMisc] == (kRingMiscEnable | kRingMiscLoopCountDisable));
+  CHECK(chip.regs[kDpSw2Wbm0R2] == 0);
   // the idle link ring: no ring identifier check, no tail address, every link descriptor in it, its head after the last one
   CHECK(chip.regs[kDpIdleLinkR0 + kRingBaseMsb] == (uint32_t(dp.idle.bus >> 32) | (kDpIdleEntries * 2) << kRingBaseMsbSizeShift));
   CHECK(chip.regs[kDpIdleLinkR0 + kRingMisc] == (kRingMiscEnable | kRingMiscLoopCountDisable | kRingMiscNoRingId));
@@ -357,11 +368,64 @@ int main()
     put32(g, uint32_t(rx.refillBus[33]));
     put32(g + 4, (uint32_t(rx.refillBus[33] >> 32) & 0xffu) | kDpRbmSw1 << 8 | 33u << 12);
     put32(g + 28, 0);
-    *dp.reoExc.theirs = 4 * dp.reoExc.words;
+    uint8_t *badRbm = dp.reoExc.va + 4 * dp.reoExc.words * 4;   // matching address/cookie but wrong RBM: treated as foreign
+    put32(badRbm, uint32_t(bus));
+    put32(badRbm + 4, (uint32_t(bus >> 32) & 0xffu) | kDpRbmSw1 << 8 | index << 12);
+    put32(badRbm + 28, kDpReoBufTypeLinkDesc);
+    std::memset(dp.linkReturn.va, 0xff, dp.linkReturn.words * 4);
+    *dp.reoExc.theirs = 5 * dp.reoExc.words;
     const uint32_t posted = rx.refillPosted;
-    CHECK(dpPoll(dp, io, deliver) == 3);
-    CHECK(dp.st.excEntries == 4 && dp.st.excLinks == 1 && dp.st.excLinkForeign == 1);
+    CHECK(dpPoll(dp, io, deliver) == 4);
+    CHECK(dp.st.excEntries == 5 && dp.st.excLinks == 1 && dp.st.excLinkForeign == 2);
+    CHECK(dp.st.excLinksReturned == 1 && dp.st.excLinkReturnFull == 0);
     CHECK(dp.st.excBufRecycled == 3 && rx.refillPosted == posted + 3);
+    CHECK(dp.linkReturn.ours == 1 && chip.regs[kDpSw2Wbm0R2] == 8);
+    CHECK(get32(dp.linkReturn.va + 0) == uint32_t(bus));
+    CHECK(get32(dp.linkReturn.va + 4) == ((uint32_t(bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | index << 12));
+    CHECK(get32(dp.linkReturn.va + 8) == 0x44u);
+    for (uint32_t w = 3; w < dp.linkReturn.words; ++w) CHECK(get32(dp.linkReturn.va + w * 4) == 0);
+
+    // SW2WBM0 full-ring backpressure: leave the owned exception unconsumed without spinning dpTrafficPending, then drain once
+    // WBM advances the tail.
+    const uint32_t index2 = 8;
+    uint8_t *link2 = dp.linkVa + index2 * kDpLinkDescBytes;
+    std::memset(link2, 0, kDpLinkDescBytes);
+    uint8_t *info2 = link2 + kDpLinkMsduAt;
+    put32(info2, uint32_t(rx.refillBus[34]));
+    put32(info2 + 4, (uint32_t(rx.refillBus[34] >> 32) & 0xffu) | kDpRbmSw1 << 8 | 34u << 12);
+    const uint64_t bus2 = dp.linkBus + index2 * kDpLinkDescBytes;
+    uint8_t *h = dp.reoExc.va + 5 * dp.reoExc.words * 4;
+    put32(h, uint32_t(bus2));
+    put32(h + 4, (uint32_t(bus2 >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | index2 << 12);
+    put32(h + 28, kDpReoBufTypeLinkDesc | 3u << kDpReoPushShift | 9u << kDpReoErrShift);
+    dp.linkReturn.ours = dp.linkReturn.entries - 1;
+    *dp.linkReturn.theirs = 0;
+    uint8_t *slotLast = dp.linkReturn.va + dp.linkReturn.ours * dp.linkReturn.words * 4;
+    std::memset(slotLast, 0xff, dp.linkReturn.words * 4);
+    *dp.reoExc.theirs = 6 * dp.reoExc.words;
+    const uint32_t postedFull = rx.refillPosted;
+    const uint32_t excEntriesBefore = dp.st.excEntries;
+    CHECK(!dpTrafficPending(dp));
+    CHECK(dpPoll(dp, io, deliver) == 0);
+    CHECK(dp.reoExc.ours == 5 && dp.st.excEntries == excEntriesBefore && dp.st.excLinkReturnFull == 1);
+    CHECK(dp.st.excLinksReturned == 1 && rx.refillPosted == postedFull);
+    // Non-link exceptions stay actionable in dpTrafficPending even when SW2WBM0 is full.
+    put32(h + 28, 0);
+    CHECK(dpTrafficPending(dp));
+    put32(h + 28, kDpReoBufTypeLinkDesc | 3u << kDpReoPushShift | 9u << kDpReoErrShift);
+    CHECK(!dpTrafficPending(dp));
+    // WBM frees one slot: dpTrafficPending wakes and dpPoll recycles the buffer + returns link2 cleanly.
+    *dp.linkReturn.theirs = dp.linkReturn.words;
+    CHECK(dpTrafficPending(dp));
+    CHECK(dpPoll(dp, io, deliver) == 1);
+    CHECK(!dpTrafficPending(dp) && dp.reoExc.ours == 6 && dp.st.excEntries == excEntriesBefore + 1);
+    CHECK(dp.st.excLinks == 2 && dp.st.excLinksReturned == 2 && rx.refillPosted == postedFull + 1);
+    CHECK(dp.linkReturn.ours == 0 && chip.regs[kDpSw2Wbm0R2] == 0);
+    CHECK(get32(slotLast + 0) == uint32_t(bus2));
+    CHECK(get32(slotLast + 4) == ((uint32_t(bus2 >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | index2 << 12));
+    CHECK(get32(slotLast + 8) == 0x44u);
+    for (uint32_t w = 3; w < dp.linkReturn.words; ++w) CHECK(get32(slotLast + w * 4) == 0);
+    *dp.linkReturn.theirs = 0;
   }
 
   // ---- the peer map's search entry (the second and third forms) and the first form's none
