@@ -2860,16 +2860,19 @@ void publishScan(IOService *owner, const ScanList &list, bool full)
                                                                                                          : sizeof entry.rates)
                                     : nullptr;
     OSData *rsn = entry.rsnElementLength ? OSData::withBytes(entry.rsnElement, entry.rsnElementLength) : nullptr;
+    OSData *rsnxe = (entry.rsnxeLength && !entry.rsnxeMalformed) ? OSData::withBytes(entry.rsnxe, entry.rsnxeLength) : nullptr;
     if (ssidRaw) one->setObject("ssid-raw", ssidRaw);
     if (capability) one->setObject("capability", capability);
     if (interval) one->setObject("beacon-interval", interval);
     if (rates) one->setObject("rates", rates);
     if (rsn) one->setObject("rsn", rsn);
+    if (rsnxe) one->setObject("rsnxe", rsnxe);
     OSSafeReleaseNULL(ssidRaw);
     OSSafeReleaseNULL(capability);
     OSSafeReleaseNULL(interval);
     OSSafeReleaseNULL(rates);
     OSSafeReleaseNULL(rsn);
+    OSSafeReleaseNULL(rsnxe);
     OSSafeReleaseNULL(ssid);
     OSSafeReleaseNULL(address);
     OSSafeReleaseNULL(channel);
@@ -4421,7 +4424,7 @@ extern "C" int sm8750_wifi_assoc_snapshot(struct sm8750_wifi_assoc_snapshot *out
   out->nss = metrics.nss;
   out->mcs = metrics.mcs;
   out->guard_interval_ns = metrics.guardIntervalNs;
-  out->auth_type = gSta.rsn ? 2 : 1;
+  out->auth_type = gSta.saeActive ? 4 : gSta.akm == kRsnAkmPskSha256 ? 3 : gSta.rsn ? 2 : 1;
   out->cipher = gSta.rsn ? (gSta.pairwise ? uint8_t(gSta.pairwise) : 4) : 0;
   return 0;
 }

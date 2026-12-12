@@ -26,7 +26,7 @@ struct sm8750_wifi_assoc_snapshot {
   int32_t rssi_dbm;
   int32_t noise_dbm;
   uint32_t rate_mbps;
-  uint8_t auth_type;  // 1=open, 2=WPA2-PSK
+  uint8_t auth_type;  // 1=open, 2=WPA2-PSK, 3=WPA2-PSK-SHA256, 4=WPA3-SAE
   uint8_t cipher;     // 0=open, 4=CCMP-128
   uint8_t op_mode;    // 1=station
   uint8_t reserved;

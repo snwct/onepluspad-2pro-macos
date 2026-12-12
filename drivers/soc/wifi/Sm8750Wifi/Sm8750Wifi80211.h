@@ -766,7 +766,8 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
     if (scanSet) snprintf(extra, sizeof extra, "; %u network(s)%s", unsigned(networks), asked ? ", a directed scan" : "");
     else if (type == kScanResult && !set) snprintf(extra, sizeof extra, "; cursor %u of %u", unsigned(cursor), unsigned(networks));
     if (type == kCardCapabilities && !set)
-      note80211("%s: Sm8750WifiMixedSecurityCaps advertises TKIP bit 1, WPA bit 13, WPA2 bit 14", fIfName);
+      note80211("%s: Sm8750WifiMixedSecurityCaps advertises TKIP bit 1, WPA bit 13, WPA2 bit 14, MFP bit 48, WPA3-SAE bit 75",
+                fIfName);
     note80211("%s: %s %d %s len %u val %d -> %d (wrote %u, len %u, val %d)%s%s", fIfName, set ? "set" : "get", int(type),
               requestName(type), unsigned(length), int(value), a.error, unsigned(a.wrote), unsigned(rq.length), int(rq.value), extra,
               a.accepted ? " [accept mode]" : "");
@@ -878,6 +879,10 @@ void Sm8750Wifi80211::refreshScanLocked()
     if (OSData *rsn = OSDynamicCast(OSData, d->getObject("rsn"))) {
       b.rsnLength = uint8_t(rsn->getLength() <= sizeof b.rsn ? rsn->getLength() : 0);
       memcpy(b.rsn, rsn->getBytesNoCopy(), b.rsnLength);
+    }
+    if (OSData *rsnxe = OSDynamicCast(OSData, d->getObject("rsnxe"))) {
+      b.rsnxeLength = uint8_t(rsnxe->getLength() <= sizeof b.rsnxe ? rsnxe->getLength() : 0);
+      memcpy(b.rsnxe, rsnxe->getBytesNoCopy(), b.rsnxeLength);
     }
     b.hidden = d->getObject("hidden") == kOSBooleanTrue;
     ++snap.count;
