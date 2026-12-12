@@ -632,6 +632,9 @@ struct ScanEntry {
   ScanSecurity security;
   uint8_t rsnElement[64] = {};      // the RSN element whole (identifier, length, body) for level 8's 802.1X port; 0 bytes when
   uint8_t rsnElementLength = 0;     // there is none or it is longer than this (the handshake's check then has nothing to compare)
+  uint8_t rsnxe[18] = {};           // complete RSNXE (ID 244, length, up to 16 capability bytes); 0 when absent or malformed
+  uint8_t rsnxeLength = 0;
+  bool rsnxeMalformed = false;      // truncated, bad length encoding, oversized, or duplicate RSNXE
   // HT, VHT and WMM (level 7's sm8750-wifi-phy, boot 10r): the elements' bodies as the frame carried them (the HT operation's
   // first two bytes, the VHT operation's first three), and whether the network speaks WMM (QoS: HT needs it)
   uint8_t htCap[26] = {}, htOp[2] = {}, vhtCap[12] = {}, vhtOp[3] = {};
@@ -786,7 +789,13 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
   uint32_t at = kDot11HeaderBytes + kDot11BeaconFixedBytes;
   while (at + 2 <= length) {
     const uint32_t id = frame[at], bytes = frame[at + 1];
-    if (at + 2 + bytes > length) break;
+    if (at + 2 + bytes > length) {
+      if (id == kDot11ElementRsnxe) {
+        out.rsnxeLength = 0;
+        out.rsnxeMalformed = true;
+      }
+      break;
+    }
     const uint8_t *body = frame + at + 2;
     if (id == kDot11ElementSsid && bytes <= kSsidMax) {
       out.ssidLength = uint8_t(bytes);
@@ -811,6 +820,16 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
       if (2 + bytes <= sizeof out.rsnElement) {
         for (uint32_t i = 0; i < 2 + bytes; ++i) out.rsnElement[i] = frame[at + i];
         out.rsnElementLength = uint8_t(2 + bytes);
+      }
+    } else if (id == kDot11ElementRsnxe) {
+      // IEEE 802.11-2020 §9.4.2.241: low 4 bits of octet 0 encode (field length - 1).
+      if (out.rsnxeLength || out.rsnxeMalformed || bytes < 1 || 2 + bytes > sizeof out.rsnxe ||
+          uint32_t(body[0] & 0x0fu) + 1u != bytes) {
+        out.rsnxeLength = 0;
+        out.rsnxeMalformed = true;
+      } else {
+        for (uint32_t i = 0; i < 2 + bytes; ++i) out.rsnxe[i] = frame[at + i];
+        out.rsnxeLength = uint8_t(2 + bytes);
       }
     } else if (id == kDot11ElementHtCap) {
       out.ht = true;
@@ -935,6 +954,18 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
     if (found.rsnElementLength) {
       have.rsnElementLength = found.rsnElementLength;
       for (unsigned k = 0; k < sizeof have.rsnElement; ++k) have.rsnElement[k] = found.rsnElement[k];
+      have.rsnxeMalformed = found.rsnxeMalformed;
+      have.rsnxeLength = found.rsnxeMalformed ? 0 : found.rsnxeLength;
+      for (unsigned k = 0; k < sizeof have.rsnxe; ++k)
+        have.rsnxe[k] = have.rsnxeLength ? found.rsnxe[k] : 0;
+    } else if (found.rsnxeMalformed) {
+      have.rsnxeLength = 0;
+      have.rsnxeMalformed = true;
+      for (unsigned k = 0; k < sizeof have.rsnxe; ++k) have.rsnxe[k] = 0;
+    } else if (found.rsnxeLength) {
+      have.rsnxeMalformed = false;
+      have.rsnxeLength = found.rsnxeLength;
+      for (unsigned k = 0; k < sizeof have.rsnxe; ++k) have.rsnxe[k] = found.rsnxe[k];
     }
     if (found.htCapSeen) {
       for (unsigned k = 0; k < sizeof have.htCap; ++k) have.htCap[k] = found.htCap[k];

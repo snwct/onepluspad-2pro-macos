@@ -106,14 +106,39 @@ enum {
   SM8750_WIFI_8021X_EAPOL_RX = 2,    /* struct sm8750_wifi_8021x_eapol, then the PDU */
   SM8750_WIFI_8021X_RESULT = 3,      /* struct sm8750_wifi_8021x_result */
   SM8750_WIFI_8021X_PROFILE = 4,     /* struct sm8750_wifi_8021x_profile; ephemeral menu credential */
+  SM8750_WIFI_8021X_AUTH_RX = 5,     /* struct sm8750_wifi_8021x_auth: AP SAE auth frame payload */
   /* client -> kext */
   SM8750_WIFI_8021X_EAPOL_TX = 16,   /* struct sm8750_wifi_8021x_eapol (src ignored), then the PDU */
   SM8750_WIFI_8021X_KEY = 17,        /* struct sm8750_wifi_8021x_key */
   SM8750_WIFI_8021X_AUTHORIZE = 18,  /* struct sm8750_wifi_8021x_request */
   SM8750_WIFI_8021X_LINK_QUERY = 19, /* struct sm8750_wifi_8021x_request (generation ignored): a LINK message comes back */
-  SM8750_WIFI_8021X_LEAVE = 20       /* struct sm8750_wifi_8021x_request: the client gives up (a wrong passphrase, say): the
+  SM8750_WIFI_8021X_LEAVE = 20,      /* struct sm8750_wifi_8021x_request: the client gives up (a wrong passphrase, say): the
                                        kext deauthenticates and the association ends (the LINK message says so) */
+  SM8750_WIFI_8021X_AUTH_TX = 21     /* struct sm8750_wifi_8021x_auth: STA SAE commit/confirm or confirm verdict */
 };
+
+#define SM8750_WIFI_8021X_AUTH_COMMIT_BYTES 98u   /* group id 2 + scalar 32 + element 64 */
+#define SM8750_WIFI_8021X_AUTH_CONFIRM_BYTES 34u  /* send-confirm 2 + confirm 32 */
+#define SM8750_WIFI_8021X_AUTH_PAYLOAD_MAX SM8750_WIFI_8021X_AUTH_COMMIT_BYTES
+#define SM8750_WIFI_8021X_AUTH_PMKID_BYTES 16u
+#define SM8750_WIFI_8021X_AUTH_TX_COMMIT 1u
+#define SM8750_WIFI_8021X_AUTH_TX_CONFIRM 2u
+#define SM8750_WIFI_SAE_H2E_STATUS 126u  /* commit only */
+#define SM8750_WIFI_RSNXE_ID 244u
+#define SM8750_WIFI_RSNXE_H2E 0x20u
+#define SM8750_WIFI_8021X_AUTH_TX_VERIFIED 3u  /* local verdict, no frame, status or payload */
+#define SM8750_WIFI_8021X_AUTH_TX_MISMATCH 4u  /* local confirm MIC mismatch, no frame, status or payload */
+
+struct sm8750_wifi_8021x_auth {
+  uint32_t generation;
+  uint16_t transaction;   /* 1 commit, 2 confirm, 3/4 local confirm verdicts */
+  uint16_t payload_len;   /* commit: 98, confirm: 34, local verdicts: 0 */
+  uint16_t status;        /* frame status (0 H&P / confirm, 126 H2E commit) */
+  uint8_t pmkid_len;      /* AUTH_TX only: 0 or 16 */
+  uint8_t reserved;
+  uint8_t payload[SM8750_WIFI_8021X_AUTH_PAYLOAD_MAX];
+  uint8_t pmkid[SM8750_WIFI_8021X_AUTH_PMKID_BYTES];
+} __attribute__((packed));
 
 /* A menu SET 20 has no root-only file for the supplicant to read.  The kext sends
  * this short-lived profile over the privileged control socket before LINK/EAPOL;
@@ -121,7 +146,7 @@ enum {
 struct sm8750_wifi_8021x_profile {
   uint32_t version;
   uint32_t generation;
-  uint8_t security;                /* 0 open, 1 WPA2-PSK */
+  uint8_t security;                /* 0 open, 1 WPA2-PSK, 2 WPA3-SAE */
   uint8_t ssid_len;
   uint8_t psk_len;                 /* 0, 8..63 passphrase, or 64 hex PMK */
   uint8_t reserved;
@@ -160,7 +185,7 @@ struct sm8750_wifi_8021x_link {
   uint8_t bssid[6];        /* the access point's (the authenticator's AA) */
   uint16_t aid;
   uint16_t freq;           /* MHz */
-  uint8_t security;        /* 0 open, 1 WPA2-PSK (the join profile's) */
+  uint8_t security;        /* 0 open, 1 WPA2-PSK, 2 WPA3-SAE (the join profile's) */
   uint8_t pairwise;        /* the pairwise cipher's suite type */
   uint8_t group;           /* the group cipher's suite type */
   uint8_t akm;             /* the key management suite type */

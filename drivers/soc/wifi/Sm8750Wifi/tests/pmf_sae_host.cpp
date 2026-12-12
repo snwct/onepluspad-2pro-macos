@@ -8,8 +8,16 @@
 #include "WifiBip.h"
 #include "WifiDot11.h"
 #include "WifiNet.h"
+#include "WifiProfile.h"
+#include "WifiSae.h"
 #include "WifiSta.h"
 #include "WifiWmi.h"
+
+static_assert(sizeof(sm8750_wifi_8021x_hdr) == 8, "wire hdr ABI");
+static_assert(sizeof(sm8750_wifi_8021x_link) == 164, "wire link ABI");
+static_assert(sizeof(sm8750_wifi_8021x_key) == 48, "wire key ABI");
+static_assert(sizeof(sm8750_wifi_8021x_profile) == 108, "wire profile ABI");
+static_assert(sizeof(sm8750_wifi_8021x_auth) == 126, "wire auth ABI");
 
 using namespace sm8750wifi;
 
@@ -493,6 +501,516 @@ static void testStaProtectedTeardown()
   for (uint8_t b : s2.pmf.key) CHECK(b == 0);
 }
 
+static void testSaeProfile()
+{
+  const char saeText[] = "ssid=wpa3-lab\nsecurity=wpa3-sae\npsk=correct horse battery\n";
+  sm8750_wifi_profile p = {};
+  CHECK(sm8750_wifi_profile_parse(reinterpret_cast<const uint8_t *>(saeText), sizeof saeText - 1, &p) == nullptr);
+  CHECK(p.security == Sm8750WifiSecSae && p.psk_len == 21);
+  CHECK(std::strcmp(sm8750_wifi_security_name(Sm8750WifiSecSae), "WPA3-SAE") == 0);
+  // 64 non-hex ASCII password is valid for SAE
+  std::memset(p.psk, 'z', 64);
+  p.psk_len = 64;
+  CHECK(sm8750_wifi_profile_problem(&p, sizeof p) == nullptr);
+  // 64-hex raw PSK is rejected for SAE (reserved for WPA2)
+  std::memset(p.psk, 'a', 64);
+  CHECK(sm8750_wifi_profile_problem(&p, sizeof p) != nullptr);
+  // Control byte or <8 bytes rejected
+  std::memset(p.psk, 'x', 10);
+  p.psk_len = 10;
+  p.psk[3] = 0x7f;
+  CHECK(sm8750_wifi_profile_problem(&p, sizeof p) != nullptr);
+  p.psk_len = 7;
+  p.psk[3] = 'x';
+  CHECK(sm8750_wifi_profile_problem(&p, sizeof p) != nullptr);
+}
+
+static std::vector<uint8_t> buildBeaconWithIes(const std::vector<uint8_t> &ies, uint8_t subtype = kDot11SubtypeBeacon)
+{
+  std::vector<uint8_t> f(kDot11HeaderBytes + kDot11BeaconFixedBytes, 0);
+  f[0] = subtype;
+  std::memcpy(f.data() + 4, kBcast, 6);
+  std::memcpy(f.data() + 10, kAp, 6);
+  std::memcpy(f.data() + 16, kAp, 6);
+  f[kDot11HeaderBytes + 8] = 100;
+  f[kDot11HeaderBytes + 10] = 0x11;   // ESS | Privacy
+  f.insert(f.end(), ies.begin(), ies.end());
+  return f;
+}
+
+static void testRsnxeParseAndMerge()
+{
+  const std::vector<uint8_t> baseIes = {
+      0, 4, 't', 'e', 's', 't',
+      3, 1, 36,
+      48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 8, 0xc0, 0,
+  };
+  // Valid 3-byte RSNXE with H2E bit (0x20, field len nibble 0 => 1 byte)
+  {
+    auto ies = baseIes;
+    ies.insert(ies.end(), {244, 1, 0x20});
+    auto f = buildBeaconWithIes(ies);
+    ScanEntry e;
+    bool isProbe = false;
+    CHECK(wmiParseBeacon(e, f.data(), uint32_t(f.size()), isProbe));
+    CHECK(!e.rsnxeMalformed && e.rsnxeLength == 3 && e.rsnxe[0] == 244 && e.rsnxe[1] == 1 && e.rsnxe[2] == 0x20);
+  }
+  // Valid 4-byte RSNXE (field len nibble 1 => 2 bytes)
+  {
+    auto ies = baseIes;
+    ies.insert(ies.end(), {244, 2, 0x21, 0x00});
+    auto f = buildBeaconWithIes(ies);
+    ScanEntry e;
+    bool isProbe = false;
+    CHECK(wmiParseBeacon(e, f.data(), uint32_t(f.size()), isProbe));
+    CHECK(!e.rsnxeMalformed && e.rsnxeLength == 4);
+  }
+  // Malformed RSNXE: length mismatch (nibble 0 != 2 bytes)
+  {
+    auto ies = baseIes;
+    ies.insert(ies.end(), {244, 2, 0x20, 0x00});
+    auto f = buildBeaconWithIes(ies);
+    ScanEntry e;
+    bool isProbe = false;
+    CHECK(wmiParseBeacon(e, f.data(), uint32_t(f.size()), isProbe));
+    CHECK(e.rsnxeMalformed && e.rsnxeLength == 0);
+  }
+  // Duplicate RSNXE -> malformed
+  {
+    auto ies = baseIes;
+    ies.insert(ies.end(), {244, 1, 0x20, 244, 1, 0x20});
+    auto f = buildBeaconWithIes(ies);
+    ScanEntry e;
+    bool isProbe = false;
+    CHECK(wmiParseBeacon(e, f.data(), uint32_t(f.size()), isProbe));
+    CHECK(e.rsnxeMalformed && e.rsnxeLength == 0);
+  }
+  // Truncated RSNXE (element length extends past frame end) fails closed by setting rsnxeMalformed
+  {
+    auto ies = baseIes;
+    ies.insert(ies.end(), {244, 2, 0x20});   // claims 2-byte body, only 1 byte present
+    auto f = buildBeaconWithIes(ies);
+    ScanEntry e;
+    bool isProbe = false;
+    CHECK(wmiParseBeacon(e, f.data(), uint32_t(f.size()), isProbe));
+    CHECK(e.rsnxeMalformed && e.rsnxeLength == 0);
+  }
+  // Valid RSNXE followed by a truncated RSNXE clears rsnxeLength and marks rsnxeMalformed
+  {
+    auto ies = baseIes;
+    ies.insert(ies.end(), {244, 1, 0x20, 244, 2, 0x20});
+    auto f = buildBeaconWithIes(ies);
+    ScanEntry e;
+    bool isProbe = false;
+    CHECK(wmiParseBeacon(e, f.data(), uint32_t(f.size()), isProbe));
+    CHECK(e.rsnxeMalformed && e.rsnxeLength == 0);
+  }
+  // Merge test: beacon with RSNXE, then fresh RSN probe without RSNXE clears stale RSNXE,
+  // malformed RSNXE sets rsnxeMalformed, fresh RSN beacon without RSNXE clears rsnxeMalformed, and valid restores RSNXE.
+  {
+    ScanListWith<4> list;
+    auto iesGood = baseIes;
+    iesGood.insert(iesGood.end(), {244, 1, 0x20});
+    auto fGood = buildBeaconWithIes(iesGood);
+    WmiMgmtRx rx;
+    rx.freq = 5180;
+    rx.channel = 36;
+    rx.snr = 40;
+    rx.frame = fGood.data();
+    rx.bytes = uint32_t(fGood.size());
+    ScanEntry *e = scanAdd(list, rx);
+    CHECK(e && !e->rsnxeMalformed && e->rsnxeLength == 3);
+
+    auto fNoRsnxe = buildBeaconWithIes(baseIes, kDot11SubtypeProbeResponse);
+    rx.frame = fNoRsnxe.data();
+    rx.bytes = uint32_t(fNoRsnxe.size());
+    e = scanAdd(list, rx);
+    CHECK(e && !e->rsnxeMalformed && e->rsnxeLength == 0 && e->rsnxe[0] == 0);
+
+    auto iesBad = baseIes;
+    iesBad.insert(iesBad.end(), {244, 0});
+    auto fBad = buildBeaconWithIes(iesBad);
+    rx.frame = fBad.data();
+    rx.bytes = uint32_t(fBad.size());
+    e = scanAdd(list, rx);
+    CHECK(e && e->rsnxeMalformed && e->rsnxeLength == 0);
+
+    // Clean RSN frame without RSNXE clears stale rsnxeMalformed flag
+    rx.frame = fNoRsnxe.data();
+    rx.bytes = uint32_t(fNoRsnxe.size());
+    e = scanAdd(list, rx);
+    CHECK(e && !e->rsnxeMalformed && e->rsnxeLength == 0);
+
+    rx.frame = fGood.data();
+    rx.bytes = uint32_t(fGood.size());
+    e = scanAdd(list, rx);
+    CHECK(e && !e->rsnxeMalformed && e->rsnxeLength == 3);
+  }
+}
+
+static void testSaeWireAndRelay()
+{
+  // AUTH_TX parsing & wiping + AUTH_RX building + 43-byte PMKID+RSNXE netRsnElement
+  auto buildAuthMsg = [](const sm8750_wifi_8021x_auth &a, uint32_t seq) {
+    std::vector<uint8_t> m(8 + sizeof a, 0);
+    const uint16_t type = SM8750_WIFI_8021X_AUTH_TX, len = uint16_t(m.size());
+    std::memcpy(m.data(), &type, 2);
+    std::memcpy(m.data() + 2, &len, 2);
+    std::memcpy(m.data() + 4, &seq, 4);
+    std::memcpy(m.data() + 8, &a, sizeof a);
+    return m;
+  };
+  sm8750_wifi_8021x_auth commit = {};
+  commit.generation = 12;
+  commit.transaction = SM8750_WIFI_8021X_AUTH_TX_COMMIT;
+  commit.payload_len = SM8750_WIFI_8021X_AUTH_COMMIT_BYTES;
+  commit.status = SM8750_WIFI_SAE_H2E_STATUS;
+  commit.payload[0] = 19;
+  std::memset(commit.payload + 2, 0x33, 96);
+  auto m = buildAuthMsg(commit, 1);
+  NetRequest r = netParseRequest(m.data(), uint32_t(m.size()));
+  CHECK(r.kind == kNetReqAuth && r.generation == 12 && r.auth.status == 126 && r.auth.payload_len == 98);
+  netWipeRequest(r);
+  for (uint8_t b : r.auth.payload) CHECK(b == 0);
+
+  // Bad AUTH_TX status on commit (not 0 or 126) rejected and wiped
+  sm8750_wifi_8021x_auth bad = commit;
+  bad.status = 13;
+  m = buildAuthMsg(bad, 2);
+  r = netParseRequest(m.data(), uint32_t(m.size()));
+  CHECK(r.kind == kNetReqNone && r.error == 22);
+  for (uint8_t b : r.auth.payload) CHECK(b == 0);
+
+  // VERIFIED / MISMATCH verdicts
+  sm8750_wifi_8021x_auth verdict = {};
+  verdict.generation = 12;
+  verdict.transaction = SM8750_WIFI_8021X_AUTH_TX_VERIFIED;
+  m = buildAuthMsg(verdict, 3);
+  CHECK(netParseRequest(m.data(), uint32_t(m.size())).kind == kNetReqAuth);
+  verdict.pmkid_len = 16;   // verdicts carry no PMKID
+  m = buildAuthMsg(verdict, 4);
+  CHECK(netParseRequest(m.data(), uint32_t(m.size())).kind == kNetReqNone);
+
+  // netBuildAuthRx
+  uint8_t rxMsg[kNetHdrBytes + sizeof(sm8750_wifi_8021x_auth)] = {};
+  CHECK(netBuildAuthRx(rxMsg, sizeof rxMsg, 7, 12, SM8750_WIFI_8021X_AUTH_TX_COMMIT, 126, commit.payload, 98) == sizeof rxMsg);
+  CHECK(netBuildAuthRx(rxMsg, sizeof rxMsg, 7, 12, SM8750_WIFI_8021X_AUTH_TX_COMMIT, 126, commit.payload, 34) == 0);
+
+  // netRsnElement with PMKID + RSNXE (43 bytes) matches AssocRequest RSNE + RSNXE
+  uint8_t pmkid[16];
+  for (unsigned i = 0; i < 16; ++i) pmkid[i] = uint8_t(0x90 + i);
+  uint8_t ownRsn[64] = {};
+  const uint32_t ownLen = netRsnElement(ownRsn, sizeof ownRsn, kRsnCipherCcmp, kRsnCipherCcmp, kRsnAkmSae,
+                                        kRsnCapMfpCapable | kRsnCapMfpRequired, pmkid, true);
+  CHECK(ownLen == 43 && ownRsn[0] == 48 && ownRsn[1] == 38 && ownRsn[19] == kRsnAkmSae &&
+        ownRsn[20] == 0xc0 && ownRsn[22] == 1 && ownRsn[23] == 0 && std::memcmp(ownRsn + 24, pmkid, 16) == 0 &&
+        ownRsn[40] == 244 && ownRsn[41] == 1 && ownRsn[42] == 0x20);
+
+  // SaeRelay H2E state machine: anti-downgrade, commit/confirm, verified, mismatch, timeout, wipe
+  SaeRelay rel;
+  saeRelayBegin(rel, 1000, 4000, true);
+  uint8_t cPay[kSaeCommitBytes] = {};
+  cPay[0] = 19;
+  std::memset(cPay + 2, 0x44, 96);
+  uint8_t cfPay[kSaeConfirmFrameBytes] = {};
+  cfPay[0] = 1;
+  std::memset(cfPay + 2, 0x55, 32);
+  // H2E rejects H&P status 0 commit from client
+  CHECK(saeRelayPortAuth(rel, 1, 0, cPay, sizeof cPay, nullptr, 1010, 1000) == kSaePortRefused);
+  // Confirm before AP commit refused
+  CHECK(saeRelayPortAuth(rel, 2, 0, cfPay, sizeof cfPay, pmkid, 1010, 1000) == kSaePortRefused);
+  // Valid H2E commit (status 126)
+  CHECK(saeRelayPortAuth(rel, 1, 126, cPay, sizeof cPay, nullptr, 1020, 1000) == kSaePortSend);
+  CHECK(rel.state == kSaeWaitApCommit && rel.sentCommit);
+  // Retry tick before deadline does nothing; after deadline retries, then fails on timeout
+  CHECK(saeRelayTick(rel, 2000, 2, 1000) == kSaeTickNone);
+  CHECK(saeRelayTick(rel, 2021, 2, 1000) == kSaeTickRetry && rel.tries == 2);
+  // AP commit arrives (status 126)
+  CHECK(saeRelayAirAuth(rel, 1, 126, cPay, sizeof cPay, 2100, 4000) && rel.state == kSaeOpen && rel.relayId == 1);
+  // Client confirm with PMKID
+  CHECK(saeRelayPortAuth(rel, 2, 0, cfPay, sizeof cfPay, pmkid, 2120, 1000) == kSaePortSend && rel.pmkidSet);
+  // AP confirm arrives (status 0)
+  CHECK(saeRelayAirAuth(rel, 2, 0, cfPay, sizeof cfPay, 2140, 4000) && rel.seenConfirm && rel.relayId == 2);
+  // Supplicant sends VERIFIED
+  CHECK(saeRelayPortAuth(rel, SM8750_WIFI_8021X_AUTH_TX_VERIFIED, 0, nullptr, 0, nullptr, 2150, 1000) == kSaePortVerdict);
+  CHECK(saeRelayDone(rel) && rel.verified == 1);
+  // Reset wipes PMKID and payload buffers
+  saeRelayReset(rel);
+  for (uint8_t b : rel.pmkid) CHECK(b == 0);
+  for (uint8_t b : rel.lastPayload) CHECK(b == 0);
+  for (uint8_t b : rel.relayPayload) CHECK(b == 0);
+}
+
+static std::vector<uint8_t> buildWmiMgmtRxEvent(const uint8_t *frame, uint32_t frameLen)
+{
+  const uint32_t hdrWords = 17;
+  const uint32_t padded = (frameLen + 3u) & ~3u;
+  std::vector<uint8_t> ev(4 + hdrWords * 4 + 4 + padded, 0);
+  auto put32 = [&](size_t off, uint32_t v) {
+    ev[off] = uint8_t(v);
+    ev[off + 1] = uint8_t(v >> 8);
+    ev[off + 2] = uint8_t(v >> 16);
+    ev[off + 3] = uint8_t(v >> 24);
+  };
+  put32(0, (hdrWords * 4) | (uint32_t(kWmiTagMgmtRxHeader) << kWmiTlvTagShift));
+  put32(4 + 4 * 4, frameLen);
+  put32(4 + 4 * 5, 0);
+  const size_t arrOff = 4 + hdrWords * 4;
+  put32(arrOff, padded | (uint32_t(kWmiTagArrayByte) << kWmiTlvTagShift));
+  std::memcpy(ev.data() + arrOff + 4, frame, frameLen);
+  return ev;
+}
+
+static void testStaSaeJoinAndEdgeCases()
+{
+  CHECK(staAssociationGeneration(0, 0) == 1);
+  CHECK(staAssociationGeneration(5, 4) == 5);
+  CHECK(staAssociationGeneration(0, 5) == 6);
+
+  // securityFits for WPA3-SAE (H2E, H&P, and fail-closed guards)
+  auto makeSaeSta = [](bool mfpc, uint8_t mgmt, bool h2e, bool badRsnxe, uint8_t rsnLen) {
+    Sta s;
+    s.security = Sm8750WifiSecSae;
+    s.choice.found = true;
+    s.choice.freq = 5180;
+    s.choice.channel = 36;
+    s.choice.band5 = true;
+    std::memcpy(s.bssid, kAp, 6);
+    s.choice.net.capability = kDot11CapEss | kDot11CapPrivacy;
+    s.choice.net.security.rsn = true;
+    s.choice.net.security.pairwise = 1u << kRsnCipherCcmp;
+    s.choice.net.security.groupCipher = kRsnCipherCcmp;
+    s.choice.net.security.akm = 1u << kRsnAkmSae;
+    s.choice.net.security.rsnCaps = mfpc ? (kRsnCapMfpCapable | kRsnCapMfpRequired) : 0;
+    s.choice.net.security.mgmtCipher = mgmt;
+    s.choice.net.rsnElementLength = rsnLen;
+    s.choice.net.rsnElement[0] = kDot11ElementRsn;
+    s.choice.net.rsnElement[1] = rsnLen >= 2 ? uint8_t(rsnLen - 2) : 0;
+    s.choice.net.rsnxeMalformed = badRsnxe;
+    if (h2e) {
+      s.choice.net.rsnxe[0] = kDot11ElementRsnxe;
+      s.choice.net.rsnxe[1] = 1;
+      s.choice.net.rsnxe[2] = kRsnxeSaeH2e;
+      s.choice.net.rsnxeLength = 3;
+    }
+    return s;
+  };
+  {
+    Sta s = makeSaeSta(true, kRsnMgmtCipherBipCmac128, true, false, 22);
+    CHECK(stadetail::securityFits(s) && s.saeActive && s.saeH2e && s.akm == kRsnAkmSae && staPmfActive(s));
+    CHECK(staOwnRsnCaps(s) == (kRsnCapMfpCapable | kRsnCapMfpRequired));
+  }
+  {
+    Sta s = makeSaeSta(true, kRsnMgmtCipherBipCmac128, false, false, 22);
+    CHECK(stadetail::securityFits(s) && s.saeActive && !s.saeH2e);
+  }
+  {
+    Sta s = makeSaeSta(false, kRsnMgmtCipherBipCmac128, true, false, 22);   // missing MFPC
+    CHECK(!stadetail::securityFits(s));
+  }
+  {
+    Sta s = makeSaeSta(true, 12, true, false, 22);   // non-BIP-CMAC-128
+    CHECK(!stadetail::securityFits(s));
+  }
+  {
+    Sta s = makeSaeSta(true, kRsnMgmtCipherBipCmac128, true, true, 22);   // malformed RSNXE
+    CHECK(!stadetail::securityFits(s));
+  }
+  {
+    Sta s = makeSaeSta(true, kRsnMgmtCipherBipCmac128, true, false, 63);   // 63 + 3 = 66 > 64 ap_rsn cap
+    CHECK(!stadetail::securityFits(s));
+  }
+
+  // Full kStaAuth -> kStaAssoc H2E transition + AssocReq carries 40B PMKID RSNE and 3B RSNXE
+  {
+    Sta s = makeSaeSta(true, kRsnMgmtCipherBipCmac128, true, false, 22);
+    CHECK(stadetail::securityFits(s));
+    uint8_t authBuf[256] = {}, assocBuf[512] = {};
+    s.env.ownMac = kOwn;
+    s.env.frame[kStaFrameAuth] = StaDma{authBuf, 0x10000000ull, sizeof authBuf};
+    s.env.frame[kStaFrameAssoc] = StaDma{assocBuf, 0x10001000ull, sizeof assocBuf};
+    s.options.vdevId = 0;
+    s.options.frameWaitMs = 500;
+    s.options.frameTries = 3;
+    s.options.paceMs = 0;
+    std::memcpy(s.ssid, "wpa3", 4);
+    s.ssidLength = 4;
+    s.profileSet = true;
+    uint32_t armedCount = 0;
+    s.ctx = &armedCount;
+    s.report = [](void *ctx, uint32_t what, uint32_t a, uint32_t) {
+      if (what == kStaRepSaeArmed && a == 1) ++(*static_cast<uint32_t *>(ctx));
+    };
+    s.step = kStaVdevStart;
+    s.vdevStartSent = true;
+    // Deliver VDEV_START_RESP(ok) -> arms SAE H2E
+    uint8_t startResp[4 + 6 * 4] = {};
+    const uint32_t tag = (6 * 4) | (uint32_t(kWmiTagVdevStartRespEvent) << kWmiTlvTagShift);
+    std::memcpy(startResp, &tag, 4);
+    CHECK(staOnEvent(s, kWmiEvtVdevStartResp, startResp, sizeof startResp, 1000));
+    CHECK(s.step == kStaAuth && armedCount == 1 && s.sae.state == kSaeWaitCommit && s.sae.commitStatus == 126);
+
+    // Client Commit
+    uint8_t cPay[kSaeCommitBytes] = {};
+    cPay[0] = 19;
+    std::memset(cPay + 2, 0x22, 96);
+    CHECK(stadetail::staSaePortAuth(s, 1, 126, cPay, sizeof cPay, nullptr, 1010) == kSaePortSend);
+    CHECK(s.outLength > 0 && s.lastFrameCheck == kStaFrameCheckAll);
+    staSent(s, 1010);
+
+    // Peer Commit to SOMEONE ELSE (wrong RA) must be ignored!
+    const uint8_t other[6] = {0x02, 0x99, 0x99, 0x99, 0x99, 0x99};
+    uint8_t peerCommit[160] = {};
+    uint32_t pcLen = dot11BuildAuthSae(peerCommit, sizeof peerCommit, kAp, other, 1, 1, 126, cPay, sizeof cPay);
+    // Note dot11BuildAuthSae sets A1=bssid, A2=own, A3=bssid; rewrite A1=other, A2=kAp, A3=kAp
+    std::memcpy(peerCommit + 4, other, 6);
+    std::memcpy(peerCommit + 10, kAp, 6);
+    std::memcpy(peerCommit + 16, kAp, 6);
+    auto evOther = buildWmiMgmtRxEvent(peerCommit, pcLen);
+    CHECK(!staOnEvent(s, kWmiEvtMgmtRx, evOther.data(), uint32_t(evOther.size()), 1020));
+    CHECK(!s.sae.seenCommit);
+
+    // Peer Commit to US
+    std::memcpy(peerCommit + 4, kOwn, 6);
+    auto evCommit = buildWmiMgmtRxEvent(peerCommit, pcLen);
+    CHECK(staOnEvent(s, kWmiEvtMgmtRx, evCommit.data(), uint32_t(evCommit.size()), 1030));
+    CHECK(s.sae.seenCommit && s.sae.relayId == 1);
+
+    // Client Confirm + PMKID
+    uint8_t cfPay[kSaeConfirmFrameBytes] = {};
+    cfPay[0] = 1;
+    std::memset(cfPay + 2, 0x77, 32);
+    uint8_t pmkid[16];
+    for (unsigned i = 0; i < 16; ++i) pmkid[i] = uint8_t(0x80 + i);
+    CHECK(stadetail::staSaePortAuth(s, 2, 0, cfPay, sizeof cfPay, pmkid, 1040) == kSaePortSend);
+    staSent(s, 1040);
+
+    // Peer Confirm to US
+    uint8_t peerConfirm[96] = {};
+    uint32_t cfLen = dot11BuildAuthSae(peerConfirm, sizeof peerConfirm, kAp, kOwn, 2, 2, 0, cfPay, sizeof cfPay);
+    std::memcpy(peerConfirm + 4, kOwn, 6);
+    std::memcpy(peerConfirm + 10, kAp, 6);
+    std::memcpy(peerConfirm + 16, kAp, 6);
+    auto evConfirm = buildWmiMgmtRxEvent(peerConfirm, cfLen);
+    CHECK(staOnEvent(s, kWmiEvtMgmtRx, evConfirm.data(), uint32_t(evConfirm.size()), 1050));
+    CHECK(s.sae.seenConfirm && s.sae.relayId == 2);
+
+    // Supplicant VERIFIED -> enters kStaAssoc, then staRun builds AssocReq with 40B PMKID RSNE + 3B RSNXE
+    CHECK(stadetail::staSaePortAuth(s, SM8750_WIFI_8021X_AUTH_TX_VERIFIED, 0, nullptr, 0, nullptr, 1060) == kSaePortVerdict);
+    CHECK(s.step == kStaAssoc && s.authAnswered && s.authStatus == 0);
+    staRun(s, 1070);
+    CHECK(s.outLength > 0 && s.lastFrameCheck == kStaFrameCheckAll);
+    // Scan AssocReq IEs for 40-byte PMKID RSNE and 3-byte RSNXE
+    bool sawRsn40 = false, sawRsnxe = false;
+    uint32_t at = kDot11HeaderBytes + 4;
+    while (at + 2 <= sizeof assocBuf && assocBuf[at] != 0xff) {
+      const uint8_t id = assocBuf[at], len = assocBuf[at + 1];
+      if (len == 0 && id == 0) break;
+      if (id == kDot11ElementRsn && len == 38 && assocBuf[at + 2 + 17] == kRsnAkmSae &&
+          assocBuf[at + 2 + 18] == 0xc0 && assocBuf[at + 2 + 20] == 1 &&
+          std::memcmp(assocBuf + at + 2 + 22, pmkid, 16) == 0)
+        sawRsn40 = true;
+      if (id == kDot11ElementRsnxe && len == 1 && assocBuf[at + 2] == kRsnxeSaeH2e) sawRsnxe = true;
+      at += 2 + len;
+    }
+    CHECK(sawRsn40 && sawRsnxe);
+  }
+
+  // Fast-fail on 0-body error SAE Auth response (status 13) without emitting 0-byte AUTH_RX,
+  // and pre-assoc Deauth during SAE ends join instead of open-system retry
+  {
+    Sta s = makeSaeSta(true, kRsnMgmtCipherBipCmac128, false, false, 22);
+    CHECK(stadetail::securityFits(s));
+    s.env.ownMac = kOwn;
+    s.step = kStaAuth;
+    s.peerCreated = true;
+    saeRelayBegin(s.sae, 1000, 4000, false);
+    uint8_t errAuth[kDot11HeaderBytes + kDot11AuthBodyBytes] = {};
+    errAuth[0] = kDot11Auth;
+    std::memcpy(errAuth + 4, kOwn, 6);
+    std::memcpy(errAuth + 10, kAp, 6);
+    std::memcpy(errAuth + 16, kAp, 6);
+    errAuth[24] = kDot11AuthSae;
+    errAuth[26] = 1;
+    errAuth[28] = 13;   // auth algorithm not supported
+    auto evErr = buildWmiMgmtRxEvent(errAuth, sizeof errAuth);
+    CHECK(staOnEvent(s, kWmiEvtMgmtRx, evErr.data(), uint32_t(evErr.size()), 1050));
+    CHECK(s.error == kStaErrAuthRefused && s.authStatus == 13 && s.sae.relayId == 0 && s.step == kStaTeardown);
+  }
+  {
+    Sta s = makeSaeSta(true, kRsnMgmtCipherBipCmac128, false, false, 22);
+    CHECK(stadetail::securityFits(s));
+    s.env.ownMac = kOwn;
+    s.step = kStaAuth;
+    s.peerCreated = true;
+    s.tries = 0;
+    s.options.frameTries = 3;
+    saeRelayBegin(s.sae, 1000, 4000, false);
+    uint8_t deauth[kDot11HeaderBytes + 2] = {};
+    deauth[0] = kDot11Deauth;
+    std::memcpy(deauth + 4, kOwn, 6);
+    std::memcpy(deauth + 10, kAp, 6);
+    std::memcpy(deauth + 16, kAp, 6);
+    deauth[24] = 1;
+    auto evD = buildWmiMgmtRxEvent(deauth, sizeof deauth);
+    CHECK(staOnEvent(s, kWmiEvtMgmtRx, evD.data(), uint32_t(evD.size()), 1050));
+    CHECK(s.disconnect == kStaDiscDeauth && s.error == kStaErrDisconnected && s.step == kStaTeardown);
+    // Completing teardown wipes SAE relay secrets (PMKID, TX/RX payloads)
+    std::memset(s.sae.pmkid, 0xaa, sizeof s.sae.pmkid);
+    s.sae.pmkidSet = true;
+    std::memset(s.sae.lastPayload, 0xbb, 16);
+    s.sae.lastPayloadBytes = 16;
+    s.outLength = 0;
+    s.tdPhase = 6;
+    staRun(s, 2000);
+    CHECK(s.step == kStaStopped && !s.sae.pmkidSet && s.sae.lastPayloadBytes == 0);
+    for (uint8_t b : s.sae.pmkid) CHECK(b == 0);
+    for (uint8_t b : s.sae.lastPayload) CHECK(b == 0);
+  }
+  // Non-teardown fail() also wipes SAE relay secrets
+  {
+    Sta s = makeSaeSta(true, kRsnMgmtCipherBipCmac128, false, false, 22);
+    std::memset(s.sae.pmkid, 0x77, sizeof s.sae.pmkid);
+    s.sae.pmkidSet = true;
+    stadetail::fail(s, kStaErrSecurity, 3000);
+    CHECK(s.step == kStaStopped && !s.sae.pmkidSet);
+    for (uint8_t b : s.sae.pmkid) CHECK(b == 0);
+  }
+  // Bounded FIFO SaePortAuthQueue handles back-to-back AUTH_TX(CONFIRM) + AUTH_TX(VERIFIED) without EBUSY
+  {
+    SaePortAuthQueue q;
+    sm8750_wifi_8021x_auth confirm = {}, verified = {}, out = {};
+    confirm.generation = 7;
+    confirm.transaction = kDot11AuthTransactionConfirm;
+    confirm.payload_len = SM8750_WIFI_8021X_AUTH_CONFIRM_BYTES;
+    std::memset(confirm.payload, 0x33, confirm.payload_len);
+    confirm.pmkid_len = 16;
+    std::memset(confirm.pmkid, 0x44, 16);
+    verified.generation = 7;
+    verified.transaction = SM8750_WIFI_8021X_AUTH_TX_VERIFIED;
+    CHECK(netSaeAuthOffer(q, confirm, 101));
+    CHECK(netSaeAuthOffer(q, verified, 102));
+    CHECK(q.count == 2);
+    // Queue fills up to kSaePortAuthSlots (4) and refuses slot 5
+    CHECK(netSaeAuthOffer(q, verified, 103));
+    CHECK(netSaeAuthOffer(q, verified, 104));
+    CHECK(!netSaeAuthOffer(q, verified, 105));
+    uint32_t seq = 0;
+    CHECK(netSaeAuthTake(q, out, seq) && seq == 101 && out.transaction == kDot11AuthTransactionConfirm &&
+          out.pmkid_len == 16 && out.pmkid[0] == 0x44);
+    for (uint8_t b : q.slots[0].auth.pmkid) CHECK(b == 0);   // wiped on pop
+    for (uint8_t b : q.slots[0].auth.payload) CHECK(b == 0);
+    CHECK(netSaeAuthTake(q, out, seq) && seq == 102 && out.transaction == SM8750_WIFI_8021X_AUTH_TX_VERIFIED);
+    CHECK(q.count == 2);
+    netSaeAuthReset(q);
+    CHECK(q.count == 0 && !netSaeAuthTake(q, out, seq));
+    for (const auto &slot : q.slots) {
+      CHECK(slot.seq == 0 && slot.auth.generation == 0);
+      for (uint8_t b : slot.auth.pmkid) CHECK(b == 0);
+    }
+  }
+}
+
 int main()
 {
   testRfc4493Cmac();
@@ -502,6 +1020,10 @@ int main()
   testSecurityFitsPmf();
   testHostSwIgtkKeys();
   testStaProtectedTeardown();
+  testSaeProfile();
+  testRsnxeParseAndMerge();
+  testSaeWireAndRelay();
+  testStaSaeJoinAndEdgeCases();
   if (failures) {
     std::printf("pmf_sae_host: %d failure(s)\n", failures);
     return 1;

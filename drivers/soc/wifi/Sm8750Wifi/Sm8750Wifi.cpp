@@ -4085,13 +4085,20 @@ bool baEvent(uint32_t id, const uint8_t *payload, uint32_t length)
   return true;
 }
 
+void saeArmExchange();
+void saePortRelayDrain();
+
 bool staHook(void *, uint32_t id, const uint8_t *payload, uint32_t length, uint64_t now)
 {
   if (level8Event(id, payload, length)) return true;
   if (baEvent(id, payload, length)) return true;
   if (bgScanEvent(id, payload, length)) return true;
   if (nameScanEventHook(id, payload, length)) return true;
-  return staOnEvent(gSta, id, payload, length, now);
+  if (staOnEvent(gSta, id, payload, length, now)) {
+    saePortRelayDrain();
+    return true;
+  }
+  return false;
 }
 
 void staNote(void *, int step, const char *what)
@@ -4193,6 +4200,13 @@ void staReport(void *, uint32_t what, uint32_t a, uint32_t b)
          a == kStaTdDeauth ? "our deauthentication sent" : a == kStaTdDown ? "the station down" : a == kStaTdPeerDelete ? "the peer deleted" : "the device stopped",
          (a == kStaTdPeerDelete || a == kStaTdStop) ? (b ? " (answered)" : " (not answered in time)") : "");
     return;
+  case kStaRepSaeArmed:
+    note("level 7: WPA3-SAE authentication armed (%s)", a ? "H2E" : "H&P");
+    saeArmExchange();
+    return;
+  case kStaRepSaeFrame:
+    note("level 7: WPA3-SAE frame %u (%s), %u byte(s)", a, a == kDot11AuthTransactionCommit ? "commit" : "confirm", b);
+    return;
   default:
     return;
   }
@@ -4289,6 +4303,9 @@ bool gPortLinkWanted;             // a LINK message is due (a connect, LINK_QUER
 bool gPortAuthorizeWanted, gPortLeaveWanted;
 uint32_t gPortAuthorizeSeq, gPortLeaveSeq;
 uint16_t gPortLeaveReason;
+SaePortAuthQueue gSaePortAuth;
+uint32_t gSaeAuthPending;
+uint32_t gSaeRelayDrained;
 NetKeys gKeys;
 struct PortResult {
   uint32_t seq, request, detail, generation;
@@ -4307,6 +4324,7 @@ struct Level8 {
   uint32_t eapolLogged = 0, eapolToPort = 0, eapolDropped = 0, eapolNotFromAp = 0, eapolMsg[7] = {};
   uint32_t toEn0 = 0, en0Dropped = 0, keyCommands = 0, keyComplete = 0, keyTimeouts = 0;
   uint32_t portSeq = 0, portOut = 0, portOutFailed = 0;
+  uint32_t saeArmedGeneration = 0;
   uint32_t lastState = SM8750_WIFI_8021X_STATE_IDLE;
   uint16_t lastReason = 0;
   KeyComplete key;
@@ -4553,8 +4571,10 @@ errno_t portDisconnect(kern_ctl_ref, u_int32_t unit, void *)
   IOLockLock(gPortLock);
   if (gCtlUnit == unit) {
     gCtlUnit = 0;
-    // Wipe unsent keys and orphan in-flight client seq while preserving association key state.
+    // Wipe unsent keys and SAE auth payloads and orphan in-flight client seq while preserving association key state.
     netKeysClientDisconnect(gKeys);
+    netSaeAuthReset(gSaePortAuth);
+    __atomic_store_n(&gSaeAuthPending, 0u, __ATOMIC_RELEASE);
     gPortAuthorizeWanted = gPortLeaveWanted = false;
     gPortResultHead = gPortResultTail = 0;
   }
@@ -4585,7 +4605,7 @@ errno_t portSend(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
   bool answerNow = true;
   switch (r.kind) {
   case kNetReqEapol: {
-    if (!live) status = ENOTCONN;
+    if (!live || !link.txEapol) status = ENOTCONN;
     else if (stale) status = ESTALE;
     else {
       static uint8_t frame[14 + SM8750_WIFI_8021X_EAPOL_MAX];   // under gPortLock, as the message buffer
@@ -4621,6 +4641,18 @@ errno_t portSend(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
       gPortLeaveWanted = true;
       gPortLeaveSeq = r.seq;
       gPortLeaveReason = r.reason;
+      answerNow = false;
+    }
+    break;
+  case kNetReqAuth:
+    if (!live || link.txEapol) status = ENOTCONN;
+    else if (stale) status = ESTALE;
+    else if (!netSaeAuthOffer(gSaePortAuth, r.auth, r.seq)) status = EBUSY;
+    else {
+      __atomic_store_n(&gSaeAuthPending, gSaePortAuth.count, __ATOMIC_RELEASE);
+      IOLockLock(gTxLock);
+      if (gTxWaiting) IOLockWakeup(gTxLock, &gTxQueue, true);
+      IOLockUnlock(gTxLock);
       answerNow = false;
     }
     break;
@@ -4829,7 +4861,7 @@ void portSendLink(uint32_t state)
   IOLockUnlock(gNetLock);
   l.aid = gSta.aid;
   l.freq = uint16_t(gSta.choice.freq);
-  l.security = gSta.rsn ? 1 : 0;
+  l.security = gSta.saeActive ? Sm8750WifiSecSae : gSta.rsn ? Sm8750WifiSecWpa2Psk : Sm8750WifiSecOpen;
   l.pairwise = gSta.rsn ? gSta.pairwise : 0;
   l.group = gSta.rsn ? gSta.groupCipher : 0;
   l.akm = gSta.rsn ? gSta.akm : 0;
@@ -4838,13 +4870,62 @@ void portSendLink(uint32_t state)
     const ScanEntry &net = gSta.choice.net;
     l.ap_rsn_len = net.rsnElementLength <= sizeof l.ap_rsn ? net.rsnElementLength : 0;
     for (uint32_t i = 0; i < l.ap_rsn_len; ++i) l.ap_rsn[i] = net.rsnElement[i];
+    if (gSta.saeActive && gSta.saeH2e && !net.rsnxeMalformed && net.rsnxeLength &&
+        uint32_t(l.ap_rsn_len) + net.rsnxeLength <= sizeof l.ap_rsn) {
+      for (uint32_t i = 0; i < net.rsnxeLength; ++i) l.ap_rsn[l.ap_rsn_len + i] = net.rsnxe[i];
+      l.ap_rsn_len = uint8_t(l.ap_rsn_len + net.rsnxeLength);
+    }
+    const uint8_t *pmkid = (gSta.saeActive && gSta.sae.pmkidSet) ? gSta.sae.pmkid : nullptr;
     l.own_rsn_len = uint8_t(netRsnElement(l.own_rsn, sizeof l.own_rsn, gSta.groupCipher, gSta.pairwise, gSta.akm,
-                                          staOwnRsnCaps(gSta)));
+                                          staOwnRsnCaps(gSta), pmkid, gSta.saeActive && gSta.saeH2e));
   }
   if (state == SM8750_WIFI_8021X_STATE_ASSOCIATED) portSendProfile(l.generation);
   uint8_t m[kNetHdrBytes + sizeof l];
   const uint32_t n = netBuildLink(m, sizeof m, ++gL8.portSeq, l);
   if (n) portEnqueue(m, n);
+}
+
+void saeArmExchange()
+{
+  if (!gL8.on || !gNetLock || !gPortLock || !gUserControl.allowed(gUserControl.read())) return;
+  gSaeRelayDrained = 0;
+  IOLockLock(gNetLock);
+  ++gNetLink.generation;
+  gL8.saeArmedGeneration = gNetLink.generation;
+  for (unsigned i = 0; i < 6; ++i) {
+    gNetLink.own[i] = gLink.vdevMac[i];
+    gNetLink.bssid[i] = gSta.bssid[i];
+  }
+  const uint32_t generation = gNetLink.generation;
+  IOLockUnlock(gNetLock);
+  IOLockLock(gPortLock);
+  netSaeAuthReset(gSaePortAuth);
+  __atomic_store_n(&gSaeAuthPending, 0u, __ATOMIC_RELEASE);
+  gPortAuthorizeWanted = gPortLeaveWanted = false;
+  IOLockUnlock(gPortLock);
+  netLinkSnapshot(SM8750_WIFI_8021X_STATE_ASSOCIATED, false, false);
+  gL8.lastState = SM8750_WIFI_8021X_STATE_ASSOCIATED;
+  portSendLink(SM8750_WIFI_8021X_STATE_ASSOCIATED);
+  note("level 8: WPA3-SAE exchange armed (generation %u, %s)", generation, gSta.saeH2e ? "H2E" : "H&P");
+}
+
+void saePortRelayDrain()
+{
+  if (!gL8.on || !gNetLock || !gPortLock) return;
+  if (!gSta.sae.relayId || gSta.sae.relayId == gSaeRelayDrained) return;
+  gSaeRelayDrained = gSta.sae.relayId;
+  IOLockLock(gPortLock);
+  const bool client = gCtlUnit != 0;
+  IOLockUnlock(gPortLock);
+  if (!client || !gSta.sae.relayBytes) return;
+  IOLockLock(gNetLock);
+  const uint32_t generation = gNetLink.generation;
+  IOLockUnlock(gNetLock);
+  static uint8_t m[kNetHdrBytes + sizeof(sm8750_wifi_8021x_auth)];
+  const uint32_t n = netBuildAuthRx(m, sizeof m, ++gL8.portSeq, generation, gSta.sae.relayTransaction,
+                                    gSta.sae.relayStatus, gSta.sae.relayPayload, gSta.sae.relayBytes);
+  if (n) portEnqueue(m, n);
+  netdetail::wipe(m, sizeof m);
 }
 
 // Why receive buffers came back on the release ring (after boot 10f-c: 1891 after the keys, no frame delivered): by source,
@@ -5204,7 +5285,8 @@ void level8Follow(uint64_t now)
     gL8.live = true;
     gL8.associatedAt = now;
     IOLockLock(gNetLock);
-    ++gNetLink.generation;
+    gNetLink.generation = staAssociationGeneration(gL8.saeArmedGeneration, gNetLink.generation);
+    gL8.saeArmedGeneration = 0;
     for (unsigned i = 0; i < 6; ++i) {
       gNetLink.own[i] = gLink.vdevMac[i];
       gNetLink.bssid[i] = gSta.bssid[i];
@@ -5213,6 +5295,8 @@ void level8Follow(uint64_t now)
     IOLockUnlock(gNetLock);
     IOLockLock(gPortLock);
     netKeysReset(gKeys);
+    netSaeAuthReset(gSaePortAuth);
+    __atomic_store_n(&gSaeAuthPending, 0u, __ATOMIC_RELEASE);
     gPortAuthorizeWanted = gPortLeaveWanted = false;
     IOLockUnlock(gPortLock);
     netLinkSnapshot(SM8750_WIFI_8021X_STATE_ASSOCIATED, true, false);
@@ -5282,11 +5366,28 @@ void level8Follow(uint64_t now)
     IOLockUnlock(gTxLock);
     IOLockLock(gPortLock);
     netKeysReset(gKeys);
+    netSaeAuthReset(gSaePortAuth);
+    __atomic_store_n(&gSaeAuthPending, 0u, __ATOMIC_RELEASE);
     gPortAuthorizeWanted = gPortLeaveWanted = false;
     IOLockUnlock(gPortLock);
     gL8.lastState = SM8750_WIFI_8021X_STATE_IDLE;
     portSendLink(SM8750_WIFI_8021X_STATE_IDLE);
     level8Status(now, "at the association's end");
+  }
+  const bool saePreAssoc = gUserControl.allowed(gUserControl.read()) && gSta.saeActive &&
+                           (gSta.step == kStaAuth || gSta.step == kStaAssoc);
+  if (!live && !gL8.live && gL8.saeArmedGeneration && !saePreAssoc) {
+    gL8.saeArmedGeneration = 0;
+    gSaeRelayDrained = 0;
+    gL8.lastReason = uint16_t(gSta.disconnectReason);
+    netLinkSnapshot(SM8750_WIFI_8021X_STATE_IDLE, false, false);
+    IOLockLock(gPortLock);
+    netSaeAuthReset(gSaePortAuth);
+    __atomic_store_n(&gSaeAuthPending, 0u, __ATOMIC_RELEASE);
+    gPortAuthorizeWanted = gPortLeaveWanted = false;
+    IOLockUnlock(gPortLock);
+    gL8.lastState = SM8750_WIFI_8021X_STATE_IDLE;
+    portSendLink(SM8750_WIFI_8021X_STATE_IDLE);
   }
 }
 
@@ -5312,10 +5413,48 @@ void level8Requests(uint64_t now)
   gPortLinkWanted = false;
   IOLockUnlock(gPortLock);
   if (linkWanted) portSendLink(gL8.lastState);
-  if (!gUserControl.allowed(gUserControl.read()) || !gL8.txUp || gSta.outLength) return;   // keys and the authorization once the station is up; the join's own command first
+  if (!gUserControl.allowed(gUserControl.read())) return;
   IOLockLock(gNetLock);
   const uint32_t generation = gNetLink.generation;
   IOLockUnlock(gNetLock);
+  // Pre-association WPA3-SAE AUTH_TX and LEAVE must be drained before gL8.txUp becomes true.
+  if (!gSta.outLength) {
+    sm8750_wifi_8021x_auth auth = {};
+    uint32_t authSeq = 0;
+    IOLockLock(gPortLock);
+    const bool haveAuth = netSaeAuthTake(gSaePortAuth, auth, authSeq);
+    if (haveAuth) __atomic_store_n(&gSaeAuthPending, gSaePortAuth.count, __ATOMIC_RELEASE);
+    IOLockUnlock(gPortLock);
+    if (haveAuth) {
+      int status = 0;
+      if (!gSta.saeActive || gSta.step != kStaAuth) status = ENOTCONN;
+      else if (auth.generation != generation) status = ESTALE;
+      else {
+        const uint32_t d = stadetail::staSaePortAuth(
+            gSta, auth.transaction, auth.status, auth.payload, auth.payload_len,
+            auth.pmkid_len ? auth.pmkid : nullptr, now);
+        status = (d == uint32_t(kSaePortSend) || d == uint32_t(kSaePortVerdict)) ? 0
+                 : d == uint32_t(kSaePortBusy) ? EBUSY : EINVAL;
+      }
+      netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&auth), sizeof auth);
+      portResult(authSeq, SM8750_WIFI_8021X_AUTH_TX, status, 0, generation);
+      if (gSta.outLength) return;
+    }
+  }
+  if (!gL8.txUp && gL8.saeArmedGeneration) {
+    IOLockLock(gPortLock);
+    const bool saeLeave = gPortLeaveWanted;
+    const uint32_t saeLeaveSeq = gPortLeaveSeq;
+    const uint16_t saeLeaveReason = gPortLeaveReason;
+    if (saeLeave) gPortLeaveWanted = false;
+    IOLockUnlock(gPortLock);
+    if (saeLeave) {
+      note("level 8: the 802.1X client aborted SAE (reason %u): the join is taken down", saeLeaveReason);
+      staStop(gSta, now);
+      portResult(saeLeaveSeq, SM8750_WIFI_8021X_LEAVE, 0, 0, generation);
+    }
+  }
+  if (!gL8.txUp || gSta.outLength) return;   // keys and the authorization once the station is up; the join's own command first
   // a key's completion, or its time running out
   if (gKeys.inFlight && (gL8.keyAnswered || now > gKeys.inFlightAt + 2000)) {
     const bool answered = gL8.keyAnswered;
@@ -5491,7 +5630,7 @@ void waitForTx(bool blocked)
 {
   IOLockLock(gTxLock);
   if (netShouldWait(gTxQueue, blocked)) {
-    if (dpTrafficPending(gDp)) {
+    if (dpTrafficPending(gDp) || __atomic_load_n(&gSaeAuthPending, __ATOMIC_ACQUIRE)) {
       IOLockUnlock(gTxLock);
       return;
     }
@@ -5499,7 +5638,8 @@ void waitForTx(bool blocked)
     // WBM/RX still use the 2 ms hardware poll from Wi-Fi pin 3365412e Sm8750Wifi.cpp.
     clock_interval_to_deadline(2, kMillisecondScale, &deadline);
     gTxWaiting = !blocked;
-    IOLockSleepDeadline(gTxLock, &gTxQueue, deadline, THREAD_UNINT);
+    if (!__atomic_load_n(&gSaeAuthPending, __ATOMIC_ACQUIRE))
+      IOLockSleepDeadline(gTxLock, &gTxQueue, deadline, THREAD_UNINT);
     gTxWaiting = false;
   }
   IOLockUnlock(gTxLock);
@@ -5537,9 +5677,11 @@ void level8End(IOService *owner, uint64_t now)
 {
   if (!gL8.on) return;
   reportStack("level 8 ends");
-  if (gL8.live) {
+  if (gL8.live || gL8.saeArmedGeneration) {
     gL8.live = false;
     gL8.txUp = false;
+    gL8.saeArmedGeneration = 0;
+    gSaeRelayDrained = 0;
     dpTxStop(gDp);
     netLinkSnapshot(SM8750_WIFI_8021X_STATE_IDLE, false, false);
     if (gNetToldUp) netTellLink(false);
@@ -5551,6 +5693,8 @@ void level8End(IOService *owner, uint64_t now)
   IOLockUnlock(gTxLock);
   IOLockLock(gPortLock);
   netKeysReset(gKeys);
+  netSaeAuthReset(gSaePortAuth);
+  __atomic_store_n(&gSaeAuthPending, 0u, __ATOMIC_RELEASE);
   IOLockUnlock(gPortLock);
   level8Pointers(now, "at its end");
   level8Status(now, "at its end");
@@ -5604,7 +5748,8 @@ __attribute__((noinline)) bool clientWaitHold(uint64_t now, uint64_t &waitFrom, 
       !gCtlRegistered)
     return false;
   IOLockLock(gProfileLock);
-  const bool wpa2 = gProfileSet && gProfileGeneration != generationSeen && gProfile.security == Sm8750WifiSecWpa2Psk;
+  const bool wpa2 = gProfileSet && gProfileGeneration != generationSeen &&
+                    (gProfile.security == Sm8750WifiSecWpa2Psk || gProfile.security == Sm8750WifiSecSae);
   IOLockUnlock(gProfileLock);
   if (!wpa2) return false;
   IOLockLock(gPortLock);
@@ -6057,6 +6202,7 @@ __attribute__((noinline)) void ladderReset()
   linkReset(gLink);
   gLinkRunning = false;
   staPmfReset(gSta);
+  saeRelayReset(gSta.sae);
   renew(gSta);
   for (StaDma &f : gStaFrames) renew(f);
   renew(gStaReoq);
@@ -6603,8 +6749,9 @@ int level7(IOService *owner)
   const int at = done ? gSta.step : gSta.failedStep;
   note("level 7: %s after %llu ms (step %d: %s%s%s); %s; %u join(s)", done ? "done" : stoppedOnRequest ? "stopped on request" : "stopped",
        (unsigned long long)(nowMs() - started), at, staStepName(at), done ? "" : ", ", done ? "" : staErrorName(gSta.error),
-       gSta.akm == kRsnAkmPskSha256 ? "WPA2-PSK-SHA256 (CCMP, PMF)"
-                                    : gSta.rsn ? "WPA2-PSK (CCMP, PSK)" : gSta.profileSet ? "open" : "no profile", joins);
+       gSta.saeActive ? "WPA3-SAE (CCMP, SAE)"
+                      : gSta.akm == kRsnAkmPskSha256 ? "WPA2-PSK-SHA256 (CCMP, PMF)"
+                      : gSta.rsn ? "WPA2-PSK (CCMP, PSK)" : gSta.profileSet ? "open" : "no profile", joins);
   note("level 7: %u command(s) (%u transport wait(s)), %u event(s), %u management frame(s) of the join and %u of others, %u "
        "frame(s) sent, %u acknowledged",
        gSta.commands, sendWaits, gSta.events, gSta.mgmtOurs, gSta.mgmtOthers, gSta.descId, gSta.txAcked);
@@ -6625,8 +6772,9 @@ int level7(IOService *owner)
   snprintf(state, sizeof state, "step %d %s%s%s; aid %u, status %u/%u, %s", at, staStepName(at), done ? "" : ": ",
            done ? "" : staErrorName(gSta.error), gSta.aid, gSta.authStatus, gSta.assocStatus, staDisconnectName(gSta.disconnect));
   owner->setProperty("sm8750-wifi-level7", state);
-  // The profile's copy and PMF key material in the join are wiped: the name and keys do not linger.
+  // The profile's copy and PMF/SAE key material in the join are wiped: the name and secrets do not linger.
   staPmfReset(gSta);
+  saeRelayReset(gSta.sae);
   for (unsigned i = 0; i < kSsidMax; ++i) gSta.ssid[i] = 0;
   for (unsigned i = 0; i < kSsidMax; ++i) gSta.choice.net.ssidRaw[i] = 0;
   for (unsigned i = 0; i < sizeof gSta.choice.net.ssid; ++i) gSta.choice.net.ssid[i] = 0;

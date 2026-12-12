@@ -112,6 +112,12 @@ struct SaeRelay {
 
 inline void saeRelayReset(SaeRelay &r)
 {
+  auto wipe = [](volatile uint8_t *p, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) p[i] = 0;
+  };
+  wipe(r.lastPayload, sizeof r.lastPayload);
+  wipe(r.pmkid, sizeof r.pmkid);
+  wipe(r.relayPayload, sizeof r.relayPayload);
   const uint32_t commitsTx = r.commitsTx, confirmsTx = r.confirmsTx, commitsRx = r.commitsRx, confirmsRx = r.confirmsRx;
   const uint32_t refused = r.refused, dropped = r.dropped, timeouts = r.timeouts;
   const uint32_t verified = r.verified, confirmMismatch = r.confirmMismatch;

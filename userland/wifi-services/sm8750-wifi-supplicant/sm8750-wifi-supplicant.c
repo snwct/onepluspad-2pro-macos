@@ -6,14 +6,14 @@
 //   sm8750-wifi-supplicant [--profile FILE] [--once]   run as root (a LaunchDaemon); FILE defaults to the root-only join profile
 //   sm8750-wifi-supplicant --self-test                 the crypto against published vectors and a full exchange against a model
 //
-// What it does: reads the join profile (ssid=, security=wpa2-psk, psk= : a passphrase of 8-63 characters or 64 hex digits)
-// from a root:wheel mode-600 file in a mode-700 root directory, derives the PMK, connects to the port and waits. On LINK state 1
-// it answers message 1 of the four-way handshake with message 2, checks message 3 (replay counter, MIC, the access point's RSN
-// element against the one the kext saw in its beacon), unwraps the group key (and IGTK for PMF/802.11w), answers with message 4,
-// hands the pairwise, group, and IGTK keys to the kext (KEY) and opens the port (AUTHORIZE). Group rekeys (group message 1) are
-// answered with group message 2 and new KEY(s). Supports AKM 00-0F-AC:2 (PSK, PRF-384/HMAC-SHA1-128) and AKM 00-0F-AC:6
-// (PSK-SHA256, KDF-384/AES-128-CMAC). A wrong MIC on message 3 after three tries, or no message 1 within 10 s, ends the
-// association (LEAVE). Crypto: CommonCrypto (PBKDF2-HMAC-SHA1, HMAC-SHA1/SHA256, AES-128-ECB for CMAC, AES key wrap).
+// What it does: reads the join profile (ssid=, security=wpa2-psk|wpa3-sae, psk=) from a root:wheel mode-600 file in a
+// mode-700 root directory (or receives an ephemeral menu profile over the 802.1X socket), connects to the port and waits.
+// For WPA3-SAE (AKM 00-0F-AC:8, group 19 H&P and H2E), runs the pre-association Dragonfly Commit/Confirm exchange over
+// AUTH_TX/AUTH_RX and derives the PMK and PMKID. On LINK state 1, runs the four-way handshake (AKM 2 PSK/HMAC-SHA1-128,
+// AKM 6 PSK-SHA256/AES-128-CMAC, AKM 8 SAE/AES-128-CMAC), verifies AP RSNE and RSNXE against the beacon, installs PTK,
+// GTK, and IGTK (PMF/802.11w), and opens the port (AUTHORIZE). Group rekeys (group message 1) install new GTK/IGTK keys.
+// A wrong MIC on message 3 after three tries, or no message 1 within 10 s, ends the association (LEAVE).
+// Crypto: CommonCrypto (PBKDF2-HMAC-SHA1, HMAC-SHA1/SHA256, AES-128-ECB for CMAC, AES key wrap) and SaeP256.h/SaeCrypto.h.
 //
 // Logged (syslog, facility daemon, and stderr): states, message numbers, lengths and results only; never the network's name,
 // a passphrase, a key, a nonce or an address.
@@ -38,6 +38,7 @@
 #include <unistd.h>
 
 #include "../../../drivers/soc/wifi/Sm8750Wifi/Sm8750WifiNet.h"
+#include "SaeCrypto.h"
 
 #define DEFAULT_PROFILE "/private/var/db/sm8750-wifi/profile"
 
@@ -202,15 +203,28 @@ static void aes_cmac_128(const uint8_t key[16], const uint8_t *msg, size_t len, 
   wipe(x, sizeof x); wipe(y, sizeof y); wipe(last, sizeof last);
 }
 
+static void cc_hmac_sha256(const uint8_t *k, size_t kl, const uint8_t *d, size_t dl, uint8_t out[32])
+{
+  CCHmac(kCCHmacAlgSHA256, k, kl, d, dl, out);
+}
+
+static void cc_rand_bytes(uint8_t *out, size_t n)
+{
+  arc4random_buf(out, n);
+}
+
+static const struct sae_ops gSaeOps = { .hmac_sha256 = cc_hmac_sha256, .rand_bytes = cc_rand_bytes };
+
 static uint16_t key_desc_version(uint8_t akm)
 {
+  if (akm == 8) return 0;   // IEEE 802.11-2020 Table 12-11: AKM 00-0F-AC:8 (SAE, AKM-defined)
   if (akm == 6) return 3;   // IEEE 802.11-2020 Table 12-11: AKM 00-0F-AC:6 (PSK-SHA256)
   return 2;                 // AKM 00-0F-AC:2 (PSK, HMAC-SHA1-128 + AES key wrap)
 }
 
 static bool akm_uses_sha256(uint8_t akm)
 {
-  return akm == 6;
+  return akm == 6 || akm == 8;
 }
 
 static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
@@ -266,18 +280,46 @@ static uint64_t le48_of(const uint8_t *p)
   return v;
 }
 
-// Decrypted Key Data parser: verifies the AP's RSN element against the beacon's and extracts GTK (00-0F-AC type 1)
-// and optional IGTK (00-0F-AC type 9: IEEE 802.11-2020 Table 12-9, key ID 4/5 + 6-byte IPN + 16-byte BIP-CMAC-128 key).
+// Locate a specific 802.11 TLV element inside a concatenated IE buffer (e.g. RSNE optionally followed by RSNXE).
+static bool find_ie(const uint8_t *buf, size_t len, uint8_t target_id, const uint8_t **elem, size_t *elem_len)
+{
+  for (size_t i = 0; i + 2 <= len;) {
+    uint8_t id = buf[i], elen = buf[i + 1];
+    if (i + 2 + elen > len) return false;
+    if (id == target_id) { *elem = buf + i; *elem_len = 2 + (size_t)elen; return true; }
+    i += 2 + (size_t)elen;
+  }
+  return false;
+}
+
+static bool ap_rsn_has_h2e(const uint8_t *buf, size_t len)
+{
+  const uint8_t *rsnxe = NULL;
+  size_t rsnxe_len = 0;
+  return find_ie(buf, len, SM8750_WIFI_RSNXE_ID, &rsnxe, &rsnxe_len) && rsnxe_len >= 3 &&
+         (rsnxe[2] & SM8750_WIFI_RSNXE_H2E) != 0;
+}
+
+// Decrypted Key Data parser: verifies the AP's RSNE (and RSNXE when advertised in beacon/LINK) and extracts GTK
+// (00-0F-AC type 1) and optional IGTK (00-0F-AC type 9: IEEE 802.11-2020 Table 12-9, key ID 4/5 + 6-byte IPN + 16-byte key).
 static int parse_key_data(const uint8_t *d, size_t n, const uint8_t *ap_rsn, size_t ap_rsn_len, bool want_rsn,
                           struct parsed_keys *out)
 {
   memset(out, 0, sizeof *out);
-  bool rsn_ok = !want_rsn;
+  const uint8_t *exp_rsn = NULL, *exp_rsnxe = NULL;
+  size_t exp_rsn_len = 0, exp_rsnxe_len = 0;
+  if (want_rsn) {
+    if (!find_ie(ap_rsn, ap_rsn_len, 48, &exp_rsn, &exp_rsn_len)) return -2;
+    find_ie(ap_rsn, ap_rsn_len, SM8750_WIFI_RSNXE_ID, &exp_rsnxe, &exp_rsnxe_len);
+  }
+  bool rsn_ok = !want_rsn, rsnxe_ok = !want_rsn || exp_rsnxe == NULL;
   for (size_t i = 0; i + 2 <= n;) {
     uint8_t id = d[i], len = d[i + 1];
     if (id == 0xdd && len == 0) break;                    // padding
     if (i + 2 + len > n) return -1;
-    if (id == 48 && want_rsn) rsn_ok = (size_t)len + 2 == ap_rsn_len && memcmp(d + i, ap_rsn, ap_rsn_len) == 0;
+    if (id == 48 && want_rsn) rsn_ok = (size_t)len + 2 == exp_rsn_len && memcmp(d + i, exp_rsn, exp_rsn_len) == 0;
+    if (id == SM8750_WIFI_RSNXE_ID && want_rsn && exp_rsnxe)
+      rsnxe_ok = (size_t)len + 2 == exp_rsnxe_len && memcmp(d + i, exp_rsnxe, exp_rsnxe_len) == 0;
     if (id == 0xdd && len >= 6 && d[i + 2] == 0x00 && d[i + 3] == 0x0f && d[i + 4] == 0xac) {
       if (d[i + 5] == 1) {
         size_t gl = (size_t)len - 6;
@@ -297,7 +339,7 @@ static int parse_key_data(const uint8_t *d, size_t n, const uint8_t *ap_rsn, siz
     }
     i += 2 + (size_t)len;
   }
-  if (!rsn_ok) return -2;
+  if (!rsn_ok || !rsnxe_ok) return -2;
   return (out->have_gtk || (!want_rsn && out->have_igtk)) ? 0 : -3;
 }
 
@@ -338,6 +380,18 @@ static int send_request(send_fn send, void *ctx, uint16_t type, uint32_t generat
 {
   struct sm8750_wifi_8021x_request r = { .generation = generation, .reason = reason };
   return send(ctx, type, &r, sizeof r, NULL, 0);
+}
+
+static int send_auth(send_fn send, void *ctx, uint32_t generation, uint16_t tx, uint16_t status,
+                     const uint8_t *payload, uint16_t payload_len, const uint8_t *pmkid, uint8_t pmkid_len)
+{
+  struct sm8750_wifi_8021x_auth a = { .generation = generation, .transaction = tx, .payload_len = payload_len,
+                                      .status = status, .pmkid_len = pmkid_len };
+  if (payload && payload_len) memcpy(a.payload, payload, payload_len);
+  if (pmkid && pmkid_len) memcpy(a.pmkid, pmkid, pmkid_len);
+  int rc = send(ctx, SM8750_WIFI_8021X_AUTH_TX, &a, sizeof a, NULL, 0);
+  wipe(&a, sizeof a);
+  return rc;
 }
 
 static void derive_ptk(const uint8_t pmk[32], struct handshake *h)
@@ -464,8 +518,25 @@ struct profile {
   uint8_t ssid[32];
   size_t ssid_len;
   char psk[65];
-  bool wpa2;
+  size_t psk_len;
+  uint8_t security;   // 0 open, 1 WPA2-PSK, 2 WPA3-SAE
 };
+
+static bool is_hex_byte(uint8_t c)
+{
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static bool sae_password_valid(const uint8_t *pw, size_t len)
+{
+  if (len < 8 || len > 64) return false;
+  bool all_hex = true;
+  for (size_t i = 0; i < len; i++) {
+    if (pw[i] < 0x20 || pw[i] == 0x7f) return false;
+    all_hex = all_hex && is_hex_byte(pw[i]);
+  }
+  return !(len == 64 && all_hex);
+}
 
 static int read_profile(const char *path, struct profile *p)
 {
@@ -495,20 +566,42 @@ static int read_profile(const char *path, struct profile *p)
   }
   buf[n] = 0;
   for (char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
+    size_t ll = strlen(line);
+    if (ll && line[ll - 1] == '\r') line[--ll] = 0;
     if (!strncmp(line, "ssid=", 5)) { p->ssid_len = strlen(line + 5); if (p->ssid_len > 32) p->ssid_len = 0; else memcpy(p->ssid, line + 5, p->ssid_len); }
-    else if (!strncmp(line, "psk=", 4)) { if (strlen(line + 4) <= 64) snprintf(p->psk, sizeof p->psk, "%s", line + 4); }
-    else if (!strncmp(line, "security=", 9)) p->wpa2 = !strcmp(line + 9, "wpa2-psk");
+    else if (!strncmp(line, "psk=", 4)) {
+      size_t pl = strlen(line + 4);
+      if (pl <= 64) { memcpy(p->psk, line + 4, pl); p->psk[pl] = 0; p->psk_len = pl; }
+    } else if (!strncmp(line, "security=", 9)) {
+      if (!strcmp(line + 9, "wpa2-psk")) p->security = 1;
+      else if (!strcmp(line + 9, "wpa3-sae")) p->security = 2;
+      else p->security = 0;
+    }
   }
   wipe(buf, sizeof buf);
-  size_t pl = strlen(p->psk);
-  if (!p->ssid_len || !p->wpa2 || pl < 8) { say("the profile lacks a name, WPA2-PSK or a passphrase of 8-64 characters"); return -1; }
-  say("profile read: a network name of %zu byte(s), WPA2-PSK, a passphrase of %zu character(s)", p->ssid_len, pl);
+  if (!p->ssid_len || (p->security != 1 && p->security != 2)) {
+    say("the profile lacks a name or WPA2-PSK/WPA3-SAE security");
+    wipe(p, sizeof *p);
+    return -1;
+  }
+  if (p->security == 1 && p->psk_len < 8) {
+    say("the WPA2-PSK profile lacks a passphrase of 8-64 characters");
+    wipe(p, sizeof *p);
+    return -1;
+  }
+  if (p->security == 2 && !sae_password_valid((const uint8_t *)p->psk, p->psk_len)) {
+    say("the WPA3-SAE profile carries an invalid passphrase");
+    wipe(p, sizeof *p);
+    return -1;
+  }
+  say("profile read: a network name of %zu byte(s), %s, a passphrase of %zu character(s)",
+      p->ssid_len, p->security == 2 ? "WPA3-SAE" : "WPA2-PSK", p->psk_len);
   return 0;
 }
 
 static int pmk_of_profile(const struct profile *p, uint8_t pmk[32])
 {
-  size_t pl = strlen(p->psk);
+  size_t pl = p->psk_len;
   if (pl == 64) {                                   // a raw PSK in hex
     for (int i = 0; i < 32; i++) { unsigned v; if (sscanf(p->psk + 2 * i, "%2x", &v) != 1) return -1; pmk[i] = (uint8_t)v; }
     return 0;
@@ -516,12 +609,12 @@ static int pmk_of_profile(const struct profile *p, uint8_t pmk[32])
   return pmk_from_passphrase(p->psk, p->ssid, p->ssid_len, pmk);
 }
 
-// The PMK of the profile file as it is now: read again only when the file changed (its inode, size or time), so a profile placed
-// or replaced while the daemon runs is taken at the next association, and the daemon never has to exit for want of one (an exit
-// left launchd's 10 s respawn throttle between the daemon and the port: the access point's message 1 came and went unanswered).
+// Cached credential from the profile file (reloaded on inode/size/mtime change) or ephemeral menu profile.
 struct pmk_state {
-  bool have;
+  bool have;           // PBKDF2-SHA1 PMK valid (WPA2-PSK / PSK-SHA256)
+  bool have_sae;       // raw passphrase + SSID valid (WPA3-SAE)
   uint8_t pmk[32];
+  struct profile sae_prof;
   ino_t ino;
   off_t size;
   struct timespec mtime;
@@ -531,37 +624,46 @@ static bool load_pmk(const char *path, struct pmk_state *ps)
 {
   struct stat st;
   bool stamped = lstat(path, &st) == 0;
-  if (stamped && ps->have && st.st_ino == ps->ino && st.st_size == ps->size && st.st_mtimespec.tv_sec == ps->mtime.tv_sec &&
-      st.st_mtimespec.tv_nsec == ps->mtime.tv_nsec)
+  if (stamped && (ps->have || ps->have_sae) && st.st_ino == ps->ino && st.st_size == ps->size &&
+      st.st_mtimespec.tv_sec == ps->mtime.tv_sec && st.st_mtimespec.tv_nsec == ps->mtime.tv_nsec)
     return true;
   wipe(ps->pmk, sizeof ps->pmk);
+  wipe(&ps->sae_prof, sizeof ps->sae_prof);
   ps->have = false;
+  ps->have_sae = false;
   struct profile prof;
   if (!stamped || read_profile(path, &prof) != 0) return false;
-  bool ok = pmk_of_profile(&prof, ps->pmk) == 0;
-  wipe(&prof, sizeof prof);
-  if (!ok) { say("the PMK could not be derived"); wipe(ps->pmk, sizeof ps->pmk); return false; }
-  ps->have = true;
+  if (prof.security == 2) {
+    ps->sae_prof = prof;
+    ps->have_sae = true;
+    wipe(&prof, sizeof prof);
+  } else {
+    bool ok = pmk_of_profile(&prof, ps->pmk) == 0;
+    wipe(&prof, sizeof prof);
+    if (!ok) { say("the PMK could not be derived"); wipe(ps->pmk, sizeof ps->pmk); return false; }
+    ps->have = true;
+  }
   ps->ino = st.st_ino;
   ps->size = st.st_size;
   ps->mtime = st.st_mtimespec;
   return true;
 }
 
-// A menu association has no profile file.  The kext sends the validated
-// credential over the privileged 802.1X socket; keep it in this process only,
-// with the same length-only logging as the file path.
+// A menu association has no profile file. The kext sends the validated credential over the privileged 802.1X socket;
+// keep it in this process only, with the same length-only logging as the file path.
 static bool profile_from_wire(const struct sm8750_wifi_8021x_profile *wire, struct profile *out)
 {
   if (!wire || wire->version != SM8750_WIFI_8021X_PROFILE_VERSION || wire->ssid_len < 1 || wire->ssid_len > 32 ||
-      wire->psk_len > 64 || (wire->security != 0 && wire->security != 1))
+      wire->psk_len > 64 || wire->security > 2)
     return false;
   if (wire->security == 1 && wire->psk_len != 64 && (wire->psk_len < 8 || wire->psk_len > 63)) return false;
+  if (wire->security == 2 && !sae_password_valid(wire->psk, wire->psk_len)) return false;
   if (wire->security == 0 && wire->psk_len != 0) return false;
   memset(out, 0, sizeof *out);
   out->ssid_len = wire->ssid_len;
   memcpy(out->ssid, wire->ssid, out->ssid_len);
-  out->wpa2 = wire->security == 1;
+  out->security = wire->security;
+  out->psk_len = wire->psk_len;
   if (wire->psk_len) memcpy(out->psk, wire->psk, wire->psk_len);
   out->psk[wire->psk_len] = 0;
   return true;
@@ -570,13 +672,76 @@ static bool profile_from_wire(const struct sm8750_wifi_8021x_profile *wire, stru
 static bool set_pmk_profile(const struct profile *prof, struct pmk_state *ps)
 {
   wipe(ps->pmk, sizeof ps->pmk);
+  wipe(&ps->sae_prof, sizeof ps->sae_prof);
   ps->have = false;
-  if (!prof || !prof->wpa2 || pmk_of_profile(prof, ps->pmk) != 0) return false;
-  ps->have = true;
+  ps->have_sae = false;
+  if (!prof) return false;
+  if (prof->security == 2) {
+    ps->sae_prof = *prof;
+    ps->have_sae = true;
+  } else if (prof->security == 1) {
+    if (pmk_of_profile(prof, ps->pmk) != 0) return false;
+    ps->have = true;
+  } else {
+    return false;
+  }
   ps->ino = 0;
   ps->size = 0;
   memset(&ps->mtime, 0, sizeof ps->mtime);
   return true;
+}
+
+static bool start_sae_exchange(struct sae_ctx *sae, const struct handshake *h, const struct profile *cred,
+                               send_fn send, void *ctx)
+{
+  bool h2e = ap_rsn_has_h2e(h->ap_rsn, h->ap_rsn_len);
+  uint8_t commit[SM8750_SAE_COMMIT_LEN];
+  if (!sae_start_commit(sae, &gSaeOps, h2e, cred->ssid, cred->ssid_len, (const uint8_t *)cred->psk, cred->psk_len,
+                        h->spa, h->aa, commit)) {
+    say("WPA3-SAE: failed to derive PWE or commit (generation %u)", h->generation);
+    return false;
+  }
+  int rc = send_auth(send, ctx, h->generation, SM8750_WIFI_8021X_AUTH_TX_COMMIT,
+                     h2e ? SM8750_WIFI_SAE_H2E_STATUS : 0, commit, sizeof commit, NULL, 0);
+  wipe(commit, sizeof commit);
+  say("WPA3-SAE (%s): commit sent (generation %u): %d", h2e ? "H2E" : "H&P", h->generation, rc);
+  return rc == 0;
+}
+
+// Handle one AP SAE auth frame relayed over AUTH_RX; returns 1 when peer confirm verified (sae->pmk ready),
+// 0 while exchange continues or on reflected commit, -1 on protocol error or confirm mismatch.
+static int on_auth_rx(struct sae_ctx *sae, uint32_t generation, const struct sm8750_wifi_8021x_auth *a,
+                      send_fn send, void *ctx)
+{
+  if (!sae->active) return -1;
+  if (a->transaction == SM8750_WIFI_8021X_AUTH_TX_COMMIT) {
+    uint16_t want_status = sae->h2e ? SM8750_WIFI_SAE_H2E_STATUS : 0;
+    if (a->payload_len != SM8750_SAE_COMMIT_LEN || a->status != want_status) {
+      say("WPA3-SAE: bad peer commit (len %u, status %u, want %u)", a->payload_len, a->status, want_status);
+      return -1;
+    }
+    uint8_t confirm[SM8750_SAE_CONFIRM_LEN], pmkid[16];
+    int r = sae_process_peer_commit(sae, &gSaeOps, a->payload, confirm, pmkid);
+    if (r == 0) { say("WPA3-SAE: reflected peer commit ignored"); return 0; }
+    if (r < 0) { say("WPA3-SAE: peer commit rejected (invalid scalar/point)"); return -1; }
+    int rc = send_auth(send, ctx, generation, SM8750_WIFI_8021X_AUTH_TX_CONFIRM, 0, confirm, sizeof confirm, pmkid, 16);
+    wipe(confirm, sizeof confirm);
+    wipe(pmkid, sizeof pmkid);
+    say("WPA3-SAE: peer commit processed, confirm + PMKID sent: %d", rc);
+    return rc == 0 ? 0 : -1;
+  }
+  if (a->transaction == SM8750_WIFI_8021X_AUTH_TX_CONFIRM) {
+    if (a->payload_len != SM8750_SAE_CONFIRM_LEN || a->status != 0) {
+      say("WPA3-SAE: bad peer confirm (len %u, status %u)", a->payload_len, a->status);
+      return -1;
+    }
+    bool ok = sae_verify_peer_confirm(sae, &gSaeOps, a->payload);
+    int rc = send_auth(send, ctx, generation, ok ? SM8750_WIFI_8021X_AUTH_TX_VERIFIED : SM8750_WIFI_8021X_AUTH_TX_MISMATCH,
+                       0, NULL, 0, NULL, 0);
+    say("WPA3-SAE: peer confirm %s (verdict sent: %d)", ok ? "verified" : "MISMATCH", rc);
+    return (ok && rc == 0) ? 1 : -1;
+  }
+  return -1;
 }
 
 // --------------------------------------------------------------------------------------------------------- the socket
@@ -622,6 +787,10 @@ static int run(const char *profile_path, bool once)
   say("connected to the 802.1X port");
   sock_send(NULL, SM8750_WIFI_8021X_LINK_QUERY, &(struct sm8750_wifi_8021x_request){0}, sizeof(struct sm8750_wifi_8021x_request), NULL, 0);
   struct handshake h = {0};
+  struct sae_ctx sae = {0};
+  uint8_t sae_pmk[32] = {0};
+  bool sae_pmk_ready = false;
+  uint32_t sae_pmk_generation = 0;
   struct profile menu_profile = {0};
   bool menu_profile_valid = false;
   uint32_t menu_profile_generation = 0;
@@ -653,9 +822,13 @@ static int run(const char *profile_path, bool once)
       if (profile_from_wire(&wire, &menu_profile)) {
         menu_profile_valid = true;
         menu_profile_generation = wire.generation;
-        if (menu_profile_generation == h.generation && menu_profile.wpa2 && !set_pmk_profile(&menu_profile, &ps)) {
-          menu_profile_valid = false;
-          say("the menu join profile's key could not be derived (generation %u)", wire.generation);
+        if (menu_profile_generation == h.generation && menu_profile.security) {
+          if (!set_pmk_profile(&menu_profile, &ps)) {
+            menu_profile_valid = false;
+            say("the menu join profile's key could not be derived (generation %u)", wire.generation);
+          } else if (h.akm == 8 && ps.have_sae && !sae.commit_sent && !sae_pmk_ready) {
+            start_sae_exchange(&sae, &h, &ps.sae_prof, sock_send, NULL);
+          }
         }
       } else {
         say("the menu join profile message was refused (invalid lengths or security kind)");
@@ -666,6 +839,10 @@ static int run(const char *profile_path, bool once)
       memcpy(&l, body, sizeof l);
       if (l.state == SM8750_WIFI_8021X_STATE_ASSOCIATED && l.generation != h.generation) {
         wipe(&h, sizeof h);
+        sae_ctx_wipe(&sae);
+        wipe(sae_pmk, sizeof sae_pmk);
+        sae_pmk_ready = false;
+        sae_pmk_generation = 0;
         h.generation = l.generation;
         memcpy(h.aa, l.bssid, 6);
         memcpy(h.spa, l.own, 6);
@@ -674,38 +851,92 @@ static int run(const char *profile_path, bool once)
         memcpy(h.ap_rsn, l.ap_rsn, h.ap_rsn_len);
         memcpy(h.own_rsn, l.own_rsn, h.own_rsn_len);
         h.pairwise = l.pairwise; h.group = l.group; h.akm = l.akm;
-        associated_at = time(NULL);
-        say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): the four-way handshake's turn",
-            l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm);
-        if (menu_profile_valid && menu_profile_generation == l.generation && menu_profile.wpa2) {
-          if (!set_pmk_profile(&menu_profile, &ps)) {
+        associated_at = (l.akm == 8 && l.aid == 0) ? 0 : time(NULL);
+        say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): %s",
+            l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm,
+            (l.akm == 8 && l.aid == 0) ? "WPA3-SAE pre-association" : "the four-way handshake's turn");
+        bool cred_ok = false;
+        if (menu_profile_valid && menu_profile_generation == l.generation && menu_profile.security) {
+          cred_ok = set_pmk_profile(&menu_profile, &ps);
+          if (!cred_ok) {
             menu_profile_valid = false;
             say("the menu join profile's key could not be derived (generation %u)", l.generation);
           }
-        } else if (!load_pmk(profile_path, &ps)) {
+        } else {
+          cred_ok = load_pmk(profile_path, &ps);
+        }
+        if (l.akm == 8) {
+          if (cred_ok && ps.have_sae) {
+            if (!start_sae_exchange(&sae, &h, &ps.sae_prof, sock_send, NULL)) {
+              send_request(sock_send, NULL, SM8750_WIFI_8021X_LEAVE, h.generation, 15);
+            }
+          } else {
+            say("no usable WPA3-SAE join profile (generation %u)", l.generation);
+          }
+        } else if (!cred_ok) {
           say("no usable join profile: the four-way handshake cannot run (generation %u)", l.generation);
         }
+      } else if (l.state == SM8750_WIFI_8021X_STATE_ASSOCIATED && l.generation == h.generation) {
+        // Post-SAE association completion on the same generation: refresh own_rsn (40-byte PMKID RSNE + optional RSNXE)
+        // and ap_rsn without wiping the SAE-derived PMK.
+        h.ap_rsn_len = l.ap_rsn_len <= 64 ? l.ap_rsn_len : 0;
+        h.own_rsn_len = l.own_rsn_len <= 64 ? l.own_rsn_len : 0;
+        memcpy(h.ap_rsn, l.ap_rsn, h.ap_rsn_len);
+        memcpy(h.own_rsn, l.own_rsn, h.own_rsn_len);
+        h.pairwise = l.pairwise; h.group = l.group; h.akm = l.akm;
+        if (l.aid != 0 && h.state == 0) associated_at = time(NULL);
+        say("link refreshed (generation %u, AID %u, own_rsn %zu bytes, AKM %u)",
+            l.generation, l.aid, h.own_rsn_len, l.akm);
       } else if (l.state == SM8750_WIFI_8021X_STATE_AUTHORIZED) {
         say("the port is open (generation %u)", l.generation);
       } else if (l.state == SM8750_WIFI_8021X_STATE_IDLE) {
         say("not associated (generation %u, reason %u)", l.generation, l.reason);
         wipe(h.ptk, sizeof h.ptk);
+        sae_ctx_wipe(&sae);
+        wipe(sae_pmk, sizeof sae_pmk);
+        sae_pmk_ready = false;
+        sae_pmk_generation = 0;
         h.state = 0; associated_at = 0;
         if (once && h.generation) break;
       }
+    } else if (hd.type == SM8750_WIFI_8021X_AUTH_RX && body_len == sizeof(struct sm8750_wifi_8021x_auth)) {
+      struct sm8750_wifi_8021x_auth a;
+      memcpy(&a, body, sizeof a);
+      if (a.generation == h.generation && h.akm == 8) {
+        int rc = on_auth_rx(&sae, h.generation, &a, sock_send, NULL);
+        if (rc == 1) {
+          memcpy(sae_pmk, sae.pmk, sizeof sae_pmk);
+          sae_pmk_ready = true;
+          sae_pmk_generation = h.generation;
+          sae_ctx_wipe(&sae);
+        } else if (rc < 0) {
+          sae_ctx_wipe(&sae);
+          wipe(sae_pmk, sizeof sae_pmk);
+          sae_pmk_ready = false;
+          sae_pmk_generation = 0;
+        }
+      }
+      wipe(&a, sizeof a);
     } else if (hd.type == SM8750_WIFI_8021X_EAPOL_RX && body_len >= sizeof(struct sm8750_wifi_8021x_eapol)) {
       struct sm8750_wifi_8021x_eapol e;
       memcpy(&e, body, sizeof e);
       if (e.generation != h.generation || sizeof e + e.pdu_len > body_len) continue;
-      if (!ps.have && menu_profile_valid && menu_profile_generation == h.generation) set_pmk_profile(&menu_profile, &ps);
-      if (!ps.have && !load_pmk(profile_path, &ps)) {   // the profile may have come after the association
+      const uint8_t *use_pmk = NULL;
+      if (h.akm == 8) {
+        if (sae_pmk_ready && sae_pmk_generation == h.generation) use_pmk = sae_pmk;
+      } else {
+        if (!ps.have && menu_profile_valid && menu_profile_generation == h.generation) set_pmk_profile(&menu_profile, &ps);
+        if (!ps.have) load_pmk(profile_path, &ps);
+        if (ps.have) use_pmk = ps.pmk;
+      }
+      if (!use_pmk) {
         if (nopmk_generation != h.generation) {
-          say("an EAPOL frame came, but there is no usable join profile: dropped (generation %u)", h.generation);
+          say("an EAPOL frame came, but there is no usable PMK: dropped (generation %u)", h.generation);
           nopmk_generation = h.generation;
         }
         continue;
       }
-      int rc = on_eapol(ps.pmk, &h, body + sizeof e, e.pdu_len, sock_send, NULL);
+      int rc = on_eapol(use_pmk, &h, body + sizeof e, e.pdu_len, sock_send, NULL);
       if (rc == 1) {
         int ra = send_request(sock_send, NULL, SM8750_WIFI_8021X_AUTHORIZE, h.generation, 0);
         say("authorize sent: %d", ra);
@@ -722,7 +953,9 @@ static int run(const char *profile_path, bool once)
     }
     wipe(msg, sizeof msg);
   }
-  wipe(ps.pmk, sizeof ps.pmk);
+  sae_ctx_wipe(&sae);
+  wipe(sae_pmk, sizeof sae_pmk);
+  wipe(&ps, sizeof ps);
   wipe(&menu_profile, sizeof menu_profile);
   wipe(&h, sizeof h);
   return 0;
@@ -743,7 +976,8 @@ struct model {
   uint8_t pmk[32], aa[6], spa[6], anonce[32], gtk[16], igtk[16];
   uint8_t last[SM8750_WIFI_8021X_EAPOL_MAX];
   size_t last_len;
-  int eapol_tx, keys, key_group_index, igtk_index;
+  int eapol_tx, keys, key_group_index, igtk_index, auth_tx;
+  struct sm8750_wifi_8021x_auth last_auth;
   uint64_t igtk_rsc;
   uint8_t tk[16], gtk_got[16], igtk_got[16];
 };
@@ -752,6 +986,10 @@ static int model_send(void *ctx, uint16_t type, const void *body, size_t body_le
 {
   struct model *m = ctx;
   if (type == SM8750_WIFI_8021X_EAPOL_TX) { memcpy(m->last, tail, tail_len); m->last_len = tail_len; m->eapol_tx++; }
+  if (type == SM8750_WIFI_8021X_AUTH_TX && body_len == sizeof m->last_auth) {
+    memcpy(&m->last_auth, body, sizeof m->last_auth);
+    m->auth_tx++;
+  }
   if (type == SM8750_WIFI_8021X_KEY) {
     const struct sm8750_wifi_8021x_key *k = body;
     if (k->group && k->cipher == 7) {
@@ -766,7 +1004,6 @@ static int model_send(void *ctx, uint16_t type, const void *body, size_t body_le
     }
     m->keys++;
   }
-  (void)body_len;
   return 0;
 }
 
@@ -923,6 +1160,98 @@ static int self_test(void)
   replay[7] = 3;
   n = build_key(6, f, 3 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m6.anonce, wk, (uint16_t)wkl, a6.ptk);
   check(on_eapol(pmk, &h6_noigtk, f, n, model_send, &m6) < 0, "AKM 6: M3 without IGTK is rejected");
+
+  // Full WPA3-SAE H2E pre-association Commit/Confirm + AKM 8 (key_desc_ver=0) 4-way with RSNE+RSNXE + IGTK.
+  struct model m8 = {0};
+  memcpy(m8.aa, m.aa, 6); memcpy(m8.spa, m.spa, 6);
+  arc4random_buf(m8.anonce, 32);
+  arc4random_buf(m8.gtk, 16);
+  arc4random_buf(m8.igtk, 16);
+  struct handshake h8 = {0};
+  h8.generation = 9;
+  memcpy(h8.aa, m8.aa, 6); memcpy(h8.spa, m8.spa, 6);
+  const uint8_t ap_rsn8[] = {
+    48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 8, 0xc0, 0,
+    SM8750_WIFI_RSNXE_ID, 1, SM8750_WIFI_RSNXE_H2E
+  };
+  memcpy(h8.ap_rsn, ap_rsn8, sizeof ap_rsn8); h8.ap_rsn_len = sizeof ap_rsn8;
+  memcpy(h8.own_rsn, ap_rsn8, sizeof ap_rsn8); h8.own_rsn_len = sizeof ap_rsn8;
+  h8.pairwise = 4; h8.group = 4; h8.akm = 8;
+  struct profile sae_prof = {0};
+  memcpy(sae_prof.ssid, "test-wpa3", 9); sae_prof.ssid_len = 9;
+  memcpy(sae_prof.psk, "correct horse", 13); sae_prof.psk_len = 13;
+  sae_prof.security = 2;
+  struct sae_ctx sta_sae = {0}, ap_sae = {0};
+  check(start_sae_exchange(&sta_sae, &h8, &sae_prof, model_send, &m8) && m8.auth_tx == 1 &&
+        m8.last_auth.transaction == SM8750_WIFI_8021X_AUTH_TX_COMMIT &&
+        m8.last_auth.status == SM8750_WIFI_SAE_H2E_STATUS, "WPA3-SAE H2E: STA commit sent with status 126");
+  uint8_t ap_commit[SM8750_SAE_COMMIT_LEN], ap_confirm[SM8750_SAE_CONFIRM_LEN], ap_pmkid[16];
+  check(sae_start_commit(&ap_sae, &gSaeOps, true, sae_prof.ssid, sae_prof.ssid_len,
+                         (const uint8_t *)sae_prof.psk, sae_prof.psk_len, h8.aa, h8.spa, ap_commit),
+        "WPA3-SAE H2E: model AP commit built");
+  check(sae_process_peer_commit(&ap_sae, &gSaeOps, m8.last_auth.payload, ap_confirm, ap_pmkid) == 1,
+        "WPA3-SAE H2E: model AP accepts STA commit");
+  struct sm8750_wifi_8021x_auth rx_commit = {
+    .generation = h8.generation, .transaction = SM8750_WIFI_8021X_AUTH_TX_COMMIT,
+    .payload_len = SM8750_SAE_COMMIT_LEN, .status = SM8750_WIFI_SAE_H2E_STATUS
+  };
+  memcpy(rx_commit.payload, ap_commit, sizeof ap_commit);
+  check(on_auth_rx(&sta_sae, h8.generation, &rx_commit, model_send, &m8) == 0 && m8.auth_tx == 2 &&
+        m8.last_auth.transaction == SM8750_WIFI_8021X_AUTH_TX_CONFIRM && m8.last_auth.pmkid_len == 16 &&
+        !memcmp(m8.last_auth.pmkid, ap_pmkid, 16), "WPA3-SAE H2E: STA confirm + matching PMKID sent");
+  check(sae_verify_peer_confirm(&ap_sae, &gSaeOps, m8.last_auth.payload), "WPA3-SAE H2E: model AP verifies STA confirm");
+  struct sm8750_wifi_8021x_auth rx_confirm = {
+    .generation = h8.generation, .transaction = SM8750_WIFI_8021X_AUTH_TX_CONFIRM,
+    .payload_len = SM8750_SAE_CONFIRM_LEN, .status = 0
+  };
+  memcpy(rx_confirm.payload, ap_confirm, sizeof ap_confirm);
+  check(on_auth_rx(&sta_sae, h8.generation, &rx_confirm, model_send, &m8) == 1 && m8.auth_tx == 3 &&
+        m8.last_auth.transaction == SM8750_WIFI_8021X_AUTH_TX_VERIFIED && !memcmp(sta_sae.pmk, ap_sae.pmk, 32),
+        "WPA3-SAE H2E: STA verifies AP confirm and derives matching PMK");
+  // AKM 8 4-way handshake with key_desc_ver = 0 and RSNE+RSNXE in M3.
+  memcpy(m8.pmk, ap_sae.pmk, 32);
+  replay[7] = 1;
+  n = build_key(8, f, 0 | KI_PAIRWISE | KI_ACK, replay, m8.anonce, NULL, 0, zero16);
+  check(on_eapol(sta_sae.pmk, &h8, f, n, model_send, &m8) == 0 && m8.eapol_tx == 1 && h8.state == 1,
+        "AKM 8: M1 answered with M2 (ver 0)");
+  struct handshake a8 = h8;
+  memcpy(a8.snonce, m8.last + K_NONCE, 32);
+  memcpy(a8.anonce, m8.anonce, 32);
+  derive_ptk(m8.pmk, &a8);
+  mic_of(8, a8.ptk, m8.last, m8.last_len, mic);
+  check(!memcmp(mic, m8.last + K_MIC, 16) && be16(m8.last + K_INFO) == (0 | KI_PAIRWISE | KI_MIC),
+        "AKM 8: M2 AES-128-CMAC MIC verifies");
+  kl = 0;
+  memcpy(kd, ap_rsn8, sizeof ap_rsn8); kl = sizeof ap_rsn8;
+  kd[kl++] = 0xdd; kd[kl++] = 22; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 1; kd[kl++] = 1; kd[kl++] = 0;
+  memcpy(kd + kl, m8.gtk, 16); kl += 16;
+  kd[kl++] = 0xdd; kd[kl++] = 28; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 9;
+  kd[kl++] = 5; kd[kl++] = 0; kd[kl++] = 9; kd[kl++] = 0; kd[kl++] = 0; kd[kl++] = 0; kd[kl++] = 0; kd[kl++] = 0;
+  memcpy(kd + kl, m8.igtk, 16); kl += 16;
+  kd[kl++] = 0xdd; while (kl % 8) kd[kl++] = 0;
+  wkl = sizeof wk;
+  check(aes_wrap(a8.ptk + 16, 16, kd, kl, wk, &wkl) == 0, "AKM 8: M3 key data wraps");
+  replay[7] = 2;
+  n = build_key(8, f, 0 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m8.anonce, wk, (uint16_t)wkl, a8.ptk);
+  check(on_eapol(sta_sae.pmk, &h8, f, n, model_send, &m8) == 1 && m8.keys == 3 && m8.igtk_index == 5 && m8.igtk_rsc == 9,
+        "AKM 8: M3 verifies RSNE+RSNXE and installs PTK, GTK, and IGTK (index 5, IPN 9)");
+  // Stripped RSNXE in M3 must be rejected as a downgrade.
+  struct handshake h8_strip = h8; h8_strip.state = 1; h8_strip.replay_seen = false;
+  kl = 0;
+  memcpy(kd, ap_rsn8, 22); kl = 22;   // omit trailing 3-byte RSNXE
+  kd[kl++] = 0xdd; kd[kl++] = 22; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 1; kd[kl++] = 1; kd[kl++] = 0;
+  memcpy(kd + kl, m8.gtk, 16); kl += 16;
+  kd[kl++] = 0xdd; kd[kl++] = 28; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 9;
+  kd[kl++] = 5; kd[kl++] = 0; kd[kl++] = 9; kd[kl++] = 0; kd[kl++] = 0; kd[kl++] = 0; kd[kl++] = 0; kd[kl++] = 0;
+  memcpy(kd + kl, m8.igtk, 16); kl += 16;
+  kd[kl++] = 0xdd; while (kl % 8) kd[kl++] = 0;
+  wkl = sizeof wk;
+  aes_wrap(a8.ptk + 16, 16, kd, kl, wk, &wkl);
+  replay[7] = 3;
+  n = build_key(8, f, 0 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m8.anonce, wk, (uint16_t)wkl, a8.ptk);
+  check(on_eapol(sta_sae.pmk, &h8_strip, f, n, model_send, &m8) < 0, "AKM 8: M3 with stripped RSNXE is rejected");
+  sae_ctx_wipe(&sta_sae);
+  sae_ctx_wipe(&ap_sae);
   printf("%s: %d failure(s)\n", gFails ? "FAIL" : "PASS", gFails);
   return gFails ? 1 : 0;
 }

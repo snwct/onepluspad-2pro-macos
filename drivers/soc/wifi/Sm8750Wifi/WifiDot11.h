@@ -123,6 +123,8 @@ inline uint32_t dot11BuildAuth(uint8_t *f, uint32_t capacity, const uint8_t *own
   return bytes;
 }
 
+inline constexpr uint8_t kOwnSaeRsnxe[3] = {uint8_t(kDot11ElementRsnxe), 1, kRsnxeSaeH2e};
+
 // ----------------------------------------------------------------------------------------- the association request
 struct AssocRequest {
   const uint8_t *own = nullptr, *bssid = nullptr;
@@ -135,6 +137,9 @@ struct AssocRequest {
   bool rsn = false;                 // WPA2/WPA3: an RSN element of our choice goes in
   uint8_t groupCipher = kRsnCipherCcmp, pairwise = kRsnCipherCcmp, akm = kRsnAkmPsk;
   uint16_t rsnCaps = 0;
+  uint8_t pmkid[16] = {};
+  bool pmkidSet = false;
+  bool saeH2e = false;
   // the spectrum-management pair (5 GHz, when the network sets capability bit 8): our power range and the channels we have
   int8_t minPowerDbm = 0, maxPowerDbm = 20;
   uint8_t firstChannel = 36, channelCount = 0;
@@ -164,8 +169,11 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
   const uint32_t rateCount = dot11OfferRates(*r.net, r.band5, rates, sizeof rates);
   const uint32_t supported = rateCount > 8 ? 8 : rateCount, extended = rateCount - supported;
   const bool spectrum = r.band5 && (r.net->capability & kDot11CapSpectrumMgmt) && r.channelCount;
+  const uint32_t rsnBodyBytes = r.pmkidSet ? 38u : 20u;
+  const bool emitRsnxe = r.rsn && r.saeH2e;
   uint32_t bytes = kDot11HeaderBytes + 4 + 2 + r.ssidLength + 2 + supported + (extended ? 2 + extended : 0) +
-                   (r.rsn ? 2 + 20 : 0) + (spectrum ? 4 + 4 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
+                   (r.rsn ? 2 + rsnBodyBytes : 0) + (emitRsnxe ? uint32_t(sizeof kOwnSaeRsnxe) : 0) +
+                   (spectrum ? 4 + 4 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
                    (r.vht ? 2 + kDot11VhtCapBytes : 0) + (r.wmm ? 2 + 7 : 0) + (r.he ? 2 + heIeSize(*r.he) : 0);
   if (capacity < bytes) return 0;
   header(f, kDot11AssocRequest, r.bssid, r.own, r.bssid, r.seq);
@@ -196,10 +204,9 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     f[at++] = r.channelCount;
   }
   if (r.rsn) {
-    // version 1, the group suite, one pairwise suite, one key-management suite, no capabilities (no management frame
-    // protection in the first version)
+    // version 1, group suite, one pairwise suite, one AKM, RSN capabilities, and optional SAE PMKID
     f[at++] = kDot11ElementRsn;
-    f[at++] = 20;
+    f[at++] = uint8_t(rsnBodyBytes);
     put16(f + at, 1);
     at += 2;
     const uint8_t oui[3] = {0x00, 0x0f, 0xac};
@@ -216,6 +223,11 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     suite(r.akm);
     put16(f + at, r.rsnCaps);
     at += 2;
+    if (r.pmkidSet) {
+      put16(f + at, 1);
+      at += 2;
+      for (unsigned i = 0; i < 16; ++i) f[at++] = r.pmkid[i];
+    }
   }
   // HT's capability (after RSN, in the standard's order), then VHT's, then WMM's information element (a vendor element, last)
   if (r.ht) {
@@ -247,6 +259,9 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     f[at++] = uint8_t(heIeSize(*r.he));
     heWriteCap(f + at, *r.he);
     at += heIeSize(*r.he);
+  }
+  if (emitRsnxe) {
+    for (uint8_t b : kOwnSaeRsnxe) f[at++] = b;
   }
   if (r.wmm) {
     const uint8_t wmm[9] = {uint8_t(kDot11ElementVendor), 7, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00};   // version 1, no U-APSD

@@ -7,8 +7,8 @@
 // be a regular file owned by root with no group or other permission bits (like an ssh key), in a directory owned by root with
 // none either; anything else is refused without reading it. Its lines, `key=value`, value to the end of the line:
 //   ssid=NAME            the network's name, 1 to 32 bytes, as it is (no quoting)
-//   security=open        or wpa2-psk
-//   psk=PASSPHRASE       for wpa2-psk: 8 to 63 printable characters, or 64 hex digits
+//   security=open        or wpa2-psk or wpa3-sae
+//   psk=PASSPHRASE       for wpa2-psk: 8 to 63 printable characters, or 64 hex digits; for wpa3-sae: 8 to 64 characters
 //   bssid=aa:bb:cc:dd:ee:ff   optional: the access point to prefer
 //   mac=02:..:..:..:..:..     optional: the station's own address (locally administered)
 // After airportd adopts the interface, daily boots provision the native saved network.
@@ -228,6 +228,16 @@ static enum saved_profile ensure_system_credential(NSData *ssid, NSString *passw
   OSStatus status = SecKeychainUnlock(keychain, 0, NULL, false);
   NSString *stored = nil;
   if (status == errSecSuccess) status = CWKeychainFindWiFiPassword(kCWKeychainDomainSystem, ssid, &stored);
+  if (status == errSecAuthFailed || status == errSecInteractionNotAllowed) {
+    // Metadata-only lookup (NULL passwordData) confirms an owner-managed System.keychain item exists without
+    // triggering ACL prompts or overwriting it.
+    SecKeychainItemRef item = NULL;
+    const OSStatus meta = SecKeychainFindGenericPassword(
+        keychain, 7, "AirPort", (UInt32)ssid.length, ssid.bytes, NULL, NULL, &item);
+    if (item) CFRelease(item);
+    CFRelease(keychain);
+    return meta == errSecSuccess ? SavedPreserved : SavedUnavailable;
+  }
   if (status == errSecItemNotFound) {
     status = add_system_credential(keychain, ssid, [password dataUsingEncoding:NSUTF8StringEncoding]);
     if (status == errSecSuccess || status == errSecDuplicateItem)
@@ -243,10 +253,12 @@ static enum saved_profile provision(const struct sm8750_wifi_profile *p)
   NSData *ssid = [NSData dataWithBytes:p->ssid length:p->ssid_len];
   CWMutableNetworkProfile *profile = [CWMutableNetworkProfile networkProfile];
   profile.ssidData = ssid;
-  profile.security = p->psk_len ? kCWSecurityWPA2Personal : kCWSecurityNone;
+  profile.security = p->security == Sm8750WifiSecSae ? kCWSecurityWPA3Personal
+                     : p->psk_len ? kCWSecurityWPA2Personal : kCWSecurityNone;
   CWFNetworkProfile *native = [profile coreWiFiNetworkProfile];
   const uint64_t submitted = native.supportedSecurityTypes;
-  const uint64_t compatible = p->psk_len ? 0x10 : submitted; // native WPA2 support
+  const uint64_t compatible = p->security == Sm8750WifiSecSae ? 0x40
+                            : p->psk_len ? 0x10 : submitted; // native WPA2/WPA3 support
   if (![native.SSID isEqualToData:ssid] || !compatible || (submitted & compatible) != compatible)
     return SavedUnavailable;
 

@@ -45,9 +45,12 @@ static_assert(sizeof(sm8750_wifi_8021x_key) == 48, "the key message's size is pa
 static_assert(sizeof(sm8750_wifi_8021x_request) == 8, "the request's size is part of the boundary");
 static_assert(sizeof(sm8750_wifi_8021x_result) == 12, "the result's size is part of the boundary");
 static_assert(sizeof(sm8750_wifi_8021x_profile) == 108, "the profile message's size is part of the boundary");
+static_assert(sizeof(sm8750_wifi_8021x_auth) == 126, "the authentication message's size is part of the boundary");
 
 // ---------------------------------------------------------------------------------------------- the client's requests
-enum NetRequestKind : uint32_t { kNetReqNone = 0, kNetReqEapol, kNetReqKey, kNetReqAuthorize, kNetReqLinkQuery, kNetReqLeave };
+enum NetRequestKind : uint32_t {
+  kNetReqNone = 0, kNetReqEapol, kNetReqKey, kNetReqAuthorize, kNetReqLinkQuery, kNetReqLeave, kNetReqAuth
+};
 
 struct NetRequest {
   uint32_t kind = kNetReqNone;
@@ -57,6 +60,8 @@ struct NetRequest {
   uint32_t pduLength = 0;
   // KEY
   sm8750_wifi_8021x_key key = {};
+  // AUTH_TX
+  sm8750_wifi_8021x_auth auth = {};
   // LEAVE
   uint16_t reason = 0;
   int error = 0;   // why the message was refused (an errno), 0 when it was read
@@ -113,10 +118,33 @@ inline NetRequest netParseRequest(const uint8_t *m, uint32_t length)
     r.kind = r.type == SM8750_WIFI_8021X_AUTHORIZE ? kNetReqAuthorize : r.type == SM8750_WIFI_8021X_LEAVE ? kNetReqLeave
                                                                                                      : kNetReqLinkQuery;
     return r;
+  case SM8750_WIFI_8021X_AUTH_TX: {
+    if (bodyLength != sizeof(sm8750_wifi_8021x_auth)) break;
+    copy(reinterpret_cast<uint8_t *>(&r.auth), body, sizeof r.auth);
+    r.generation = r.auth.generation;
+    const uint16_t tx = r.auth.transaction;
+    if (tx == SM8750_WIFI_8021X_AUTH_TX_VERIFIED || tx == SM8750_WIFI_8021X_AUTH_TX_MISMATCH) {
+      if (r.auth.payload_len != 0 || r.auth.status != 0 || r.auth.pmkid_len != 0) break;
+    } else if (tx == SM8750_WIFI_8021X_AUTH_TX_COMMIT) {
+      if (r.auth.payload_len != SM8750_WIFI_8021X_AUTH_COMMIT_BYTES ||
+          (r.auth.status != 0 && r.auth.status != SM8750_WIFI_SAE_H2E_STATUS) ||
+          (r.auth.pmkid_len != 0 && r.auth.pmkid_len != SM8750_WIFI_8021X_AUTH_PMKID_BYTES))
+        break;
+    } else if (tx == SM8750_WIFI_8021X_AUTH_TX_CONFIRM) {
+      if (r.auth.payload_len != SM8750_WIFI_8021X_AUTH_CONFIRM_BYTES || r.auth.status != 0 ||
+          (r.auth.pmkid_len != 0 && r.auth.pmkid_len != SM8750_WIFI_8021X_AUTH_PMKID_BYTES))
+        break;
+    } else {
+      break;
+    }
+    r.kind = kNetReqAuth;
+    return r;
+  }
   default:
     break;
   }
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&r.key), sizeof r.key);
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&r.auth), sizeof r.auth);
   r.kind = kNetReqNone;
   r.error = 22;
   return r;
@@ -125,6 +153,7 @@ inline NetRequest netParseRequest(const uint8_t *m, uint32_t length)
 inline void netWipeRequest(NetRequest &r)
 {
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&r.key), sizeof r.key);
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&r.auth), sizeof r.auth);
   r.pdu = nullptr;
 }
 
@@ -185,16 +214,51 @@ inline uint32_t netBuildResult(uint8_t *m, uint32_t capacity, uint32_t seq, uint
   return length;
 }
 
-// ------------------------------------------------------------------------------------------------ EAPOL frames
-// Our RSN element as the association request carries it (WifiDot11.h builds the same bytes): 22 bytes.
-inline uint32_t netRsnElement(uint8_t *out, uint32_t capacity, uint8_t group, uint8_t pairwise, uint8_t akm,
-                              uint16_t rsnCaps = 0)
+inline uint32_t netBuildAuthRx(uint8_t *m, uint32_t capacity, uint32_t seq, uint32_t generation, uint16_t transaction,
+                               uint16_t status, const uint8_t *payload, uint32_t payloadLength)
 {
-  if (!out || capacity < 22) return 0;
-  const uint8_t e[22] = {kDot11ElementRsn, 20, 1, 0, 0x00, 0x0f, 0xac, group, 1, 0, 0x00, 0x0f, 0xac, pairwise, 1, 0, 0x00,
-                         0x0f, 0xac, akm, uint8_t(rsnCaps), uint8_t(rsnCaps >> 8)};
+  const uint32_t length = kNetHdrBytes + sizeof(sm8750_wifi_8021x_auth);
+  if (!m || !payload || capacity < length) return 0;
+  const uint32_t want = transaction == SM8750_WIFI_8021X_AUTH_TX_COMMIT ? SM8750_WIFI_8021X_AUTH_COMMIT_BYTES
+                        : transaction == SM8750_WIFI_8021X_AUTH_TX_CONFIRM ? SM8750_WIFI_8021X_AUTH_CONFIRM_BYTES : 0;
+  if (!want || payloadLength != want) return 0;
+  sm8750_wifi_8021x_auth a = {};
+  a.generation = generation;
+  a.transaction = transaction;
+  a.payload_len = uint16_t(payloadLength);
+  a.status = status;
+  netdetail::copy(a.payload, payload, payloadLength);
+  netHeader(m, SM8750_WIFI_8021X_AUTH_RX, length, seq);
+  netdetail::copy(m + kNetHdrBytes, reinterpret_cast<const uint8_t *>(&a), sizeof a);
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&a), sizeof a);
+  return length;
+}
+
+// ------------------------------------------------------------------------------------------------ EAPOL frames
+// Our RSN element (and optional 3-byte SAE H2E RSNXE) as the association request carries it (WifiDot11.h builds the same bytes):
+// 22 bytes without PMKID, 40 bytes with 1 SAE PMKID, plus 3 bytes when saeH2e is enabled.
+inline uint32_t netRsnElement(uint8_t *out, uint32_t capacity, uint8_t group, uint8_t pairwise, uint8_t akm,
+                              uint16_t rsnCaps = 0, const uint8_t *pmkid = nullptr, bool saeH2e = false)
+{
+  const uint32_t rsnBytes = pmkid ? 40u : 22u;
+  const uint32_t total = rsnBytes + (saeH2e ? 3u : 0u);
+  if (!out || capacity < total) return 0;
+  const uint8_t e[22] = {kDot11ElementRsn, uint8_t(rsnBytes - 2u), 1, 0, 0x00, 0x0f, 0xac, group, 1, 0, 0x00, 0x0f,
+                         0xac, pairwise, 1, 0, 0x00, 0x0f, 0xac, akm, uint8_t(rsnCaps), uint8_t(rsnCaps >> 8)};
   netdetail::copy(out, e, 22);
-  return 22;
+  uint32_t at = 22;
+  if (pmkid) {
+    netdetail::put16(out + at, 1);
+    at += 2;
+    netdetail::copy(out + at, pmkid, 16);
+    at += 16;
+  }
+  if (saeH2e) {
+    out[at++] = SM8750_WIFI_RSNXE_ID;
+    out[at++] = 1;
+    out[at++] = SM8750_WIFI_RSNXE_H2E;
+  }
+  return at;
 }
 
 // An EAPOL PDU into an Ethernet frame: to the access point, from the station, type 0x888e.
@@ -538,6 +602,52 @@ inline bool netKeysReady(const NetKeys &k, bool needIgtk)
 {
   return !k.inFlight && !k.pairwiseWaiting && !k.groupWaiting && !k.igtkWaiting && k.pairwiseDone && k.groupDone &&
          (!needIgtk || k.igtkDone);
+}
+
+// Bounded FIFO for pre-association WPA3-SAE AUTH_TX messages: an AP may send Commit and Confirm back-to-back, causing the
+// supplicant to submit AUTH_TX(CONFIRM) and AUTH_TX(VERIFIED) before the ladder thread drains the first slot. Every slot
+// is volatile-wiped on dequeue or reset.
+constexpr uint32_t kSaePortAuthSlots = 4;
+struct SaePortAuthItem {
+  uint32_t seq = 0;
+  sm8750_wifi_8021x_auth auth = {};
+};
+struct SaePortAuthQueue {
+  SaePortAuthItem slots[kSaePortAuthSlots] = {};
+  uint32_t head = 0, tail = 0, count = 0;
+};
+
+inline void netSaeAuthReset(SaePortAuthQueue &q)
+{
+  for (uint32_t i = 0; i < kSaePortAuthSlots; ++i) {
+    netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&q.slots[i].auth), sizeof q.slots[i].auth);
+    q.slots[i].seq = 0;
+  }
+  q.head = q.tail = q.count = 0;
+}
+
+inline bool netSaeAuthOffer(SaePortAuthQueue &q, const sm8750_wifi_8021x_auth &auth, uint32_t seq)
+{
+  if (q.count >= kSaePortAuthSlots) return false;
+  SaePortAuthItem &slot = q.slots[q.tail];
+  netdetail::copy(reinterpret_cast<uint8_t *>(&slot.auth), reinterpret_cast<const uint8_t *>(&auth), sizeof auth);
+  slot.seq = seq;
+  q.tail = (q.tail + 1) % kSaePortAuthSlots;
+  ++q.count;
+  return true;
+}
+
+inline bool netSaeAuthTake(SaePortAuthQueue &q, sm8750_wifi_8021x_auth &outAuth, uint32_t &outSeq)
+{
+  if (!q.count) return false;
+  SaePortAuthItem &slot = q.slots[q.head];
+  netdetail::copy(reinterpret_cast<uint8_t *>(&outAuth), reinterpret_cast<const uint8_t *>(&slot.auth), sizeof outAuth);
+  outSeq = slot.seq;
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&slot.auth), sizeof slot.auth);
+  slot.seq = 0;
+  q.head = (q.head + 1) % kSaePortAuthSlots;
+  --q.count;
+  return true;
 }
 
 }  // namespace sm8750wifi

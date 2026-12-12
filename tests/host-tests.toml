@@ -204,7 +204,8 @@ for test in drivers/soc/wifi/tests/datapath.cpp drivers/soc/wifi/tests/he.cpp \
             "$wifi/tests/wmi_host.cpp" "$wifi/tests/phy_host.cpp" \
             "$wifi/tests/assoc_host.cpp" "$wifi/tests/sta_host.cpp" \
             "$wifi/tests/ba_host.cpp" "$wifi/tests/apple80211_host.cpp" \
-            "$wifi/tests/pmf_sae_host.cpp" "$wifi/tests/user_control_host.cpp"; do
+            "$wifi/tests/pmf_sae_host.cpp" "$wifi/tests/profile_host.cpp" \
+            "$wifi/tests/user_control_host.cpp"; do
   c++ -std=c++20 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$wifi" "$test" -o "$OUT/t"
   "$OUT/t"
 done
@@ -214,6 +215,11 @@ done
 name = "wifi-en0"
 paths = ["drivers/soc/wifi/Sm8750WifiEthernet.json", "tests/collection/test_wifi_en0.py"]
 run = "python3 -m unittest discover -s tests/collection -p test_wifi_en0.py"
+
+[[test]]
+name = "wifi-supplicant-sae"
+paths = ["userland/wifi-services/sm8750-wifi-supplicant/"]
+run = "cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/wifi-services/sm8750-wifi-supplicant/tests/sae_host.c -o $OUT/sae_host && $OUT/sae_host"
 
 [[test]]
 name = "camera"

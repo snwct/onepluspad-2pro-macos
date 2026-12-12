@@ -19,7 +19,7 @@ static sm8750_wifi_profile base(uint8_t security)
   p.security = security;
   std::memcpy(p.ssid, "test-network", 12);
   p.ssid_len = 12;
-  if (security == Sm8750WifiSecWpa2Psk) {
+  if (security == Sm8750WifiSecWpa2Psk || security == Sm8750WifiSecSae) {
     std::memcpy(p.psk, "correct horse", 13);
     p.psk_len = 13;
   }
@@ -92,6 +92,18 @@ int main()
   for (unsigned i = 0; i < sizeof p; ++i) clean = clean && !bytes[i];
   CHECK(clean);
   CHECK(std::strcmp(sm8750_wifi_security_name(Sm8750WifiSecWpa2Psk), "WPA2-PSK") == 0);
+  CHECK(std::strcmp(sm8750_wifi_security_name(Sm8750WifiSecSae), "WPA3-SAE") == 0);
+  // WPA3-SAE: 8..64 non-control bytes; 64-hex raw PSK reserved for WPA2
+  p = base(Sm8750WifiSecSae);
+  CHECK(!sm8750_wifi_profile_problem(&p, sizeof p));
+  std::memset(p.psk, 'z', 64);
+  p.psk_len = 64;
+  CHECK(!sm8750_wifi_profile_problem(&p, sizeof p));
+  std::memset(p.psk, 'A', 64);
+  CHECK(sm8750_wifi_profile_problem(&p, sizeof p) != nullptr);
+  p.psk[0] = 0x1f;
+  p.psk_len = 12;
+  CHECK(sm8750_wifi_profile_problem(&p, sizeof p) != nullptr);
   // the file's text (sm8750_wifi_profile_parse, shared by the helper and the kext)
   {
     const char text[] = "# the owner's network\r\nssid=my home\r\nsecurity=wpa2-psk\r\npsk=correct horse\r\n\r\n"
@@ -103,6 +115,9 @@ int main()
     const char open[] = "ssid=cafe\nsecurity=open\n";
     CHECK(sm8750_wifi_profile_parse(reinterpret_cast<const uint8_t *>(open), sizeof open - 1, &q) == nullptr);
     CHECK(q.security == Sm8750WifiSecOpen && q.psk_len == 0 && q.ssid_len == 4);
+    const char sae[] = "ssid=wpa3\nsecurity=wpa3-sae\npsk=sae passphrase\n";
+    CHECK(sm8750_wifi_profile_parse(reinterpret_cast<const uint8_t *>(sae), sizeof sae - 1, &q) == nullptr);
+    CHECK(q.security == Sm8750WifiSecSae && q.psk_len == 14 && q.ssid_len == 4);
     // a file still being written: no final newline (a passphrase cut short would pass every other rule)
     const char half[] = "ssid=cafe\nsecurity=wpa2-psk\npsk=correct hor";
     CHECK(sm8750_wifi_profile_parse(reinterpret_cast<const uint8_t *>(half), sizeof half - 1, &q) != nullptr);

@@ -384,22 +384,25 @@ Ubuntu kernel
   linux_rootfs without rewriting boot_a.
 
 WCN7860 Wi-Fi and macOS network services
-  lenzhang/UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent,
-  3365412ecd7bfe63fd7a7c83e309a25c8bec6119. The build fetches
-  package/PianoWifi, package/include, the two native driver descriptors,
-  the piano-wifi-supplicant, piano-wifi-controls and piano-wifi-join
-  helpers, and the piano-airportd-kick script and launchd jobs. Upstream
-  package/PianoWifi/UPSTREAM and LICENSE accompany the extracted source.
-  drivers/soc/wifi holds package/PianoWifi and package/include/PianoWcnRails.h
-  unchanged without the package/ prefix (drivers/soc/wifi/ORIGIN.toml); the
-  rest of package/include is the one in drivers/soc/power, the same files.
-  drivers/soc/wifi adapts board resources, power, firmware delivery and
-  WLAN configuration. userland/wifi-services/erhai-interface.patch
-  discovers the actual BSD interface and waits for its publication.
-  The local changes in drivers/soc/wifi and erhai-interface.patch also carry
-  the later upstream commits 84efb729 (join receipts scoped to the current association) and
-  fb0c440f (radio OFF acknowledgements across a same-cycle ON).
-  Trust cache assembly calls the pinned stage-soft-metal.py helpers.
+  lenzhang/UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent:
+  drivers/soc/wifi holds the WCN7860 driver promoted from
+  3365412ecd7bfe63fd7a7c83e309a25c8bec6119 and renamed to Sm8750Wifi /
+  Sm8750WifiEthernet; userland/wifi-services holds the vendored macOS
+  userland services (sm8750-wifi-supplicant, sm8750-wifi-controls,
+  sm8750-wifi-join, sm8750-airportd-kick) under BSD-2-Clause-Patent.
+  drivers/soc/wifi adapts board resources, power, firmware delivery, WLAN
+  configuration, PMF (802.11w) / BIP-CMAC-128, and WPA3-SAE Group 19 H&P/H2E
+  (importing WifiBip.h and WifiSae.h from 8980e9c353acecf7e3165be9b76bea5ffc78d0c4
+  under BSD-2-Clause-Patent and matching Linux ath12k PMF management-frame and
+  host-SW IGTK behavior).
+  userland/wifi-services/sm8750-wifi-supplicant adds BSD-2-Clause-Patent
+  AES-128-CMAC, KDF-384, IGTK KDE, and NIST P-256 WPA3-SAE Group 19 H&P/H2E
+  support (SaeP256.h, SaeCrypto.h) per IEEE 802.11-2020 section 12.4/12.7,
+  RFC 4493, RFC 5869, and RFC 9380; sm8750-wifi-join adds WPA3-Personal
+  saved-profile provisioning.
+  The local changes in drivers/soc/wifi also carry the upstream fixes 84efb729
+  (join receipts scoped to the current association) and fb0c440f (radio OFF
+  acknowledgements across a same-cycle ON).
   The six WCN7860 firmware files are stock inputs listed below.
 
 OnePlus stock firmware and configuration
