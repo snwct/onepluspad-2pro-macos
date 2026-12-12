@@ -685,7 +685,8 @@ constexpr uint32_t kScanNamesMax = 9;
 // frame that failed its check may carry any bytes at all, and a network's address must never come from one).
 constexpr uint32_t kWmiRxStatusErrCrc = 0x01, kWmiRxStatusErrDecrypt = 0x08, kWmiRxStatusErrMic = 0x10,
                    kWmiRxStatusErrKeyCacheMiss = 0x20;
-constexpr uint32_t kWmiRxStatusBad = kWmiRxStatusErrCrc | kWmiRxStatusErrDecrypt | kWmiRxStatusErrKeyCacheMiss;
+constexpr uint32_t kWmiRxStatusBad = kWmiRxStatusErrCrc | kWmiRxStatusErrDecrypt | kWmiRxStatusErrMic |
+                                     kWmiRxStatusErrKeyCacheMiss;
 // The signal strength of a received management frame is the signal-to-noise ratio the firmware reports plus the noise floor,
 // which is what its own host uses when it has measured none of its own.
 constexpr int32_t kNoiseFloorDbm = -95;
@@ -939,7 +940,10 @@ constexpr uint16_t kDot11ReasonLeaving = 3;
 // capability bits 6 (management frame protection required) and 7 (capable).
 constexpr uint32_t kRsnOui = 0x000fac;
 constexpr uint8_t kRsnCipherTkip = 2, kRsnCipherCcmp = 4, kRsnAkmPsk = 2, kRsnAkmPskSha256 = 6, kRsnAkmSae = 8;
+constexpr uint8_t kRsnMgmtCipherBipCmac128 = 6;
 constexpr uint16_t kRsnCapMfpRequired = 1u << 6, kRsnCapMfpCapable = 1u << 7;
+constexpr uint32_t kCcmpHdrBytes = 8, kCcmpMicBytes = 8;
+constexpr uint8_t kCcmpExtIv = 0x20;
 // How long level 7 waits, by default (sm8750-wifi-assoc's bits change none of them).
 constexpr uint32_t kAssocProfileWaitMs = 600000;  // for the join profile (machdep.sm8750_wifi_join), after level 6's scan
 constexpr uint32_t kAssocFrameWaitMs = 500, kAssocFrameTries = 3;   // an authentication or association answer, and retries

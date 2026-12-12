@@ -204,7 +204,7 @@ for test in drivers/soc/wifi/tests/datapath.cpp drivers/soc/wifi/tests/he.cpp \
             "$wifi/tests/wmi_host.cpp" "$wifi/tests/phy_host.cpp" \
             "$wifi/tests/assoc_host.cpp" "$wifi/tests/sta_host.cpp" \
             "$wifi/tests/ba_host.cpp" "$wifi/tests/apple80211_host.cpp" \
-            "$wifi/tests/user_control_host.cpp"; do
+            "$wifi/tests/pmf_sae_host.cpp" "$wifi/tests/user_control_host.cpp"; do
   c++ -std=c++20 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$wifi" "$test" -o "$OUT/t"
   "$OUT/t"
 done

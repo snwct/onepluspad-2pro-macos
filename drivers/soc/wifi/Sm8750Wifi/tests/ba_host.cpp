@@ -216,6 +216,75 @@ int main()
   CHECK(c && size >= kWmiReorderQueueSetupWords * 4);
   if (c) CHECK(wmiGet(c, 8) == 256u);
 
+  // ---- PMF (802.11w) protected Block Ack RX (8B CCMP IV + plaintext body + 8B MIC) and TX
+  {
+    auto wrapPmf = [](const uint8_t *plain, uint32_t plainLen, uint64_t pn, uint8_t *out) {
+      std::memcpy(out, plain, kDot11HeaderBytes);
+      out[1] |= 0x40u;
+      dot11CcmpWriteIv(out + kDot11HeaderBytes, pn);
+      const uint32_t bodyLen = plainLen - kDot11HeaderBytes;
+      std::memcpy(out + kDot11HeaderBytes + kCcmpHdrBytes, plain + kDot11HeaderBytes, bodyLen);
+      std::memset(out + kDot11HeaderBytes + kCcmpHdrBytes + bodyLen, 0xaa, kCcmpMicBytes);
+      return plainLen + kCcmpHdrBytes + kCcmpMicBytes;
+    };
+    uint8_t plain[64], prot[96];
+    const uint32_t plainLen = request(plain, 19, 2, 256, true, true, 1200, 0x234);
+    uint64_t rxPn = 0;
+    bool rxPnSet = false;
+    // Unprotected ADDBA Request dropped under PMF without advancing PN
+    CHECK(baParse(plain, plainLen, kOwn, kAp, r, d, true, &rxPn, &rxPnSet) == kBaNone && !rxPnSet);
+    // Initial PN == 0 is rejected as replay per IEEE 802.11-2020 §12.5.3.3.2
+    const uint32_t zeroPnLen = wrapPmf(plain, plainLen, 0, prot);
+    CHECK(baParse(prot, zeroPnLen, kOwn, kAp, r, d, true, &rxPn, &rxPnSet) == kBaNone && !rxPnSet);
+    // Protected ADDBA Request accepted under PMF
+    const uint32_t protLen = wrapPmf(plain, plainLen, 100, prot);
+    CHECK(baParse(prot, protLen, kOwn, kAp, r, d, true, &rxPn, &rxPnSet) == kBaAddbaRequest);
+    CHECK(rxPnSet && rxPn == 100 && r.dialog == 19 && r.tid == 2 && r.window == 256 && r.amsdu && r.ssn == 0x234);
+    // Replayed / older PN rejected without mutating r
+    BaRequest prev = r;
+    CHECK(baParse(prot, protLen, kOwn, kAp, r, d, true, &rxPn, &rxPnSet) == kBaNone && r.dialog == prev.dialog);
+    const uint32_t olderLen = wrapPmf(plain, plainLen, 99, prot);
+    CHECK(baParse(prot, olderLen, kOwn, kAp, r, d, true, &rxPn, &rxPnSet) == kBaNone);
+    // Wrong BSSID or truncated frame must not advance rxPn
+    const uint32_t badAddrLen = wrapPmf(plain, plainLen, 500, prot);
+    prot[10] ^= 1;
+    CHECK(baParse(prot, badAddrLen, kOwn, kAp, r, d, true, &rxPn, &rxPnSet) == kBaNone && rxPn == 100);
+    prot[10] ^= 1;
+    CHECK(baParse(prot, badAddrLen - 1, kOwn, kAp, r, d, true, &rxPn, &rxPnSet) == kBaNone && rxPn == 100);
+    // Protected DELBA accepted with strictly newer PN
+    std::memset(plain, 0, sizeof plain);
+    plain[0] = kDot11Action;
+    std::memcpy(plain + 4, kOwn, 6);
+    std::memcpy(plain + 10, kAp, 6);
+    std::memcpy(plain + 16, kAp, 6);
+    plain[24] = kBaCategory;
+    plain[25] = kBaDelba;
+    const uint32_t delParams = (1u << 11) | (2u << 12);
+    plain[26] = uint8_t(delParams);
+    plain[27] = uint8_t(delParams >> 8);
+    plain[28] = 39;
+    const uint32_t protDelLen = wrapPmf(plain, 30, 101, prot);
+    CHECK(baParse(prot, protDelLen, kOwn, kAp, r, d, true, &rxPn, &rxPnSet) == kBaDelba);
+    CHECK(rxPn == 101 && d.initiator && d.tid == 2 && d.reason == 39);
+
+    // Protected TX ADDBA Response: 49 bytes (24 hdr + 8 IV + 9 body + 8 zero MIC tail)
+    uint8_t pResp[kBaFrameSlot];
+    std::memset(pResp, 0xdd, sizeof pResp);
+    uint64_t txPn = 41;
+    const BaAnswer pAns = baDecide(r, kBaModeAcceptAmsdu, true);
+    const uint32_t rn = baBuildResponse(pResp, sizeof pResp, kOwn, kAp, 55, r, pAns, true, &txPn);
+    CHECK(rn == 49 && txPn == 42);
+    CHECK(pResp[0] == kDot11Action && pResp[1] == 0x40u);
+    uint64_t readPn = 0;
+    CHECK(dot11CcmpReadPn(pResp + 24, readPn) && readPn == 42);
+    CHECK(pResp[32] == kBaCategory && pResp[33] == kBaAddbaResponse && pResp[34] == 19);
+    const uint32_t respParams = uint32_t(pResp[37] | (pResp[38] << 8));
+    CHECK((respParams & 1u) != 0 && ((respParams >> 2) & 0xfu) == 2 && ((respParams >> 6) & 0x3ffu) == 256);
+    for (uint32_t i = 41; i < 49; ++i) CHECK(pResp[i] == 0);
+    CHECK(baBuildResponse(pResp, 48, kOwn, kAp, 55, r, pAns, true, &txPn) == 0);
+    CHECK(baBuildResponse(pResp, sizeof pResp, kOwn, kAp, 55, r, pAns, true, nullptr) == 0);
+  }
+
   if (failures) return 1;
   std::printf("ba_host: all checks passed\n");
   return 0;

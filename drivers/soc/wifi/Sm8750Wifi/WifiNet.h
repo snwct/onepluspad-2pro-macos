@@ -90,10 +90,17 @@ inline NetRequest netParseRequest(const uint8_t *m, uint32_t length)
     if (bodyLength != sizeof(sm8750_wifi_8021x_key)) break;
     copy(reinterpret_cast<uint8_t *>(&r.key), body, sizeof r.key);
     r.generation = r.key.generation;
-    const bool ccmp = r.key.cipher == kRsnCipherCcmp, tkip = r.key.cipher == kRsnCipherTkip;
-    if (r.key.group > 1 || (!ccmp && !tkip) || (tkip && !r.key.group)) break;
-    if ((ccmp && r.key.key_len != 16) || (tkip && r.key.key_len != 32)) break;
-    if ((!r.key.group && r.key.index != 0) || (r.key.group && (r.key.index < 1 || r.key.index > 3))) break;
+    const bool ccmp = r.key.cipher == kRsnCipherCcmp, tkip = r.key.cipher == kRsnCipherTkip,
+               cmac = r.key.cipher == kWmiCipherCmac;
+    if (r.key.group > 1 || (!ccmp && !tkip && !cmac) || ((tkip || cmac) && !r.key.group)) break;
+    if (((ccmp || cmac) && r.key.key_len != 16) || (tkip && r.key.key_len != 32)) break;
+    if (!r.key.group) {
+      if (r.key.index != 0) break;
+    } else if (cmac) {
+      if (r.key.index != 4 && r.key.index != 5) break;
+    } else {
+      if (r.key.index < 1 || r.key.index > 3) break;
+    }
     r.kind = kNetReqKey;
     return r;
   }
@@ -180,11 +187,12 @@ inline uint32_t netBuildResult(uint8_t *m, uint32_t capacity, uint32_t seq, uint
 
 // ------------------------------------------------------------------------------------------------ EAPOL frames
 // Our RSN element as the association request carries it (WifiDot11.h builds the same bytes): 22 bytes.
-inline uint32_t netRsnElement(uint8_t *out, uint32_t capacity, uint8_t group, uint8_t pairwise, uint8_t akm)
+inline uint32_t netRsnElement(uint8_t *out, uint32_t capacity, uint8_t group, uint8_t pairwise, uint8_t akm,
+                              uint16_t rsnCaps = 0)
 {
   if (!out || capacity < 22) return 0;
   const uint8_t e[22] = {kDot11ElementRsn, 20, 1, 0, 0x00, 0x0f, 0xac, group, 1, 0, 0x00, 0x0f, 0xac, pairwise, 1, 0, 0x00,
-                         0x0f, 0xac, akm, 0, 0};
+                         0x0f, 0xac, akm, uint8_t(rsnCaps), uint8_t(rsnCaps >> 8)};
   netdetail::copy(out, e, 22);
   return 22;
 }
@@ -358,47 +366,78 @@ inline bool netShouldWait(const NetQueue &q, bool blocked) { return blocked || q
 
 // ----------------------------------------------------------------------------------------------------- the keys
 // The firmware of this chip family installs a group key only after the pairwise one: a group key that comes first waits here
-// until the pairwise key's completion. One key is in flight at a time (its completion event names it).
+// until the pairwise key's completion. One firmware key is in flight at a time (its completion event names it).
+// IGTK (cipher 7, key indices 4 and 5) is handled purely in host software after the pairwise key completes, matching
+// ath12k_mac_op_set_key(), and tracked separately so a GTK failure cannot be masked by IGTK completion.
 struct NetKeys {
-  sm8750_wifi_8021x_key pairwise = {}, group = {};
-  uint32_t pairwiseSeq = 0, groupSeq = 0;
-  bool pairwiseWaiting = false, groupWaiting = false;   // given by the client, not sent yet
-  bool inFlight = false, inFlightGroup = false;
-  uint32_t inFlightSeq = 0;
+  sm8750_wifi_8021x_key pairwise = {}, group = {}, igtk = {};
+  uint32_t pairwiseSeq = 0, groupSeq = 0, igtkSeq = 0;
+  bool pairwiseWaiting = false, groupWaiting = false, igtkWaiting = false;   // given by the client, not installed yet
+  bool inFlight = false, inFlightGroup = false, inFlightPeerSet = false;
+  uint32_t inFlightSeq = 0, inFlightVdev = 0, inFlightIndex = 0;
+  uint8_t inFlightPeer[6] = {};
   uint64_t inFlightAt = 0;
-  bool pairwiseDone = false;
+  bool pairwiseDone = false, groupDone = false, igtkDone = false, keyFailed = false;
   uint32_t installed = 0, refused = 0;
 };
+
+inline bool netKeysIsIgtk(const sm8750_wifi_8021x_key &key)
+{
+  return key.group != 0 && key.cipher == kWmiCipherCmac;
+}
 
 inline void netKeysReset(NetKeys &k)
 {
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.pairwise), sizeof k.pairwise);
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.group), sizeof k.group);
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.igtk), sizeof k.igtk);
   const uint32_t installed = k.installed, refused = k.refused;
   renew(k);
   k.installed = installed;
   k.refused = refused;
 }
 
+// Client socket disconnected while the association may still be live: wipe unsent keys and orphan any
+// in-flight completion sequence so a later client never receives a stale RESULT, while preserving
+// pairwiseDone/groupDone/igtkDone and in-flight firmware tracking for the association.
+inline void netKeysClientDisconnect(NetKeys &k)
+{
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.pairwise), sizeof k.pairwise);
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.group), sizeof k.group);
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.igtk), sizeof k.igtk);
+  k.pairwiseWaiting = k.groupWaiting = k.igtkWaiting = false;
+  k.pairwiseSeq = k.groupSeq = k.igtkSeq = 0;
+  k.inFlightSeq = 0;
+}
+
 // A key of the client's. False (EBUSY) when one of the same kind is already waiting.
 inline bool netKeysOffer(NetKeys &k, const sm8750_wifi_8021x_key &key, uint32_t seq)
 {
+  if (netKeysIsIgtk(key)) {
+    if (k.igtkWaiting) return false;
+    netdetail::copy(reinterpret_cast<uint8_t *>(&k.igtk), reinterpret_cast<const uint8_t *>(&key), sizeof key);
+    k.igtkSeq = seq;
+    k.igtkWaiting = true;
+    k.keyFailed = false;
+    return true;
+  }
   if (key.group) {
     if (k.groupWaiting) return false;
     netdetail::copy(reinterpret_cast<uint8_t *>(&k.group), reinterpret_cast<const uint8_t *>(&key), sizeof key);
     k.groupSeq = seq;
     k.groupWaiting = true;
+    k.keyFailed = false;
     return true;
   }
   if (k.pairwiseWaiting) return false;
   netdetail::copy(reinterpret_cast<uint8_t *>(&k.pairwise), reinterpret_cast<const uint8_t *>(&key), sizeof key);
   k.pairwiseSeq = seq;
   k.pairwiseWaiting = true;
+  k.keyFailed = false;
   return true;
 }
 
-// The key to send now, if any: the pairwise one first, a group one only after the pairwise key's completion (or when the
-// pairwise key of this association was installed before). Null when nothing may go out.
+// The next firmware key to send now, if any: pairwise first, group only after pairwise completes.
 inline const sm8750_wifi_8021x_key *netKeysNext(const NetKeys &k, uint32_t *seq)
 {
   if (k.inFlight) return nullptr;
@@ -413,11 +452,15 @@ inline const sm8750_wifi_8021x_key *netKeysNext(const NetKeys &k, uint32_t *seq)
   return nullptr;
 }
 
-// The key netKeysNext gave went out: its copy is wiped, its completion awaited.
-inline void netKeysSent(NetKeys &k, bool group, uint64_t nowMs)
+// The firmware key netKeysNext gave went out: its copy is wiped, its completion awaited.
+inline void netKeysSent(NetKeys &k, bool group, uint64_t nowMs, uint32_t vdevId = 0, const uint8_t *peer = nullptr)
 {
   k.inFlight = true;
   k.inFlightGroup = group;
+  k.inFlightVdev = vdevId;
+  k.inFlightIndex = group ? k.group.index : k.pairwise.index;
+  k.inFlightPeerSet = peer != nullptr;
+  for (unsigned i = 0; i < 6; ++i) k.inFlightPeer[i] = peer ? peer[i] : 0;
   k.inFlightAt = nowMs;
   if (group) {
     k.inFlightSeq = k.groupSeq;
@@ -430,18 +473,71 @@ inline void netKeysSent(NetKeys &k, bool group, uint64_t nowMs)
   }
 }
 
-// Its completion (status 0: installed). Returns the client's seq of the key it answers.
+inline bool netKeysMatches(const NetKeys &k, uint32_t vdevId, uint32_t index, const uint8_t *peer)
+{
+  if (!k.inFlight || vdevId != k.inFlightVdev || index != k.inFlightIndex) return false;
+  if (!k.inFlightPeerSet) return true;
+  if (!peer) return false;
+  for (unsigned i = 0; i < 6; ++i)
+    if (peer[i] != k.inFlightPeer[i]) return false;
+  return true;
+}
+
+// Its completion (status 0: installed). Returns the client's seq of the key it answers (0 if orphaned).
 inline uint32_t netKeysDone(NetKeys &k, bool ok)
 {
   if (!k.inFlight) return 0;
   k.inFlight = false;
+  k.inFlightPeerSet = false;
   if (ok) {
     ++k.installed;
-    if (!k.inFlightGroup) k.pairwiseDone = true;
+    if (k.inFlightGroup) k.groupDone = true;
+    else k.pairwiseDone = true;
   } else {
     ++k.refused;
+    k.keyFailed = true;
   }
   return k.inFlightSeq;
+}
+
+// Host-software IGTK dequeue after pairwise completion; copies out and wipes the slot immediately.
+inline bool netKeysTakeIgtk(NetKeys &k, sm8750_wifi_8021x_key &out, uint32_t &seq)
+{
+  if (!k.igtkWaiting || !k.pairwiseDone) return false;
+  netdetail::copy(reinterpret_cast<uint8_t *>(&out), reinterpret_cast<const uint8_t *>(&k.igtk), sizeof out);
+  seq = k.igtkSeq;
+  k.igtkWaiting = false;
+  k.igtkSeq = 0;
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.igtk), sizeof k.igtk);
+  return true;
+}
+
+inline bool netKeysRejectIgtk(NetKeys &k, uint32_t &seq)
+{
+  if (!k.igtkWaiting) return false;
+  seq = k.igtkSeq;
+  k.igtkWaiting = false;
+  k.igtkSeq = 0;
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.igtk), sizeof k.igtk);
+  ++k.refused;
+  return true;
+}
+
+inline void netKeysIgtkDone(NetKeys &k, bool ok)
+{
+  if (ok) {
+    ++k.installed;
+    k.igtkDone = true;
+  } else {
+    ++k.refused;
+    k.keyFailed = true;
+  }
+}
+
+inline bool netKeysReady(const NetKeys &k, bool needIgtk)
+{
+  return !k.inFlight && !k.pairwiseWaiting && !k.groupWaiting && !k.igtkWaiting && k.pairwiseDone && k.groupDone &&
+         (!needIgtk || k.igtkDone);
 }
 
 }  // namespace sm8750wifi

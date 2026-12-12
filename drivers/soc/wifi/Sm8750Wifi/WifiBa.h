@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include "WifiHw.h"
 #include "WifiAssoc.h"
+#include "WifiDot11.h"
 
 namespace sm8750wifi {
 
@@ -82,40 +83,67 @@ inline bool same(const uint8_t *a, const uint8_t *b)
 
 // A management frame: a block-ack action of the network's, addressed to us. Returns its action (kBaAddbaRequest with `req`
 // filled, kBaDelba with `del`, kBaAddbaResponse) or kBaNone; every field is checked against the frame's length.
+// Under PMF (`pmfActive`), requires Protected=1, 8-byte CCMP IV, 8-byte MIC tailroom, and strictly increasing PN.
 inline uint8_t baParse(const uint8_t *f, uint32_t length, const uint8_t *own, const uint8_t *bssid, BaRequest &req,
-                       BaDelbaInfo &del)
+                       BaDelbaInfo &del, bool pmfActive = false, uint64_t *rxMgmtPn = nullptr,
+                       bool *rxMgmtPnSet = nullptr)
 {
   using namespace badetail;
   if (!f || !own || !bssid || length < kDot11HeaderBytes + 2) return kBaNone;
-  if ((f[0] & (kDot11FcTypeMask | kDot11FcSubtypeMask)) != kDot11Action || (f[1] & 0x40)) return kBaNone;   // not protected
+  if ((f[0] & (kDot11FcTypeMask | kDot11FcSubtypeMask)) != kDot11Action) return kBaNone;
+  const bool protectedFrame = (f[1] & 0x40u) != 0;
+  if (pmfActive != protectedFrame) return kBaNone;
   if (!same(f + 4, own) || !same(f + 10, bssid) || !same(f + 16, bssid)) return kBaNone;
   const uint8_t *b = f + kDot11HeaderBytes;
-  const uint32_t n = length - kDot11HeaderBytes;
+  uint32_t n = length - kDot11HeaderBytes;
+  uint64_t pn = 0;
+  if (pmfActive) {
+    if (n < kCcmpHdrBytes + 2 + kCcmpMicBytes || !dot11CcmpReadPn(b, pn)) return kBaNone;
+    b += kCcmpHdrBytes;
+    n -= kCcmpHdrBytes + kCcmpMicBytes;
+  }
   if (b[0] != kBaCategory) return kBaNone;
+  uint8_t result = kBaNone;
+  BaRequest candReq;
+  BaDelbaInfo candDel;
   switch (b[1]) {
   case kBaAddbaRequest: {
     if (n < kBaRequestBody) return kBaNone;
     const uint32_t params = get16(b + 3);
-    req.dialog = b[2];
-    req.amsdu = (params & 1u) != 0;
-    req.immediate = (params & 2u) != 0;
-    req.tid = uint8_t((params >> 2) & 0xfu);
-    req.window = uint16_t((params >> 6) & 0x3ffu);
-    req.timeout = uint16_t(get16(b + 5));
-    req.ssn = uint16_t(get16(b + 7) >> 4);
-    return kBaAddbaRequest;
+    candReq.dialog = b[2];
+    candReq.amsdu = (params & 1u) != 0;
+    candReq.immediate = (params & 2u) != 0;
+    candReq.tid = uint8_t((params >> 2) & 0xfu);
+    candReq.window = uint16_t((params >> 6) & 0x3ffu);
+    candReq.timeout = uint16_t(get16(b + 5));
+    candReq.ssn = uint16_t(get16(b + 7) >> 4);
+    result = kBaAddbaRequest;
+    break;
   }
   case kBaDelba: {
     if (n < kBaDelbaBody) return kBaNone;
     const uint32_t params = get16(b + 2);
-    del.initiator = (params & (1u << 11)) != 0;
-    del.tid = uint8_t((params >> 12) & 0xfu);
-    del.reason = uint16_t(get16(b + 4));
-    return kBaDelba;
+    candDel.initiator = (params & (1u << 11)) != 0;
+    candDel.tid = uint8_t((params >> 12) & 0xfu);
+    candDel.reason = uint16_t(get16(b + 4));
+    result = kBaDelba;
+    break;
   }
-  case kBaAddbaResponse: return n >= kBaResponseBody ? kBaAddbaResponse : kBaNone;
-  default: return kBaNone;
+  case kBaAddbaResponse:
+    if (n < kBaResponseBody) return kBaNone;
+    result = kBaAddbaResponse;
+    break;
+  default:
+    return kBaNone;
   }
+  if (pmfActive && rxMgmtPn && rxMgmtPnSet) {
+    if (pn == 0 || (*rxMgmtPnSet && pn <= *rxMgmtPn)) return kBaNone;
+    *rxMgmtPn = pn;
+    *rxMgmtPnSet = true;
+  }
+  if (result == kBaAddbaRequest) req = candReq;
+  else if (result == kBaDelba) del = candDel;
+  return result;
 }
 
 // What a request gets under sm8750-wifi-rxba: nothing (off), a decline, or an agreement with its window and A-MSDU bit.
@@ -156,14 +184,18 @@ inline BaAnswer baDecide(const BaRequest &r, uint32_t mode, bool he = false)
 }
 
 // Our ADDBA response: the request's dialog token, TID, policy and timeout; the status; the window and A-MSDU bit we accept.
+// When `protect` is set (PMF after PTK install), sets Protected=1, writes the 8-byte CCMP IV header with an incremented PN,
+// places the 9-byte ADDBA response after the IV, and leaves 8 zero bytes of HW MIC tailroom (49 bytes total).
 inline uint32_t baBuildResponse(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
-                                const BaRequest &r, const BaAnswer &a)
+                                const BaRequest &r, const BaAnswer &a, bool protect = false,
+                                uint64_t *txMgmtPn = nullptr)
 {
   using namespace badetail;
-  const uint32_t bytes = kDot11HeaderBytes + kBaResponseBody;
-  if (!f || capacity < bytes || !own || !bssid) return 0;
+  const uint32_t bytes = kDot11HeaderBytes + kBaResponseBody + (protect ? kCcmpHdrBytes + kCcmpMicBytes : 0);
+  if (!f || capacity < bytes || !own || !bssid || (protect && !txMgmtPn)) return 0;
   for (uint32_t i = 0; i < bytes; ++i) f[i] = 0;
   f[0] = kDot11Action;
+  if (protect) f[1] |= 0x40u;
   for (unsigned i = 0; i < 6; ++i) {
     f[4 + i] = bssid[i];
     f[10 + i] = own[i];
@@ -171,6 +203,10 @@ inline uint32_t baBuildResponse(uint8_t *f, uint32_t capacity, const uint8_t *ow
   }
   put16(f + 22, uint32_t(seq) << kStaFrameSeqShift);
   uint8_t *b = f + kDot11HeaderBytes;
+  if (protect) {
+    dot11CcmpWriteIv(b, ++(*txMgmtPn));
+    b += kCcmpHdrBytes;
+  }
   b[0] = kBaCategory;
   b[1] = kBaAddbaResponse;
   b[2] = r.dialog;

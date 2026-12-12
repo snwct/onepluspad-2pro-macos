@@ -869,6 +869,7 @@ inline uint32_t assocBuildInstallKey(WmiWriter &w, uint8_t *buffer, uint32_t cap
 struct KeyComplete {
   bool seen = false;
   uint32_t vdevId = 0, index = 0, flags = 0, status = 0;
+  uint8_t peer[6] = {};
 };
 
 inline bool assocParseKeyComplete(KeyComplete &out, const uint8_t *payload, uint32_t length)
@@ -878,8 +879,7 @@ inline bool assocParseKeyComplete(KeyComplete &out, const uint8_t *payload, uint
   if (!ev || size < 4 * 4) return false;
   out.seen = true;
   out.vdevId = wmiGet(ev, 0);
-  // The event carries the peer's address, then the key's index, its flags and the status; the address is not kept (nothing
-  // logs it).
+  for (unsigned i = 0; i < 6; ++i) out.peer[i] = ev[4 + i];
   out.index = wmiGet(ev, 3);
   if (size >= 5 * 4) out.flags = wmiGet(ev, 4);
   if (size >= 6 * 4) out.status = wmiGet(ev, 5);

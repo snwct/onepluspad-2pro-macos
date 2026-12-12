@@ -603,6 +603,7 @@ inline const char *wmiScanReasonName(uint32_t reason)
 struct ScanSecurity {
   bool rsn = false, wpa1 = false;
   uint8_t groupCipher = 0;          // the 00-0F-AC type, 0 when none or another organisation's
+  uint8_t mgmtCipher = kRsnMgmtCipherBipCmac128;   // 00-0F-AC group management cipher; default BIP-CMAC-128, 0xff invalid
   uint32_t pairwise = 0, akm = 0;   // bit N: 00-0F-AC type N; bit 31: a suite of another organisation
   uint16_t rsnCaps = 0;
   bool truncated = false;           // the element ended inside a field: nothing after that field is believed
@@ -707,6 +708,7 @@ inline uint32_t dot11ChannelFreq(uint32_t channel, uint32_t heard)
 inline void wmiParseRsn(ScanSecurity &out, const uint8_t *body, uint32_t bytes)
 {
   out.rsn = true;
+  out.mgmtCipher = kRsnMgmtCipherBipCmac128;
   uint32_t at = 2;   // the version
   auto suite = [&](uint32_t from, uint8_t &type) {
     const bool ours = body[from] == 0x00 && body[from + 1] == 0x0f && body[from + 2] == 0xac;
@@ -742,7 +744,32 @@ inline void wmiParseRsn(ScanSecurity &out, const uint8_t *body, uint32_t bytes)
       else bits |= 1u << 31;
     }
   }
-  if (bytes >= at + 2) out.rsnCaps = uint16_t(body[at] | body[at + 1] << 8);
+  if (bytes < at + 2) {
+    if (bytes != at) out.truncated = true;
+    return;
+  }
+  out.rsnCaps = uint16_t(body[at] | body[at + 1] << 8);
+  at += 2;
+  if (bytes == at) return;
+  if (bytes < at + 2) {
+    out.truncated = true;
+    return;
+  }
+  const uint32_t pmkids = uint32_t(body[at] | body[at + 1] << 8);
+  at += 2;
+  if (pmkids > 16 || bytes < at + 16 * pmkids) {
+    out.truncated = true;
+    return;
+  }
+  at += 16 * pmkids;
+  if (bytes == at) return;
+  if (bytes < at + 4) {
+    out.mgmtCipher = 0xff;
+    out.truncated = true;
+    return;
+  }
+  if (suite(at, type) && type != 0) out.mgmtCipher = type;
+  else out.mgmtCipher = 0xff;
 }
 
 inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length, bool &isProbe)

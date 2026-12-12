@@ -9,10 +9,11 @@
 // What it does: reads the join profile (ssid=, security=wpa2-psk, psk= : a passphrase of 8-63 characters or 64 hex digits)
 // from a root:wheel mode-600 file in a mode-700 root directory, derives the PMK, connects to the port and waits. On LINK state 1
 // it answers message 1 of the four-way handshake with message 2, checks message 3 (replay counter, MIC, the access point's RSN
-// element against the one the kext saw in its beacon), unwraps the group key, answers with message 4, hands the pairwise and
-// the group key to the kext (KEY) and opens the port (AUTHORIZE). Group rekeys (group message 1) are answered with group
-// message 2 and a new KEY. A wrong MIC on message 3 after three tries, or no message 1 within 10 s, ends the association
-// (LEAVE). Crypto: CommonCrypto (PBKDF2-HMAC-SHA1, HMAC-SHA1, AES key wrap), the system's own library.
+// element against the one the kext saw in its beacon), unwraps the group key (and IGTK for PMF/802.11w), answers with message 4,
+// hands the pairwise, group, and IGTK keys to the kext (KEY) and opens the port (AUTHORIZE). Group rekeys (group message 1) are
+// answered with group message 2 and new KEY(s). Supports AKM 00-0F-AC:2 (PSK, PRF-384/HMAC-SHA1-128) and AKM 00-0F-AC:6
+// (PSK-SHA256, KDF-384/AES-128-CMAC). A wrong MIC on message 3 after three tries, or no message 1 within 10 s, ends the
+// association (LEAVE). Crypto: CommonCrypto (PBKDF2-HMAC-SHA1, HMAC-SHA1/SHA256, AES-128-ECB for CMAC, AES key wrap).
 //
 // Logged (syslog, facility daemon, and stderr): states, message numbers, lengths and results only; never the network's name,
 // a passphrase, a key, a nonce or an address.
@@ -122,25 +123,120 @@ enum { K_DESC = 4, K_INFO = 5, K_LEN = 7, K_REPLAY = 9, K_NONCE = 17, K_IV = 49,
 enum { KI_VERSION = 0x0007, KI_PAIRWISE = 0x0008, KI_INSTALL = 0x0040, KI_ACK = 0x0080, KI_MIC = 0x0100, KI_SECURE = 0x0200,
        KI_ERROR = 0x0400, KI_REQUEST = 0x0800, KI_ENCRYPTED = 0x1000 };
 
+static bool ct_memeq(const uint8_t *a, const uint8_t *b, size_t n)
+{
+  uint8_t diff = 0;
+  for (size_t i = 0; i < n; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+  return diff == 0;
+}
+
+// IEEE 802.11-2020 §12.7.1.7.2 KDF-Hash-Length with HMAC-SHA256:
+//   HMAC-SHA256(K, LE16(i) || label || context || LE16(length_bits)) for i = 1, 2, ...
+static void kdf_sha256(const uint8_t *key, size_t key_len, const char *label, const uint8_t *context, size_t context_len,
+                       uint8_t *out, size_t out_len)
+{
+  size_t label_len = strlen(label), done = 0;
+  uint16_t bits = (uint16_t)(out_len * 8);
+  uint8_t buf[256];
+  for (uint16_t i = 1; done < out_len; i++) {
+    size_t n = 0;
+    buf[n++] = (uint8_t)(i & 0xff); buf[n++] = (uint8_t)(i >> 8);
+    memcpy(buf + n, label, label_len); n += label_len;
+    if (context_len) { memcpy(buf + n, context, context_len); n += context_len; }
+    buf[n++] = (uint8_t)(bits & 0xff); buf[n++] = (uint8_t)(bits >> 8);
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA256, key, key_len, buf, n, digest);
+    size_t take = out_len - done < sizeof digest ? out_len - done : sizeof digest;
+    memcpy(out + done, digest, take);
+    done += take;
+    wipe(digest, sizeof digest);
+  }
+  wipe(buf, sizeof buf);
+}
+
+static void aes128_ecb_block(const uint8_t key[16], const uint8_t in[16], uint8_t out[16])
+{
+  size_t moved = 0;
+  CCCrypt(kCCEncrypt, kCCAlgorithmAES128, kCCOptionECBMode, key, 16, NULL, in, 16, out, 16, &moved);
+}
+
+// RFC 4493 §2.3 subkey doubling in GF(2^128) with Rb = 0x87.
+static void cmac_subkey_dbl(const uint8_t in[16], uint8_t out[16])
+{
+  uint8_t carry = 0;
+  for (int i = 15; i >= 0; i--) {
+    uint8_t next = (uint8_t)(in[i] >> 7);
+    out[i] = (uint8_t)((in[i] << 1) | carry);
+    carry = next;
+  }
+  if (carry) out[15] ^= 0x87;
+}
+
+// RFC 4493 §2.4 AES-128-CMAC (used for IEEE 802.11-2020 §12.7.2 AKM 6 / AKM 8 EAPOL-Key MIC).
+static void aes_cmac_128(const uint8_t key[16], const uint8_t *msg, size_t len, uint8_t mac[16])
+{
+  uint8_t zero[16] = {0}, l[16], k1[16], k2[16], x[16] = {0}, y[16], last[16];
+  aes128_ecb_block(key, zero, l);
+  cmac_subkey_dbl(l, k1);
+  cmac_subkey_dbl(k1, k2);
+  size_t nblocks = (len + 15) / 16;
+  bool complete = (len > 0) && (len % 16 == 0);
+  if (nblocks == 0) nblocks = 1;
+  for (size_t i = 0; i + 1 < nblocks; i++) {
+    for (int j = 0; j < 16; j++) y[j] = x[j] ^ msg[i * 16 + (size_t)j];
+    aes128_ecb_block(key, y, x);
+  }
+  size_t rem_off = (nblocks - 1) * 16;
+  if (complete) {
+    for (int j = 0; j < 16; j++) last[j] = msg[rem_off + (size_t)j] ^ k1[j];
+  } else {
+    size_t rem = len - rem_off;
+    memset(last, 0, sizeof last);
+    if (rem) memcpy(last, msg + rem_off, rem);
+    last[rem] = 0x80;
+    for (int j = 0; j < 16; j++) last[j] ^= k2[j];
+  }
+  for (int j = 0; j < 16; j++) y[j] = x[j] ^ last[j];
+  aes128_ecb_block(key, y, mac);
+  wipe(l, sizeof l); wipe(k1, sizeof k1); wipe(k2, sizeof k2);
+  wipe(x, sizeof x); wipe(y, sizeof y); wipe(last, sizeof last);
+}
+
+static uint16_t key_desc_version(uint8_t akm)
+{
+  if (akm == 6) return 3;   // IEEE 802.11-2020 Table 12-11: AKM 00-0F-AC:6 (PSK-SHA256)
+  return 2;                 // AKM 00-0F-AC:2 (PSK, HMAC-SHA1-128 + AES key wrap)
+}
+
+static bool akm_uses_sha256(uint8_t akm)
+{
+  return akm == 6;
+}
+
 static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
 static void put_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
 
-static void mic_of(const uint8_t kck[16], const uint8_t *frame, size_t len, uint8_t mic[16])
+static void mic_of(uint8_t akm, const uint8_t kck[16], const uint8_t *frame, size_t len, uint8_t mic[16])
 {
   uint8_t copy[SM8750_WIFI_8021X_EAPOL_MAX];
   memcpy(copy, frame, len);
   memset(copy + K_MIC, 0, 16);
-  uint8_t digest[CC_SHA1_DIGEST_LENGTH];
-  CCHmac(kCCHmacAlgSHA1, kck, 16, copy, len, digest);
-  memcpy(mic, digest, 16);
-  wipe(digest, sizeof digest);
+  if (akm_uses_sha256(akm)) {
+    aes_cmac_128(kck, copy, len, mic);
+  } else {
+    uint8_t digest[CC_SHA1_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA1, kck, 16, copy, len, digest);
+    memcpy(mic, digest, 16);
+    wipe(digest, sizeof digest);
+  }
+  wipe(copy, len);
 }
 
 // An outgoing EAPOL-Key frame (version 2 of 802.1X); returns its length.
 static uint8_t gEapolVersion = 2;   // the 802.1X version our frames carry: the access point's own (from its message 1)
 
-static size_t build_key(uint8_t *f, uint16_t info, const uint8_t replay[8], const uint8_t *nonce, const uint8_t *data,
-                        uint16_t data_len, const uint8_t kck[16])
+static size_t build_key(uint8_t akm, uint8_t *f, uint16_t info, const uint8_t replay[8], const uint8_t *nonce,
+                        const uint8_t *data, uint16_t data_len, const uint8_t kck[16])
 {
   size_t len = K_DATA + data_len;
   memset(f, 0, len);
@@ -151,33 +247,58 @@ static size_t build_key(uint8_t *f, uint16_t info, const uint8_t replay[8], cons
   if (nonce) memcpy(f + K_NONCE, nonce, 32);
   put_be16(f + K_DATALEN, data_len);
   if (data_len) memcpy(f + K_DATA, data, data_len);
-  if (info & KI_MIC) mic_of(kck, f, len, f + K_MIC);
+  if (info & KI_MIC) mic_of(akm, kck, f, len, f + K_MIC);
   return len;
 }
 
-// The GTK KDE of decrypted key data (dd, length, 00-0F-AC, type 1, then key id/tx, reserved, the GTK); also checks that the
-// RSN element in the key data matches the one the kext saw in the beacon.
-static int parse_key_data(const uint8_t *d, size_t n, const uint8_t *ap_rsn, size_t ap_rsn_len, bool want_rsn, uint8_t gtk[32],
-                          size_t *gtk_len, uint8_t *gtk_index)
+struct parsed_keys {
+  bool have_gtk, have_igtk;
+  uint8_t gtk[32], gtk_index;
+  size_t gtk_len;
+  uint8_t igtk[16], igtk_index;
+  uint64_t igtk_ipn;
+};
+
+static uint64_t le48_of(const uint8_t *p)
 {
-  bool rsn_ok = !want_rsn, have_gtk = false;
+  uint64_t v = 0;
+  for (int i = 5; i >= 0; i--) v = v << 8 | p[i];
+  return v;
+}
+
+// Decrypted Key Data parser: verifies the AP's RSN element against the beacon's and extracts GTK (00-0F-AC type 1)
+// and optional IGTK (00-0F-AC type 9: IEEE 802.11-2020 Table 12-9, key ID 4/5 + 6-byte IPN + 16-byte BIP-CMAC-128 key).
+static int parse_key_data(const uint8_t *d, size_t n, const uint8_t *ap_rsn, size_t ap_rsn_len, bool want_rsn,
+                          struct parsed_keys *out)
+{
+  memset(out, 0, sizeof *out);
+  bool rsn_ok = !want_rsn;
   for (size_t i = 0; i + 2 <= n;) {
     uint8_t id = d[i], len = d[i + 1];
     if (id == 0xdd && len == 0) break;                    // padding
     if (i + 2 + len > n) return -1;
     if (id == 48 && want_rsn) rsn_ok = (size_t)len + 2 == ap_rsn_len && memcmp(d + i, ap_rsn, ap_rsn_len) == 0;
-    if (id == 0xdd && len >= 6 && d[i + 2] == 0x00 && d[i + 3] == 0x0f && d[i + 4] == 0xac && d[i + 5] == 1) {
-      size_t gl = (size_t)len - 6;
-      if (gl < 16 || gl > 32) return -1;
-      *gtk_index = d[i + 6] & 3;
-      memcpy(gtk, d + i + 8, gl);
-      *gtk_len = gl;
-      have_gtk = true;
+    if (id == 0xdd && len >= 6 && d[i + 2] == 0x00 && d[i + 3] == 0x0f && d[i + 4] == 0xac) {
+      if (d[i + 5] == 1) {
+        size_t gl = (size_t)len - 6;
+        if (gl < 16 || gl > 32) return -1;
+        out->gtk_index = d[i + 6] & 3;
+        memcpy(out->gtk, d + i + 8, gl);
+        out->gtk_len = gl;
+        out->have_gtk = true;
+      } else if (d[i + 5] == 9 && len == 28) {            // IGTK KDE: 4 OUI+type + 2 KeyID + 6 IPN + 16 IGTK
+        uint16_t kid = (uint16_t)(d[i + 6] | (uint16_t)d[i + 7] << 8);
+        if (kid != 4 && kid != 5) return -1;
+        out->igtk_index = (uint8_t)kid;
+        out->igtk_ipn = le48_of(d + i + 8);
+        memcpy(out->igtk, d + i + 14, 16);
+        out->have_igtk = true;
+      }
     }
     i += 2 + (size_t)len;
   }
   if (!rsn_ok) return -2;
-  return have_gtk ? 0 : -3;
+  return (out->have_gtk || (!want_rsn && out->have_igtk)) ? 0 : -3;
 }
 
 // ------------------------------------------------------------------------------------------------------- the exchange
@@ -189,7 +310,7 @@ struct handshake {
   uint8_t ptk[48];                  // KCK 16, KEK 16, TK 16 (CCMP-128)
   uint8_t ap_rsn[64], own_rsn[64];
   size_t ap_rsn_len, own_rsn_len;
-  uint8_t pairwise, group;
+  uint8_t pairwise, group, akm;
   int bad_mic;
 };
 
@@ -228,7 +349,10 @@ static void derive_ptk(const uint8_t pmk[32], struct handshake *h)
   bool an_first = memcmp(h->anonce, h->snonce, 32) < 0;
   memcpy(data + 12, an_first ? h->anonce : h->snonce, 32);
   memcpy(data + 44, an_first ? h->snonce : h->anonce, 32);
-  prf_sha1(pmk, 32, "Pairwise key expansion", data, sizeof data, h->ptk, 48);
+  if (akm_uses_sha256(h->akm))
+    kdf_sha256(pmk, 32, "Pairwise key expansion", data, sizeof data, h->ptk, 48);
+  else
+    prf_sha1(pmk, 32, "Pairwise key expansion", data, sizeof data, h->ptk, 48);
   wipe(data, sizeof data);
 }
 
@@ -243,8 +367,12 @@ static uint64_t le64_of(const uint8_t *p)
 static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f, size_t len, send_fn send, void *ctx)
 {
   if (len < K_DATA || f[1] != 3 || f[K_DESC] != 2) { say("an EAPOL frame of %zu bytes that is not an RSN key frame: ignored", len); return 0; }
-  uint16_t info = be16(f + K_INFO), data_len = be16(f + K_DATALEN);
-  if ((size_t)K_DATA + data_len > len || (info & KI_VERSION) != 2) { say("a key frame of %zu bytes with key data %u or descriptor version %u: ignored", len, data_len, info & KI_VERSION); return 0; }
+  uint16_t info = be16(f + K_INFO), data_len = be16(f + K_DATALEN), ver = key_desc_version(h->akm);
+  if ((size_t)K_DATA + data_len > len || (info & KI_VERSION) != ver) {
+    say("a key frame of %zu bytes with key data %u or descriptor version %u (expected %u): ignored",
+        len, data_len, info & KI_VERSION, ver);
+    return 0;
+  }
   if (h->replay_seen && memcmp(f + K_REPLAY, h->replay, 8) <= 0 && (info & KI_MIC)) { say("a key frame with an old replay counter: ignored"); return 0; }
   uint8_t *kck = h->ptk, *kek = h->ptk + 16, *tk = h->ptk + 32;
   uint8_t out[SM8750_WIFI_8021X_EAPOL_MAX];
@@ -255,7 +383,8 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
     h->replay_seen = true;
     arc4random_buf(h->snonce, 32);
     derive_ptk(pmk, h);
-    size_t n = build_key(out, 2 | KI_PAIRWISE | KI_MIC, h->replay, h->snonce, h->own_rsn, (uint16_t)h->own_rsn_len, kck);
+    size_t n = build_key(h->akm, out, (uint16_t)(ver | KI_PAIRWISE | KI_MIC), h->replay, h->snonce, h->own_rsn,
+                         (uint16_t)h->own_rsn_len, kck);
     int rc = send_eapol(send, ctx, h, out, n);
     say("four-way message 1 (%zu bytes) answered with message 2 (%zu bytes): %d", len, n, rc);
     h->state = 1;
@@ -264,51 +393,66 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
   if ((info & KI_PAIRWISE) && (info & KI_ACK) && (info & KI_MIC) && (info & KI_INSTALL)) {  // message 3
     if (h->state < 1) { say("four-way message 3 before message 1: ignored"); return 0; }
     uint8_t mic[16];
-    mic_of(kck, f, len, mic);
-    if (memcmp(mic, f + K_MIC, 16) != 0) {
+    mic_of(h->akm, kck, f, len, mic);
+    if (!ct_memeq(mic, f + K_MIC, 16)) {
       say("four-way message 3: the MIC does not match (a wrong passphrase?): ignored");
       return ++h->bad_mic >= 3 ? -1 : 0;
     }
     memcpy(h->replay, f + K_REPLAY, 8);
-    uint8_t plain[256], gtk[32], gtk_index = 0;
-    size_t plain_len = sizeof plain, gtk_len = 0;
+    uint8_t plain[256];
+    size_t plain_len = sizeof plain;
+    struct parsed_keys pk;
     if (!(info & KI_ENCRYPTED) || aes_unwrap(kek, 16, f + K_DATA, data_len, plain, &plain_len) != 0) {
       say("four-way message 3: its key data does not unwrap");
       return -1;
     }
-    int pr = parse_key_data(plain, plain_len, h->ap_rsn, h->ap_rsn_len, true, gtk, &gtk_len, &gtk_index);
+    int pr = parse_key_data(plain, plain_len, h->ap_rsn, h->ap_rsn_len, true, &pk);
     wipe(plain, sizeof plain);
-    if (pr == -2) { say("four-way message 3: its RSN element differs from the beacon's (a downgrade?): leaving"); return -1; }
-    if (pr != 0) { say("four-way message 3: no usable group key in its key data (%d)", pr); return -1; }
-    size_t n = build_key(out, 2 | KI_PAIRWISE | KI_MIC | KI_SECURE, h->replay, NULL, NULL, 0, kck);
+    if (pr == -2) { wipe(&pk, sizeof pk); say("four-way message 3: its RSN element differs from the beacon's (a downgrade?): leaving"); return -1; }
+    if (pr != 0) { wipe(&pk, sizeof pk); say("four-way message 3: no usable group key in its key data (%d)", pr); return -1; }
+    if (akm_uses_sha256(h->akm) && !pk.have_igtk) {
+      wipe(&pk, sizeof pk);
+      say("four-way message 3: PMF AKM %u missing required IGTK KDE: leaving", h->akm);
+      return -1;
+    }
+    size_t n = build_key(h->akm, out, (uint16_t)(ver | KI_PAIRWISE | KI_MIC | KI_SECURE), h->replay, NULL, NULL, 0, kck);
     int rc = send_eapol(send, ctx, h, out, n);
     say("four-way message 3 (%zu bytes) checked, answered with message 4 (%zu bytes): %d", len, n, rc);
     int r1 = send_key(send, ctx, h, 0, 0, h->pairwise ? h->pairwise : 4, tk, 16, 0);
-    int r2 = send_key(send, ctx, h, 1, gtk_index, h->group ? h->group : 4, gtk, (uint8_t)gtk_len, le64_of(f + K_RSC));
-    wipe(gtk, sizeof gtk);
-    say("keys handed over: pairwise %d, group (index %u, %zu bytes) %d", r1, gtk_index, gtk_len, r2);
+    int r2 = send_key(send, ctx, h, 1, pk.gtk_index, h->group ? h->group : 4, pk.gtk, (uint8_t)pk.gtk_len, le64_of(f + K_RSC));
+    int r3 = 0;
+    if (pk.have_igtk) r3 = send_key(send, ctx, h, 1, pk.igtk_index, 7, pk.igtk, 16, pk.igtk_ipn);
+    if (pk.have_igtk)
+      say("keys handed over: pairwise %d, group (index %u, %zu bytes) %d, igtk (index %u) %d",
+          r1, pk.gtk_index, pk.gtk_len, r2, pk.igtk_index, r3);
+    else
+      say("keys handed over: pairwise %d, group (index %u, %zu bytes) %d", r1, pk.gtk_index, pk.gtk_len, r2);
+    wipe(&pk, sizeof pk);
     h->state = 2;
-    return (r1 == 0 && r2 == 0) ? 1 : -1;
+    return (r1 == 0 && r2 == 0 && r3 == 0) ? 1 : -1;
   }
   if (!(info & KI_PAIRWISE) && (info & KI_ACK) && (info & KI_MIC)) {                      // group message 1 (a rekey)
     uint8_t mic[16];
-    mic_of(kck, f, len, mic);
-    if (h->state < 2 || memcmp(mic, f + K_MIC, 16) != 0) { say("group message 1: not after the four-way or a wrong MIC: ignored"); return 0; }
+    mic_of(h->akm, kck, f, len, mic);
+    if (h->state < 2 || !ct_memeq(mic, f + K_MIC, 16)) { say("group message 1: not after the four-way or a wrong MIC: ignored"); return 0; }
     memcpy(h->replay, f + K_REPLAY, 8);
-    uint8_t plain[256], gtk[32], gtk_index = 0;
-    size_t plain_len = sizeof plain, gtk_len = 0;
+    uint8_t plain[256];
+    size_t plain_len = sizeof plain;
+    struct parsed_keys pk;
     if (aes_unwrap(kek, 16, f + K_DATA, data_len, plain, &plain_len) != 0 ||
-        parse_key_data(plain, plain_len, NULL, 0, false, gtk, &gtk_len, &gtk_index) != 0) {
+        parse_key_data(plain, plain_len, NULL, 0, false, &pk) != 0) {
       wipe(plain, sizeof plain);
+      wipe(&pk, sizeof pk);
       say("group message 1: its key data does not unwrap or carries no group key: ignored");
       return 0;
     }
     wipe(plain, sizeof plain);
-    size_t n = build_key(out, 2 | KI_MIC | KI_SECURE, h->replay, NULL, NULL, 0, kck);
+    size_t n = build_key(h->akm, out, (uint16_t)(ver | KI_MIC | KI_SECURE), h->replay, NULL, NULL, 0, kck);
     int rc = send_eapol(send, ctx, h, out, n);
-    int r2 = send_key(send, ctx, h, 1, gtk_index, h->group ? h->group : 4, gtk, (uint8_t)gtk_len, le64_of(f + K_RSC));
-    wipe(gtk, sizeof gtk);
-    say("group rekey (index %u): message 2 %d, key %d", gtk_index, rc, r2);
+    int r2 = pk.have_gtk ? send_key(send, ctx, h, 1, pk.gtk_index, h->group ? h->group : 4, pk.gtk, (uint8_t)pk.gtk_len, le64_of(f + K_RSC)) : 0;
+    int r3 = pk.have_igtk ? send_key(send, ctx, h, 1, pk.igtk_index, 7, pk.igtk, 16, pk.igtk_ipn) : 0;
+    say("group rekey: message 2 %d, gtk %d (idx %u), igtk %d (idx %u)", rc, r2, pk.gtk_index, r3, pk.igtk_index);
+    wipe(&pk, sizeof pk);
     return 0;
   }
   say("a key frame (information 0x%04x, %zu bytes) this side does not expect: ignored", info, len);
@@ -529,7 +673,7 @@ static int run(const char *profile_path, bool once)
         h.own_rsn_len = l.own_rsn_len <= 64 ? l.own_rsn_len : 0;
         memcpy(h.ap_rsn, l.ap_rsn, h.ap_rsn_len);
         memcpy(h.own_rsn, l.own_rsn, h.own_rsn_len);
-        h.pairwise = l.pairwise; h.group = l.group;
+        h.pairwise = l.pairwise; h.group = l.group; h.akm = l.akm;
         associated_at = time(NULL);
         say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): the four-way handshake's turn",
             l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm);
@@ -596,11 +740,12 @@ static int hexeq(const uint8_t *b, const char *hex)
 
 // A model authenticator for the self-test: holds what it sent and what came back.
 struct model {
-  uint8_t pmk[32], aa[6], spa[6], anonce[32], gtk[16];
+  uint8_t pmk[32], aa[6], spa[6], anonce[32], gtk[16], igtk[16];
   uint8_t last[SM8750_WIFI_8021X_EAPOL_MAX];
   size_t last_len;
-  int eapol_tx, keys, key_group_index;
-  uint8_t tk[16], gtk_got[16];
+  int eapol_tx, keys, key_group_index, igtk_index;
+  uint64_t igtk_rsc;
+  uint8_t tk[16], gtk_got[16], igtk_got[16];
 };
 
 static int model_send(void *ctx, uint16_t type, const void *body, size_t body_len, const void *tail, size_t tail_len)
@@ -609,7 +754,16 @@ static int model_send(void *ctx, uint16_t type, const void *body, size_t body_le
   if (type == SM8750_WIFI_8021X_EAPOL_TX) { memcpy(m->last, tail, tail_len); m->last_len = tail_len; m->eapol_tx++; }
   if (type == SM8750_WIFI_8021X_KEY) {
     const struct sm8750_wifi_8021x_key *k = body;
-    if (k->group) { memcpy(m->gtk_got, k->key, 16); m->key_group_index = k->index; } else memcpy(m->tk, k->key, 16);
+    if (k->group && k->cipher == 7) {
+      memcpy(m->igtk_got, k->key, 16);
+      m->igtk_index = k->index;
+      m->igtk_rsc = k->rsc;
+    } else if (k->group) {
+      memcpy(m->gtk_got, k->key, 16);
+      m->key_group_index = k->index;
+    } else {
+      memcpy(m->tk, k->key, 16);
+    }
     m->keys++;
   }
   (void)body_len;
@@ -633,8 +787,24 @@ static int self_test(void)
   wrapped[3] ^= 1;
   bl = sizeof back;
   check(aes_unwrap(kek, 16, wrapped, 24, back, &bl) != 0, "AES key unwrap refuses a changed block");
+  // RFC 4493 §4 AES-128-CMAC official test vectors (0, 16, 40 bytes).
+  const uint8_t cmac_key[16] = {
+    0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c
+  };
+  const uint8_t cmac_msg[40] = {
+    0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a,
+    0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac, 0x45, 0xaf, 0x8e, 0x51,
+    0x30, 0xc8, 0x1c, 0x46, 0xa3, 0x5c, 0xe4, 0x11
+  };
+  uint8_t cmac[16];
+  aes_cmac_128(cmac_key, cmac_msg, 0, cmac);
+  check(hexeq(cmac, "bb1d6929e95937287fa37d129b756746"), "AES-128-CMAC: RFC 4493 empty vector");
+  aes_cmac_128(cmac_key, cmac_msg, 16, cmac);
+  check(hexeq(cmac, "070a16b46b4d4144f79bdd9dd04a287c"), "AES-128-CMAC: RFC 4493 16-byte vector");
+  aes_cmac_128(cmac_key, cmac_msg, 40, cmac);
+  check(hexeq(cmac, "dfa66747de9ae63030ca32611497c827"), "AES-128-CMAC: RFC 4493 40-byte vector");
 
-  // A full exchange against the model authenticator.
+  // A full exchange against the model authenticator (AKM 2 PSK-SHA1).
   struct model m = {0};
   memcpy(m.pmk, pmk, 32);
   for (int i = 0; i < 6; i++) { m.aa[i] = (uint8_t)(0x02 + i); m.spa[i] = (uint8_t)(0x12 + i); }
@@ -646,9 +816,9 @@ static int self_test(void)
   const uint8_t rsn[] = {48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0};
   memcpy(h.ap_rsn, rsn, sizeof rsn); h.ap_rsn_len = sizeof rsn;
   memcpy(h.own_rsn, rsn, sizeof rsn); h.own_rsn_len = sizeof rsn;
-  h.pairwise = 4; h.group = 4;
+  h.pairwise = 4; h.group = 4; h.akm = 2;
   uint8_t f[512], replay[8] = {0, 0, 0, 0, 0, 0, 0, 1}, zero16[16] = {0};
-  size_t n = build_key(f, 2 | KI_PAIRWISE | KI_ACK, replay, m.anonce, NULL, 0, zero16);
+  size_t n = build_key(2, f, 2 | KI_PAIRWISE | KI_ACK, replay, m.anonce, NULL, 0, zero16);
   check(on_eapol(pmk, &h, f, n, model_send, &m) == 0 && m.eapol_tx == 1 && h.state == 1, "message 1 answered with message 2");
   // The model derives the same PTK from message 2's SNonce and checks its MIC.
   struct handshake a = h;
@@ -656,39 +826,39 @@ static int self_test(void)
   memcpy(a.anonce, m.anonce, 32);
   derive_ptk(m.pmk, &a);
   uint8_t mic[16];
-  mic_of(a.ptk, m.last, m.last_len, mic);
+  mic_of(2, a.ptk, m.last, m.last_len, mic);
   check(!memcmp(mic, m.last + K_MIC, 16) && be16(m.last + K_INFO) == (2 | KI_PAIRWISE | KI_MIC), "message 2's MIC verifies at the authenticator");
   check(be16(m.last + K_DATALEN) == sizeof rsn && !memcmp(m.last + K_DATA, rsn, sizeof rsn), "message 2 carries our RSN element");
   // Message 3: the RSN element and the GTK KDE, wrapped with the KEK, padded to a multiple of 8.
-  uint8_t kd[64]; size_t kl = 0;
+  uint8_t kd[128]; size_t kl = 0;
   memcpy(kd, rsn, sizeof rsn); kl = sizeof rsn;
   kd[kl++] = 0xdd; kd[kl++] = 22; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 1; kd[kl++] = 1; kd[kl++] = 0;
   memcpy(kd + kl, m.gtk, 16); kl += 16;
   kd[kl++] = 0xdd; while (kl % 8) kd[kl++] = 0;
-  uint8_t wk[96]; size_t wkl = sizeof wk;
+  uint8_t wk[160]; size_t wkl = sizeof wk;
   check(aes_wrap(a.ptk + 16, 16, kd, kl, wk, &wkl) == 0, "the model wraps message 3's key data");
   replay[7] = 2;
-  n = build_key(f, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m.anonce, wk, (uint16_t)wkl, a.ptk);
+  n = build_key(2, f, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m.anonce, wk, (uint16_t)wkl, a.ptk);
   f[K_RSC] = 5;   // a receive sequence counter of 5
-  mic_of(a.ptk, f, n, f + K_MIC);
+  mic_of(2, a.ptk, f, n, f + K_MIC);
   int r3 = on_eapol(pmk, &h, f, n, model_send, &m);
   check(r3 == 1 && m.eapol_tx == 2 && h.state == 2, "message 3 checked and answered with message 4");
-  mic_of(a.ptk, m.last, m.last_len, mic);
+  mic_of(2, a.ptk, m.last, m.last_len, mic);
   check(!memcmp(mic, m.last + K_MIC, 16) && be16(m.last + K_INFO) == (2 | KI_PAIRWISE | KI_MIC | KI_SECURE), "message 4's MIC verifies");
   check(m.keys == 2 && !memcmp(m.tk, a.ptk + 32, 16) && !memcmp(m.gtk_got, m.gtk, 16) && m.key_group_index == 1,
         "the pairwise key and the group key (index 1) handed over");
   // A message 3 with a wrong MIC is refused; a changed RSN element makes the client leave.
   struct handshake h2 = h; h2.state = 1; h2.replay_seen = false; h2.bad_mic = 0;
   replay[7] = 3;
-  n = build_key(f, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m.anonce, wk, (uint16_t)wkl, a.ptk);
+  n = build_key(2, f, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m.anonce, wk, (uint16_t)wkl, a.ptk);
   f[K_MIC] ^= 1;
   check(on_eapol(pmk, &h2, f, n, model_send, &m) == 0 && h2.state == 1, "a message 3 with a wrong MIC is ignored");
   struct handshake h3 = h; h3.state = 1; h3.replay_seen = false; h3.ap_rsn[3] ^= 1;
-  n = build_key(f, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m.anonce, wk, (uint16_t)wkl, a.ptk);
+  n = build_key(2, f, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m.anonce, wk, (uint16_t)wkl, a.ptk);
   check(on_eapol(pmk, &h3, f, n, model_send, &m) < 0, "a message 3 whose RSN element differs from the beacon's makes the client leave");
   // A replayed message 3 (same counter) is ignored.
   replay[7] = 2;
-  n = build_key(f, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m.anonce, wk, (uint16_t)wkl, a.ptk);
+  n = build_key(2, f, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m.anonce, wk, (uint16_t)wkl, a.ptk);
   int before = m.eapol_tx;
   check(on_eapol(pmk, &h, f, n, model_send, &m) == 0 && m.eapol_tx == before, "a replayed message 3 is ignored");
   // Group rekey.
@@ -698,9 +868,61 @@ static int self_test(void)
   wkl = sizeof wk;
   aes_wrap(a.ptk + 16, 16, kd, kl, wk, &wkl);
   replay[7] = 4;
-  n = build_key(f, 2 | KI_ACK | KI_MIC | KI_SECURE | KI_ENCRYPTED, replay, NULL, wk, (uint16_t)wkl, a.ptk);
+  n = build_key(2, f, 2 | KI_ACK | KI_MIC | KI_SECURE | KI_ENCRYPTED, replay, NULL, wk, (uint16_t)wkl, a.ptk);
   check(on_eapol(pmk, &h, f, n, model_send, &m) == 0 && !memcmp(m.gtk_got, gtk2, 16) && m.key_group_index == 2 &&
         be16(m.last + K_INFO) == (2 | KI_MIC | KI_SECURE), "a group rekey answered with group message 2 and the new key (index 2)");
+
+  // Full AKM 6 (PSK-SHA256 + PMF / IGTK) exchange: key descriptor version 3, KDF-384, AES-128-CMAC MIC, IGTK KDE.
+  struct model m6 = {0};
+  memcpy(m6.pmk, pmk, 32);
+  memcpy(m6.aa, m.aa, 6); memcpy(m6.spa, m.spa, 6);
+  arc4random_buf(m6.anonce, 32);
+  arc4random_buf(m6.gtk, 16);
+  arc4random_buf(m6.igtk, 16);
+  struct handshake h6 = {0};
+  h6.generation = 8;
+  memcpy(h6.aa, m6.aa, 6); memcpy(h6.spa, m6.spa, 6);
+  const uint8_t rsn6[] = {48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 6, 0xc0, 0};
+  memcpy(h6.ap_rsn, rsn6, sizeof rsn6); h6.ap_rsn_len = sizeof rsn6;
+  memcpy(h6.own_rsn, rsn6, sizeof rsn6); h6.own_rsn_len = sizeof rsn6;
+  h6.pairwise = 4; h6.group = 4; h6.akm = 6;
+  replay[7] = 1;
+  n = build_key(6, f, 3 | KI_PAIRWISE | KI_ACK, replay, m6.anonce, NULL, 0, zero16);
+  check(on_eapol(pmk, &h6, f, n, model_send, &m6) == 0 && m6.eapol_tx == 1 && h6.state == 1, "AKM 6: M1 answered with M2 (ver 3)");
+  struct handshake a6 = h6;
+  memcpy(a6.snonce, m6.last + K_NONCE, 32);
+  memcpy(a6.anonce, m6.anonce, 32);
+  derive_ptk(m6.pmk, &a6);
+  mic_of(6, a6.ptk, m6.last, m6.last_len, mic);
+  check(!memcmp(mic, m6.last + K_MIC, 16) && be16(m6.last + K_INFO) == (3 | KI_PAIRWISE | KI_MIC),
+        "AKM 6: M2 AES-128-CMAC MIC verifies");
+  // M3 with GTK + IGTK KDE (key_id=4, ipn=7).
+  kl = 0;
+  memcpy(kd, rsn6, sizeof rsn6); kl = sizeof rsn6;
+  kd[kl++] = 0xdd; kd[kl++] = 22; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 1; kd[kl++] = 1; kd[kl++] = 0;
+  memcpy(kd + kl, m6.gtk, 16); kl += 16;
+  kd[kl++] = 0xdd; kd[kl++] = 28; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 9;
+  kd[kl++] = 4; kd[kl++] = 0; kd[kl++] = 7; kd[kl++] = 0; kd[kl++] = 0; kd[kl++] = 0; kd[kl++] = 0; kd[kl++] = 0;
+  memcpy(kd + kl, m6.igtk, 16); kl += 16;
+  kd[kl++] = 0xdd; while (kl % 8) kd[kl++] = 0;
+  wkl = sizeof wk;
+  check(aes_wrap(a6.ptk + 16, 16, kd, kl, wk, &wkl) == 0, "AKM 6: M3 key data wraps");
+  replay[7] = 2;
+  n = build_key(6, f, 3 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m6.anonce, wk, (uint16_t)wkl, a6.ptk);
+  check(on_eapol(pmk, &h6, f, n, model_send, &m6) == 1 && m6.keys == 3 && m6.igtk_index == 4 && m6.igtk_rsc == 7 &&
+        !memcmp(m6.igtk_got, m6.igtk, 16), "AKM 6: M3 installs PTK, GTK, and IGTK (index 4, IPN 7)");
+  // AKM 6 M3 without IGTK must be rejected.
+  struct handshake h6_noigtk = h6; h6_noigtk.state = 1; h6_noigtk.replay_seen = false;
+  kl = 0;
+  memcpy(kd, rsn6, sizeof rsn6); kl = sizeof rsn6;
+  kd[kl++] = 0xdd; kd[kl++] = 22; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 1; kd[kl++] = 1; kd[kl++] = 0;
+  memcpy(kd + kl, m6.gtk, 16); kl += 16;
+  kd[kl++] = 0xdd; while (kl % 8) kd[kl++] = 0;
+  wkl = sizeof wk;
+  aes_wrap(a6.ptk + 16, 16, kd, kl, wk, &wkl);
+  replay[7] = 3;
+  n = build_key(6, f, 3 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m6.anonce, wk, (uint16_t)wkl, a6.ptk);
+  check(on_eapol(pmk, &h6_noigtk, f, n, model_send, &m6) < 0, "AKM 6: M3 without IGTK is rejected");
   printf("%s: %d failure(s)\n", gFails ? "FAIL" : "PASS", gFails);
   return gFails ? 1 : 0;
 }

@@ -528,11 +528,12 @@ static void testKeys()
   // Its completion.
   uint8_t event[64] = {};
   put32(event, (6 * 4) | uint32_t(kWmiTagVdevInstallKeyCompleteEvent) << kWmiTlvTagShift);
+  std::memcpy(event + 4 + 4, ap, 6);
   put32(event + 4 + 4 * 3, 1);
   put32(event + 4 + 4 * 5, 0);
   KeyComplete done;
   CHECK(assocParseKeyComplete(done, event, 4 + 6 * 4));
-  CHECK(done.seen && done.index == 1 && done.status == 0);
+  CHECK(done.seen && done.index == 1 && done.status == 0 && std::memcmp(done.peer, ap, 6) == 0);
 }
 
 static void testMgmtTx()

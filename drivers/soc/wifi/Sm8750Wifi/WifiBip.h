@@ -56,6 +56,16 @@ constexpr uint8_t kSbox[256] = {
 
 inline uint8_t xtime(uint8_t x) { return uint8_t((x << 1) ^ ((x >> 7) * 0x1b)); }
 
+inline void wipeBytes(volatile uint8_t *p, uint32_t n)
+{
+  for (uint32_t i = 0; i < n; ++i) p[i] = 0;
+}
+
+inline void wipeWords(volatile uint32_t *p, uint32_t n)
+{
+  for (uint32_t i = 0; i < n; ++i) p[i] = 0;
+}
+
 // One AES-128 encryption of `block` in place with `rk` (44 words of the expansion below).
 inline void aesBlock(const uint32_t *rk, uint8_t *block)
 {
@@ -126,11 +136,11 @@ inline void cmac(const uint8_t key[16], Byte byte, uint32_t length, uint8_t tag[
   for (uint32_t i = 0; i < 15; ++i) k2[i] = uint8_t((k1[i] << 1) | (k1[i + 1] >> 7));
   k2[15] = uint8_t(k1[15] << 1);
   k2[15] ^= carry2 * 0x87;
-  uint8_t t[16] = {};
+  uint8_t t[16] = {}, m[16] = {};
   uint32_t blocks = (length + 15) / 16;
   if (!blocks) blocks = 1;   // the empty message is its own padded last block (RFC 4493's first example)
   for (uint32_t b = 0; b < blocks; ++b) {
-    uint8_t m[16] = {};
+    for (uint32_t i = 0; i < 16; ++i) m[i] = 0;
     const uint32_t at = b * 16;
     const uint32_t left = length > at ? length - at : 0;
     const uint32_t take = left < 16 ? left : 16;
@@ -148,6 +158,12 @@ inline void cmac(const uint8_t key[16], Byte byte, uint32_t length, uint8_t tag[
     for (uint32_t i = 0; i < 16; ++i) t[i] = m[i];
   }
   for (uint32_t i = 0; i < 16; ++i) tag[i] = t[i];
+  wipeWords(rk, 44);
+  wipeBytes(l, 16);
+  wipeBytes(k1, 16);
+  wipeBytes(k2, 16);
+  wipeBytes(t, 16);
+  wipeBytes(m, 16);
 }
 
 }  // namespace bipdetail
@@ -175,6 +191,7 @@ inline bool bipMicOk(const uint8_t key[16], const uint8_t *f, uint32_t length, c
   bipdetail::cmac(key, byte, authenticated, tag);
   uint8_t diff = 0;
   for (uint32_t i = 0; i < kBipMicBytes; ++i) diff |= uint8_t(tag[i] ^ mic[i]);
+  bipdetail::wipeBytes(tag, 16);
   return diff == 0;
 }
 

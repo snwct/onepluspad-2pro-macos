@@ -4037,14 +4037,17 @@ bool baEvent(uint32_t id, const uint8_t *payload, uint32_t length)
   }
   if (id != uint32_t(kWmiEvtMgmtRx)) return false;
   WmiMgmtRx rx;
-  if (!wmiParseMgmtRx(rx, payload, length) || rx.bytes < kDot11HeaderBytes + 2) return false;
-  if ((rx.frame[0] & 0xfc) != kDot11Action || rx.frame[kDot11HeaderBytes] != kBaCategory) return false;
-  const uint8_t action = rx.frame[kDot11HeaderBytes + 1];
+  if (!wmiParseMgmtRx(rx, payload, length) || (rx.status & kWmiRxStatusBad)) return false;
+  if (rx.bytes < kDot11HeaderBytes + 2 || (rx.frame[0] & 0xfc) != kDot11Action) return false;
+  const uint32_t bodyAt = kDot11HeaderBytes + ((rx.frame[1] & 0x40u) ? kCcmpHdrBytes : 0);
+  if (rx.bytes < bodyAt + 2 || rx.frame[bodyAt] != kBaCategory) return false;
+  const uint8_t action = rx.frame[bodyAt + 1];
   action == kBaAddbaRequest ? ++gAddbaRequests : ++gBaOther;
   if (!gSta.choice.found || !gSta.vdevUp || gSta.disconnect) return true;
   BaRequest r;
   BaDelbaInfo d;
-  const uint8_t what = baParse(rx.frame, rx.bytes, gSta.env.ownMac, gSta.bssid, r, d);
+  const uint8_t what = baParse(rx.frame, rx.bytes, gSta.env.ownMac, gSta.bssid, r, d, staPmfActive(gSta),
+                               &gSta.pmf.rxMgmtPn, &gSta.pmf.rxMgmtPnSet);
   if (what == kBaAddbaRequest) {
     ++gBa.requests;
     const uint32_t mode = __atomic_load_n(&gRxbaWanted, __ATOMIC_ACQUIRE);
@@ -4550,8 +4553,8 @@ errno_t portDisconnect(kern_ctl_ref, u_int32_t unit, void *)
   IOLockLock(gPortLock);
   if (gCtlUnit == unit) {
     gCtlUnit = 0;
-    // nothing of the client outlives it: its keys not sent yet are wiped
-    netKeysReset(gKeys);
+    // Wipe unsent keys and orphan in-flight client seq while preserving association key state.
+    netKeysClientDisconnect(gKeys);
     gPortAuthorizeWanted = gPortLeaveWanted = false;
     gPortResultHead = gPortResultTail = 0;
   }
@@ -4835,7 +4838,8 @@ void portSendLink(uint32_t state)
     const ScanEntry &net = gSta.choice.net;
     l.ap_rsn_len = net.rsnElementLength <= sizeof l.ap_rsn ? net.rsnElementLength : 0;
     for (uint32_t i = 0; i < l.ap_rsn_len; ++i) l.ap_rsn[i] = net.rsnElement[i];
-    l.own_rsn_len = uint8_t(netRsnElement(l.own_rsn, sizeof l.own_rsn, gSta.groupCipher, gSta.pairwise, gSta.akm));
+    l.own_rsn_len = uint8_t(netRsnElement(l.own_rsn, sizeof l.own_rsn, gSta.groupCipher, gSta.pairwise, gSta.akm,
+                                          staOwnRsnCaps(gSta)));
   }
   if (state == SM8750_WIFI_8021X_STATE_ASSOCIATED) portSendProfile(l.generation);
   uint8_t m[kNetHdrBytes + sizeof l];
@@ -5322,11 +5326,38 @@ void level8Requests(uint64_t now)
     const uint32_t seq = netKeysDone(gKeys, ok);
     IOLockUnlock(gPortLock);
     if (!answered) ++gL8.keyTimeouts;
+    if (ok && !group && staPmfActive(gSta)) gSta.pmf.txProtected = true;
     note("level 8: the %s key: %s", group ? "group" : "pairwise",
          ok ? "installed" : answered ? "refused by the firmware" : "not answered within 2 s");
-    portResult(seq, SM8750_WIFI_8021X_KEY, ok ? 0 : answered ? EIO : ETIMEDOUT, answered ? gL8.key.status : 0, generation);
+    if (seq)
+      portResult(seq, SM8750_WIFI_8021X_KEY, ok ? 0 : answered ? EIO : ETIMEDOUT, answered ? gL8.key.status : 0, generation);
   }
-  // the next key
+  // host-software IGTK (ath12k/mac.c:6258-6260: keyidx 4/5 are never sent to WCN7860 firmware)
+  {
+    sm8750_wifi_8021x_key igtk = {};
+    uint32_t igtkSeq = 0;
+    bool igtkReject = false, igtkTake = false;
+    IOLockLock(gPortLock);
+    if (gKeys.igtkWaiting) {
+      if (!staPmfActive(gSta)) igtkReject = netKeysRejectIgtk(gKeys, igtkSeq);
+      else if (gKeys.pairwiseDone) igtkTake = netKeysTakeIgtk(gKeys, igtk, igtkSeq);
+    }
+    IOLockUnlock(gPortLock);
+    if (igtkReject) {
+      note("level 8: the IGTK was refused (association has no PMF)");
+      if (igtkSeq) portResult(igtkSeq, SM8750_WIFI_8021X_KEY, EINVAL, 0, generation);
+    } else if (igtkTake) {
+      const uint8_t igtkIndex = igtk.index;
+      const bool armed = staPmfArm(gSta, igtkIndex, igtk.key, igtk.rsc);
+      netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&igtk), sizeof igtk);
+      IOLockLock(gPortLock);
+      netKeysIgtkDone(gKeys, armed);
+      IOLockUnlock(gPortLock);
+      note("level 8: the IGTK (index %u, BIP-CMAC-128): %s (host software)", igtkIndex, armed ? "installed" : "refused");
+      if (igtkSeq) portResult(igtkSeq, SM8750_WIFI_8021X_KEY, armed ? 0 : EINVAL, 0, generation);
+    }
+  }
+  // the next firmware key
   IOLockLock(gPortLock);
   uint32_t seq = 0;
   const sm8750_wifi_8021x_key *next = netKeysNext(gKeys, &seq);
@@ -5358,7 +5389,7 @@ void level8Requests(uint64_t now)
     for (unsigned i = 0; i < sizeof keyBytes; ++i) keyBytes[i] = 0;
     if (rc == 1) {
       const bool group = k.group;
-      netKeysSent(gKeys, group, now);
+      netKeysSent(gKeys, group, now, k.vdevId, k.peer);
       IOLockUnlock(gPortLock);
       ++gL8.keyCommands;
       gL8.keyAnswered = false;
@@ -5370,12 +5401,25 @@ void level8Requests(uint64_t now)
     if (rc < 0) note("level 8: the key's command could not be built or sent");
     return;
   }
-  const bool authorize = gPortAuthorizeWanted && !gKeys.inFlight;
+  const bool needIgtk = staPmfActive(gSta);
+  const bool keysReady = netKeysReady(gKeys, needIgtk);
+  const bool keysBusy = gKeys.inFlight || gKeys.pairwiseWaiting || (gKeys.groupWaiting && gKeys.pairwiseDone) ||
+                        (gKeys.igtkWaiting && (!needIgtk || gKeys.pairwiseDone));
+  const bool authorize = gPortAuthorizeWanted && keysReady;
+  const bool authorizeFail = gPortAuthorizeWanted && !keysReady && !keysBusy;
+  const int authorizeErr = gKeys.keyFailed ? EIO : EINVAL;
   const uint32_t authorizeSeq = gPortAuthorizeSeq;
+  if (authorizeFail) gPortAuthorizeWanted = false;
   const bool leave = gPortLeaveWanted;
   const uint32_t leaveSeq = gPortLeaveSeq;
   const uint16_t leaveReason = gPortLeaveReason;
   IOLockUnlock(gPortLock);
+  if (authorizeFail) {
+    note("level 8: the 802.1X client authorization was refused (%s)",
+         authorizeErr == EIO ? "a key failed to install" : "required keys are not installed");
+    portResult(authorizeSeq, SM8750_WIFI_8021X_AUTHORIZE, authorizeErr, 0, generation);
+    return;
+  }
   if (authorize) {
     if (gSta.authorized) {
       IOLockLock(gPortLock);
@@ -5531,9 +5575,17 @@ bool level8Event(uint32_t id, const uint8_t *payload, uint32_t length)
   if (!gL8.on || id != uint32_t(kWmiEvtVdevInstallKeyComplete)) return false;
   KeyComplete k;
   if (!assocParseKeyComplete(k, payload, length)) return false;
-  gL8.key = k;
-  gL8.keyAnswered = true;
   ++gL8.keyComplete;
+  bool match = false;
+  if (gPortLock) {
+    IOLockLock(gPortLock);
+    match = netKeysMatches(gKeys, k.vdevId, k.index, k.peer);
+    IOLockUnlock(gPortLock);
+  }
+  if (match) {
+    gL8.key = k;
+    gL8.keyAnswered = true;
+  }
   return true;
 }
 
@@ -5885,6 +5937,8 @@ __attribute__((noinline)) void baTurn(uint64_t now, bool stopping)
       return;   // the response at the next turn
     }
     if (!t.pending) continue;
+    // Under PMF, hold ADDBA Response until PTK is installed so the frame is CCMP-protected.
+    if (staPmfActive(gSta) && !gSta.pmf.txProtected) continue;
     // the response (a response of this TID still in flight for less than 500 ms keeps the slot: the firmware reads it by DMA)
     if (t.descId && now < t.sentAt + 500) return;
     if (!slots.va || slots.bytes < kBaTids * kBaFrameSlot) {
@@ -5893,7 +5947,10 @@ __attribute__((noinline)) void baTurn(uint64_t now, bool stopping)
       return;
     }
     uint8_t *f = slots.va + tid * kBaFrameSlot;
-    const uint32_t length = baBuildResponse(f, kBaFrameSlot, gSta.env.ownMac, gSta.bssid, ++gSta.seq, t.req, t.ans);
+    const bool protect = staPmfActive(gSta) && gSta.pmf.txProtected;
+    uint64_t nextPn = gSta.pmf.txMgmtPn;
+    const uint32_t length = baBuildResponse(f, kBaFrameSlot, gSta.env.ownMac, gSta.bssid, ++gSta.seq, t.req, t.ans,
+                                            protect, protect ? &nextPn : nullptr);
     MgmtTx tx;
     tx.vdevId = gSta.options.vdevId;
     tx.descId = kBaDescBase | ((++gBa.responses & 0xfffffu));
@@ -5917,6 +5974,7 @@ __attribute__((noinline)) void baTurn(uint64_t now, bool stopping)
       ++gBa.failed;
       return;
     }
+    if (protect) gSta.pmf.txMgmtPn = nextPn;
     t.descId = tx.descId;
     t.sentAt = now;
     ++gBa.total;
@@ -5998,6 +6056,7 @@ __attribute__((noinline)) void ladderReset()
   gDpPlanned = false;
   linkReset(gLink);
   gLinkRunning = false;
+  staPmfReset(gSta);
   renew(gSta);
   for (StaDma &f : gStaFrames) renew(f);
   renew(gStaReoq);
@@ -6544,7 +6603,8 @@ int level7(IOService *owner)
   const int at = done ? gSta.step : gSta.failedStep;
   note("level 7: %s after %llu ms (step %d: %s%s%s); %s; %u join(s)", done ? "done" : stoppedOnRequest ? "stopped on request" : "stopped",
        (unsigned long long)(nowMs() - started), at, staStepName(at), done ? "" : ", ", done ? "" : staErrorName(gSta.error),
-       gSta.rsn ? "WPA2-PSK (CCMP, PSK)" : gSta.profileSet ? "open" : "no profile", joins);
+       gSta.akm == kRsnAkmPskSha256 ? "WPA2-PSK-SHA256 (CCMP, PMF)"
+                                    : gSta.rsn ? "WPA2-PSK (CCMP, PSK)" : gSta.profileSet ? "open" : "no profile", joins);
   note("level 7: %u command(s) (%u transport wait(s)), %u event(s), %u management frame(s) of the join and %u of others, %u "
        "frame(s) sent, %u acknowledged",
        gSta.commands, sendWaits, gSta.events, gSta.mgmtOurs, gSta.mgmtOthers, gSta.descId, gSta.txAcked);
@@ -6565,7 +6625,8 @@ int level7(IOService *owner)
   snprintf(state, sizeof state, "step %d %s%s%s; aid %u, status %u/%u, %s", at, staStepName(at), done ? "" : ": ",
            done ? "" : staErrorName(gSta.error), gSta.aid, gSta.authStatus, gSta.assocStatus, staDisconnectName(gSta.disconnect));
   owner->setProperty("sm8750-wifi-level7", state);
-  // The profile's copy in the join is wiped: the name is the owner's environment.
+  // The profile's copy and PMF key material in the join are wiped: the name and keys do not linger.
+  staPmfReset(gSta);
   for (unsigned i = 0; i < kSsidMax; ++i) gSta.ssid[i] = 0;
   for (unsigned i = 0; i < kSsidMax; ++i) gSta.choice.net.ssidRaw[i] = 0;
   for (unsigned i = 0; i < sizeof gSta.choice.net.ssid; ++i) gSta.choice.net.ssid[i] = 0;
