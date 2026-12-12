@@ -52,7 +52,8 @@ RegDomain makeReg5g(bool allow160)
   return d;
 }
 
-std::vector<uint8_t> buildHeBeacon(bool he160, bool withHeOpVht = true)
+std::vector<uint8_t> buildHeBeacon(bool he160, bool withHeOpVht = true, bool withHeCap = true, bool withHeOp = true,
+                                   uint8_t bssColor = 0x2a)
 {
   std::vector<uint8_t> f(kDot11HeaderBytes + kDot11BeaconFixedBytes, 0);
   f[0] = uint8_t(kDot11FcTypeManagement | kDot11SubtypeBeacon);
@@ -97,45 +98,48 @@ std::vector<uint8_t> buildHeBeacon(bool he160, bool withHeOpVht = true)
   // WMM IE
   addIe(kDot11ElementVendor, {0x00, 0x50, 0xf2, 0x02, 0x01, 0x01, 0x80});
 
-  // HE Capabilities IE (Ext ID 35)
-  std::vector<uint8_t> heCap;
-  heCap.push_back(kHeExtCapId);
-  const uint8_t mac[6] = {0x05, 0x08, 0x00, 0x18, 0x00, 0x00};  // AMPDU exp ext = 3 -> maxMpdu = 2^23-1
-  heCap.insert(heCap.end(), mac, mac + 6);
-  uint8_t phy[11] = {};
-  phy[0] = uint8_t(kHePhyCap0Bw80 | (he160 ? kHePhyCap0Bw160 : 0u));
-  phy[2] = 0x40u;  // UL_MU_FULL_MU_MIMO
-  phy[3] = 0x80u;  // SU_BEAMFORMER
-  phy[4] = 0x02u;  // MU_BEAMFORMER
-  phy[6] = 0x80u;  // PPE present
-  heCap.insert(heCap.end(), phy, phy + 11);
-  // MCS <=80 (rx/tx = 0xfffa)
-  heCap.push_back(0xfa); heCap.push_back(0xff); heCap.push_back(0xfa); heCap.push_back(0xff);
-  if (he160) {
+  if (withHeCap) {
+    // HE Capabilities IE (Ext ID 35)
+    std::vector<uint8_t> heCap;
+    heCap.push_back(kHeExtCapId);
+    const uint8_t mac[6] = {0x05, 0x08, 0x00, 0x18, 0x00, 0x00};  // AMPDU exp ext = 3 -> maxMpdu = 2^23-1
+    heCap.insert(heCap.end(), mac, mac + 6);
+    uint8_t phy[11] = {};
+    phy[0] = uint8_t(kHePhyCap0Bw80 | (he160 ? kHePhyCap0Bw160 : 0u));
+    phy[2] = 0x40u;  // UL_MU_FULL_MU_MIMO
+    phy[3] = 0x80u;  // SU_BEAMFORMER
+    phy[4] = 0x02u;  // MU_BEAMFORMER
+    phy[6] = 0x80u;  // PPE present
+    heCap.insert(heCap.end(), phy, phy + 11);
+    // MCS <=80 (rx/tx = 0xfffa)
     heCap.push_back(0xfa); heCap.push_back(0xff); heCap.push_back(0xfa); heCap.push_back(0xff);
+    if (he160) {
+      heCap.push_back(0xfa); heCap.push_back(0xff); heCap.push_back(0xfa); heCap.push_back(0xff);
+    }
+    const uint32_t ppet[8] = {0x1c7u, 0x1c7u};
+    uint8_t ppeBuf[25] = {};
+    const uint32_t ppeLen = wmiHeGenPpe(1, 0x3, ppet, ppeBuf, sizeof ppeBuf);
+    heCap.insert(heCap.end(), ppeBuf, ppeBuf + ppeLen);
+    addIe(kHeExtensionId, heCap);
   }
-  const uint32_t ppet[8] = {0x1c7u, 0x1c7u};
-  uint8_t ppeBuf[25] = {};
-  const uint32_t ppeLen = wmiHeGenPpe(1, 0x3, ppet, ppeBuf, sizeof ppeBuf);
-  heCap.insert(heCap.end(), ppeBuf, ppeBuf + ppeLen);
-  addIe(kHeExtensionId, heCap);
-
-  // HE Operation IE (Ext ID 36)
-  std::vector<uint8_t> heOp;
-  heOp.push_back(kHeExtOpId);
-  // params bits: 0x01 (default PE), 0x4000 (VHT op present in bit 14 = byte 2 bit 6), BSS color byte 4 = 0x2a
-  const uint32_t params = (withHeOpVht ? (1u << 14) : 0u) | (0x2au << 24) | 0x01u;
-  heOp.push_back(uint8_t(params));
-  heOp.push_back(uint8_t(params >> 8));
-  heOp.push_back(uint8_t(params >> 16));
-  heOp.push_back(uint8_t(params >> 24));
-  heOp.push_back(0xfc); heOp.push_back(0xff);  // basic MCS: 1-SS MCS 0-7
-  if (withHeOpVht) {
-    heOp.push_back(1);
-    heOp.push_back(42);
-    heOp.push_back(uint8_t(he160 ? 50 : 0));
+  if (withHeOp) {
+    // HE Operation IE (Ext ID 36)
+    std::vector<uint8_t> heOp;
+    heOp.push_back(kHeExtOpId);
+    // params bits: 0x01 (default PE), 0x4000 (VHT op present in bit 14 = byte 2 bit 6), BSS color byte 4
+    const uint32_t params = (withHeOpVht ? (1u << 14) : 0u) | (uint32_t(bssColor) << 24) | 0x01u;
+    heOp.push_back(uint8_t(params));
+    heOp.push_back(uint8_t(params >> 8));
+    heOp.push_back(uint8_t(params >> 16));
+    heOp.push_back(uint8_t(params >> 24));
+    heOp.push_back(0xfc); heOp.push_back(0xff);  // basic MCS: 1-SS MCS 0-7
+    if (withHeOpVht) {
+      heOp.push_back(1);
+      heOp.push_back(42);
+      heOp.push_back(uint8_t(he160 ? 50 : 0));
+    }
+    addIe(kHeExtensionId, heOp);
   }
-  addIe(kHeExtensionId, heOp);
 
   return f;
 }
@@ -405,11 +409,51 @@ void testStaHeJoinSequence()
   assert(sta.heMuSent && sta.peerAssocSent);
 }
 
+void testScanAddMergesHe()
+{
+  ScanListWith<4> scan;
+  auto makeRx = [](const std::vector<uint8_t> &frame, int32_t signalDbm) {
+    WmiMgmtRx rx;
+    rx.freq = 5180;
+    rx.channel = 36;
+    rx.signalDbm = signalDbm;
+    rx.frame = frame.data();
+    rx.bytes = uint32_t(frame.size());
+    return rx;
+  };
+  // First frame for the BSSID has only VHT elements.
+  const auto vhtBeacon = buildHeBeacon(false, true, false, false);
+  ScanEntry *entry = scanAdd(scan, makeRx(vhtBeacon, -55));
+  assert(entry && scan.count == 1 && !entry->he.seen && !entry->heOp.seen);
+
+  const HeRadio radio = makeHeRadio(true);
+  const RegDomain reg160 = makeReg5g(true);
+  assert(phyChoose(*entry, kPhyHe, 2, true, 5180, &radio, true, &reg160, true).kind == kPhyVht);
+
+  // Subsequent probe response for the same BSSID brings HE Capabilities and HE Operation (160 MHz, BSS color 0x2a).
+  auto heProbe = buildHeBeacon(true, true, true, true, 0x2a);
+  heProbe[0] = uint8_t(kDot11FcTypeManagement | kDot11SubtypeProbeResponse);
+  entry = scanAdd(scan, makeRx(heProbe, -50));
+  assert(entry && scan.count == 1 && entry->he.seen && entry->heOp.seen);
+  assert((entry->he.phy[0] & kHePhyCap0Bw160) != 0);
+  assert((entry->heOp.params >> 24) == 0x2au && entry->heOp.vht[2] == 50);
+  const PhyChoice upgraded = phyChoose(*entry, kPhyHe, 2, true, 5180, &radio, true, &reg160, true);
+  assert(upgraded.kind == kPhyHe && upgraded.phyMode == kWmiModeHe160);
+
+  // Later beacon updates HE Operation (new BSS color 0x15, 80 MHz VHT op) without losing HE Capabilities.
+  const auto heUpdate = buildHeBeacon(false, true, false, true, 0x15);
+  entry = scanAdd(scan, makeRx(heUpdate, -48));
+  assert(entry && entry->he.seen && entry->heOp.seen);
+  assert((entry->he.phy[0] & kHePhyCap0Bw160) != 0);
+  assert((entry->heOp.params >> 24) == 0x15u && entry->heOp.vht[2] == 0);
+}
+
 }  // namespace
 
 int main()
 {
   testScanParseAndChoice();
+  testScanAddMergesHe();
   testAssocIeAndWmiBuilders();
   testStaHeJoinSequence();
   return 0;

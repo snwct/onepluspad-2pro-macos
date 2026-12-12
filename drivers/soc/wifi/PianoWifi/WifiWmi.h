@@ -913,6 +913,8 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
       for (unsigned k = 0; k < sizeof have.vhtOp; ++k) have.vhtOp[k] = found.vhtOp[k];
       have.vhtOpSeen = true;
     }
+    if (found.he.seen) have.he = found.he;
+    if (found.heOp.seen) have.heOp = found.heOp;
     have.wmm = have.wmm || found.wmm;
     have.heardRound = found.heardRound;
     if (isProbe) ++have.probes;
