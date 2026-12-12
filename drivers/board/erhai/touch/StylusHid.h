@@ -269,30 +269,67 @@ inline PenSample mapSensorPen(PenSample sample,uint32_t degrees){
 // SPI read() strips the address slot: Linux point_data[66] is payload[65].
 // The 14-byte pen block contains 13 data bytes and its additive checksum.
 inline bool checksum(const uint8_t *p,unsigned n){uint8_t sum=0;while(n--)sum+=*p++;return sum==0;}
+enum class PenDecode : uint8_t { Ignore, Sample, Release };
 struct NtPen {
     PenSample last{};
-    bool decode(const uint8_t *payload,size_t length,PenSample &sample){
-        if(length!=120)return false;
-        const uint8_t *p=payload+65;
-        if(p[0]==0xff){sample=last;sample.axes={};return true;}
-        if(p[0]!=1 || !checksum(p,14))return false;
-        auto be=[](const uint8_t *v){return int32_t(v[0])*256+v[1];};
-        sample.point={be(p+1),be(p+3)};
-        int pressure=clamp(be(p+5),0,kPressureMax),distance=be(p+9);
-        sample.axes={uint8_t((pressure?kTip:0)|((pressure||distance)?kInRange:0)|
-                            ((p[11]&1)?kBarrel:0)|((p[11]&2)?kEraser:0)),
-                     pressure,int8_t(p[7]),int8_t(p[8])};
-        if(!(sample.axes.flags&kInRange)){sample=last;sample.axes={};}
-        else last=sample;
-        return true;
+
+    PenDecode decodeFrame(const uint8_t *payload, size_t length, PenSample &sample) {
+        if (length != 120) return PenDecode::Ignore;
+        const uint8_t *p = payload + 65;
+        if (p[0] == 0xff) {
+            sample = last;
+            sample.axes = {};
+            return PenDecode::Release;
+        }
+        // Per yzddmr6/linux-sm8750@e87020348141 drivers/input/touchscreen/nt36536/nt36536.c:1008-1046,
+        // only format ID 0x01 carries pen coordinates while 0xf0 (Pen ID), 0x00 and unknown IDs leave
+        // the active stroke unchanged. Also ignore frames that fail the existing 14-byte pen checksum.
+        if (p[0] != 1 || !checksum(p, 14)) return PenDecode::Ignore;
+        auto be = [](const uint8_t *v) { return int32_t(v[0]) * 256 + v[1]; };
+        sample.point = {be(p + 1), be(p + 3)};
+        const int pressure = clamp(be(p + 5), 0, kPressureMax);
+        const int distance = be(p + 9);
+        sample.axes = {uint8_t((pressure ? kTip : 0) | ((pressure || distance) ? kInRange : 0) |
+                               ((p[11] & 1) ? kBarrel : 0) | ((p[11] & 2) ? kEraser : 0)),
+                       pressure, int8_t(p[7]), int8_t(p[8])};
+        if (!(sample.axes.flags & kInRange)) {
+            sample = last;
+            sample.axes = {};
+            return PenDecode::Release;
+        }
+        last = sample;
+        return PenDecode::Sample;
     }
 };
-// Mirrors the controller's extended host-command mailbox transaction.
+
+constexpr uint8_t kPenTypeOff = 0;
+constexpr uint8_t kPenTypeMax = 6;
+
+// Extended 0x7f pen-scan sub-commands from stock ColorOS 17 OPD2413_11.F.33
+// oplus_bsp_tp_nt36536_noflash.ko nvt_enable_pen_mode (0x7874..0x793c):
+// 0=0x11 (off), 1=0x10 (default/4857), 2=0x12 (4D45), 3=0x13 (4D45.03 / OnePlus Pencil Pro),
+// 4=0x15 (5357.01), 5=0x18 (4D45.04), 6=0x19 (4D45.05).
+constexpr uint8_t penScanSubcmd(uint8_t penType) {
+    switch (penType) {
+    case 0: return 0x11;
+    case 1: return 0x10;
+    case 2: return 0x12;
+    case 3: return 0x13;
+    case 4: return 0x15;
+    case 5: return 0x18;
+    case 6: return 0x19;
+    default: return 0;
+    }
+}
+
+// Mirrors nvt_ext_cmd (yzddmr6/linux-sm8750@e87020348141 nt36536.c:1257-1290): 5 x 20 ms polls.
 template<class Write,class Read,class Sleep>
-bool scanCommand(bool enabled,Write write,Read read,Sleep sleep){
+bool scanModeCommand(uint8_t penType,Write write,Read read,Sleep sleep){
+    const uint8_t sub=penScanSubcmd(penType);
+    if(!sub)return false;
     uint8_t state=0;
     for(unsigned i=0;i<5;++i){
-        if(state!=0x7f)write(uint16_t(0x7f)|(uint16_t(enabled?0x10:0x11)<<8));
+        if(state!=0x7f)write(uint16_t(0x7f)|(uint16_t(sub)<<8));
         sleep(20);state=read();if(!state)return true;
     }
     return false;
