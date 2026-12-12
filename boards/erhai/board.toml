@@ -602,6 +602,8 @@ macos_nvram_mib = 8
 # least this large: the system with its cryptexes takes about 30 GiB.
 macos_gib = 64
 project_id = "24926"
+# Domestic OPD2413 (24926) and global OPD2415 / OnePlus Pad 3 (24976) share the same hardware platform.
+project_ids = ["24926", "24976"]
 usb_vendor = "0x1d6b"
 usb_product = "0x0104"
 

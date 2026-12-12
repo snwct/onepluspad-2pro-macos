@@ -255,12 +255,13 @@ class FakeSerial:
         self.sdam = bytearray(8)
         self.pstore_console = ''
         self.trial_boot_mode = 'healthy'
+        self.project_id = '24926'
 
     def close(self):
         pass
 
     def inspect(self):
-        return ('MODEL=OnePlus Pad 2 Pro\nCMDLINE=oplusboot.prjname=24926 oplusboot.serialno=FIXTURE '
+        return (f'MODEL=OnePlus Pad 2 Pro\nCMDLINE=oplusboot.prjname={self.project_id} oplusboot.serialno=FIXTURE '
                 'rdinit=/init erhai.installer=1\nSECTOR=4096\nTABLE\n' + captured(self.table) +
                 '\nMOUNTS\nproc /proc proc rw 0 0\ntmpfs /run tmpfs rw 0 0\n')
 
@@ -2009,6 +2010,19 @@ class Acceptance(unittest.TestCase):
                 self.assertEqual(restore.channel.table, original_table())
                 self.assertEqual([c[-2] for c in restore.fb.commands if 'flash' in c],
                                  ['boot_a', 'init_boot_a', 'vendor_boot_a', 'boot_a'])
+
+    def test_accepts_opd2415_project_id_and_rejects_unknown(self):
+        for pid in ('24926', '24976'):
+            with self.subTest(project_id=pid):
+                app = self.app(action='inspect', apply=False)
+                app.channel.project_id = pid
+                self.run_app(app)
+                self.assertFalse(self.writes(app))
+        bad = self.app(action='inspect', apply=False)
+        bad.channel.project_id = '99999'
+        with self.assertRaisesRegex(ValueError, 'Wrong board project ID'):
+            self.run_app(bad)
+        self.assertFalse(self.writes(bad))
 
 
 class ZeroImage(unittest.TestCase):
