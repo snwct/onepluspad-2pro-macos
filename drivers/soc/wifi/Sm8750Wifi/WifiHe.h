@@ -37,7 +37,7 @@ struct PhyFreqRange {
 struct HeRadio {
   HeCaps caps;
   uint32_t hwMode = 0, pdevId = 0, phyId = 0, flags = 0, bands = 0;
-  uint32_t txChains = 0, rxChains = 0, maxWidth = 0, mcs = 0, nssRatio = 0;
+  uint32_t txChains = 0, rxChains = 0, maxWidth = 0, vht5 = 0, mcs = 0, nssRatio = 0;
   uint32_t mac5 = 0, mac5Ext = 0, phy5[3] = {};
   PhyFreqRange macRange, halRange;
 
@@ -128,6 +128,7 @@ inline const char *wmiHeRadioCaps(HeRadio &r, const uint8_t *v, uint32_t bytes)
   r.flags = heGet32(v + 3 * 4);
   r.bands = heGet32(v + 4 * 4);
   r.maxWidth = heGet32(v + 14 * 4);
+  r.vht5 = heGet32(v + 16 * 4);  // ath12k_wmi_mac_phy_caps_params.vht_cap_info_5g (ath12k/wmi.h:2768, wmi.c:528)
   r.mac5 = heGet32(v + 18 * 4);
   r.mcs = heGet32(v + 19 * 4);
   r.txChains = heGet32(v + 20 * 4);
@@ -143,12 +144,12 @@ inline const char *wmiHeRadioCaps(HeRadio &r, const uint8_t *v, uint32_t bytes)
   HeCaps c;
   for (unsigned i = 0; i < 6; ++i) c.mac[i] = i < 4 ? v[18 * 4 + i] : uint8_t(r.mac5Ext >> (8 * (i - 4)));
   for (unsigned i = 0; i < 11; ++i) c.phy[i] = v[25 * 4 + i];
-  // Restrict HE MAC caps to features supported by our station data path (no TWT, no fragmented MSDU, no A-MSDU-in-AMPDU/short BA).
+  // Restrict HE MAC caps to features supported by our station data path (no TWT, no fragmented MSDU, no 32-bit BA).
+  // Preserve IEEE80211_HE_MAC_CAP4_AMSDU_IN_AMPDU (0x40, ieee80211-he.h:273, ath12k/mac.c:8707-8709).
   c.mac[0] &= 0x01u;
   c.mac[1] &= 0x0cu;
   c.mac[2] &= ~0x30u;
   c.mac[3] &= ~0x40u;
-  c.mac[4] &= ~0x40u;
   c.phy[0] &= kHePhyCap0Bw80 | kHePhyCap0Bw160;
   if (!(c.phy[0] & kHePhyCap0Bw80) || !wmiWidthAllows80(r.maxWidth)) return "width";
 

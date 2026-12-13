@@ -863,7 +863,9 @@ constexpr uint16_t kDot11HtCapLdpc = 0x0001, kDot11HtCap40 = 0x0002, kDot11HtCap
                    kDot11HtCapSmPsStatic = 0x0000, kDot11HtCapSmPsDynamic = 0x0004, kDot11HtCapSgi20 = 0x0020,
                    kDot11HtCapSgi40 = 0x0040, kDot11HtCapTxStbc = 0x0080, kDot11HtCapRxStbcMask = 0x0300;
 constexpr uint32_t kDot11HtCapRxStbcShift = 8;
-constexpr uint32_t kDot11VhtCapRxLdpc = 0x10, kDot11VhtCapSgi80 = 0x20, kDot11VhtCapTxStbc = 0x80, kDot11VhtCapRxStbc1 = 0x100,
+constexpr uint32_t kDot11VhtCapMaxMpduMask = 0x3u, kDot11VhtCapMaxMpdu11454 = 0x2u,
+                   kDot11VhtCapRxLdpc = 0x10, kDot11VhtCapSgi80 = 0x20, kDot11VhtCapTxStbc = 0x80,
+                   kDot11VhtCapRxStbc1 = 0x100, kDot11VhtCapRxStbcMask = 7u << 8,
                    kDot11VhtCapAmpduShift = 23, kDot11VhtCapAmpduMask = 7u << 23;
 // The channels level 7 may put in that list, as centre frequencies: the 2.4 GHz band's 13 and the 5 GHz band's 25 (36-64,
 // 100-144, 149-165); the regulatory event's rules decide which go out and which are passive or radar channels.
@@ -1098,16 +1100,19 @@ constexpr uint32_t kDpMsduFirst = 1u << 0, kDpMsduLast = 1u << 1, kDpMsduContinu
 constexpr uint32_t kDpMsduLenShift = 3, kDpMsduLenMask = 0x3fff;
 constexpr uint32_t kDpReoBufTypeLinkDesc = 1u << 0, kDpReoPushShift = 1, kDpReoErrShift = 3;
 // The receive buffer: QCC2072's descriptor (392 bytes) and then the frame at 392 + the L3 padding. In it: msdu_end's tag at 0
-// and its fields from 4 — info5 (16 bits at 46: L3 padding 11:10, first MSDU 12, last MSDU 13), info10 (at 76: the MSDU length
-// 13:0), info11 (at 80: the decapsulation 9:8: 0 raw, 1 native Wi-Fi, 2 Ethernet II, 3 802.3), info13 (at 124: multicast or
-// broadcast 2, null data 7, A-MSDU error 12, overflow 16, MSDU length error 17, MPDU length error 27, TKIP MIC 28, decryption
-// 29, FCS 31),
+// and its fields from 4 — info5 (16 bits at 46: L3 padding 11:10, first MSDU 12, last MSDU 13), info7 (16 bits at 64: A-MSDU
+// parser error 15), info10 (at 76: the MSDU length 13:0), info11 (at 80: the decapsulation 9:8: 0 raw, 1 native Wi-Fi, 2
+// Ethernet II, 3 802.3), info13 (at 124: multicast or broadcast 2, null data 7, A-MSDU error 12, overflow 16, MSDU length error
+// 17, A-MSDU address mismatch 22, MPDU length error 27, TKIP MIC 28, decryption 29, FCS 31),
 // info14 (at 128: the decryption status 12:10, MSDU done 31); mpdu_start's tag at 140, its info2 at 148 (the TID 18:15), info4
-// at 176, the software peer at 186; the 802.11 header's TLV at 264.
-constexpr uint32_t kRxDescBytes = 392, kRxDescInfo5 = 46, kRxDescInfo10 = 76, kRxDescInfo11 = 80, kRxDescInfo13 = 124,
-                   kRxDescInfo14 = 128, kRxDescMpduInfo2 = 148, kRxDescPeerId = 186;
+// at 176, the software peer at 186, info6 at 196 (A-MSDU present 30); the 802.11 header's TLV at 264.
+// Offsets and bits match Linux ath12k/wifi7/hal_rx_desc.h (hal_rx_desc_qcc2072:103,709,775).
+constexpr uint32_t kRxDescBytes = 392, kRxDescInfo5 = 46, kRxDescInfo7 = 64, kRxDescInfo10 = 76, kRxDescInfo11 = 80,
+                   kRxDescInfo13 = 124, kRxDescInfo14 = 128, kRxDescMpduInfo2 = 148, kRxDescPeerId = 186,
+                   kRxDescMpduInfo6 = 196;
 constexpr uint32_t kRxDescMsduEndTag = 0, kRxDescMpduStartTag = 140, kRxDescPktHdr = 264;
 constexpr uint32_t kRxDescL3PadShift = 10, kRxDescL3PadMask = 0x3, kRxDescFirstMsdu = 1u << 12, kRxDescLastMsdu = 1u << 13;
+constexpr uint32_t kRxDescAmsduParserErr = 1u << 15, kRxDescMpduAmsduPresent = 1u << 30;
 constexpr uint32_t kRxDescMsduLenMask = 0x3fff, kRxDescDecapShift = 8, kRxDescDecapMask = 0x3;
 // QCC2072 msdu_end info11/info13 checksum classification and failure bits (ath12k/wifi7/hal_rx_desc.h:731-741,771-772,
 // hal_qcc2072.c:349-359).
@@ -1115,8 +1120,10 @@ constexpr uint32_t kRxDescIpv4 = 1u << 10, kRxDescIpv6 = 1u << 11, kRxDescTcp = 
                    kRxDescIpFrag = 1u << 14, kRxDescIpFixedHdrValid = 1u << 19, kRxDescIpExtnHdrValid = 1u << 20,
                    kRxDescTcpUdpHdrValid = 1u << 21;
 constexpr uint32_t kRxDescTcpUdpCksumFail = 1u << 18, kRxDescIpCksumFail = 1u << 19;
-constexpr uint32_t kRxDescMcbc = 1u << 2, kRxDescNullData = 1u << 7;
-constexpr uint32_t kRxDescErrors = (1u << 31) | (1u << 29) | (1u << 28) | (1u << 27) | (1u << 17) | (1u << 16) | (1u << 12);
+constexpr uint32_t kRxDescMcbc = 1u << 2, kRxDescNullData = 1u << 7, kRxDescAmsduErr = 1u << 12,
+                   kRxDescAmsduAddrMismatch = 1u << 22;
+constexpr uint32_t kRxDescErrors = (1u << 31) | (1u << 29) | (1u << 28) | (1u << 27) | kRxDescAmsduAddrMismatch |
+                                   (1u << 17) | (1u << 16) | kRxDescAmsduErr;
 constexpr uint32_t kRxDescMsduDone = 1u << 31, kRxDescTidShift = 15, kRxDescTidMask = 0xf;
 constexpr uint32_t kRxDecapRaw = 0, kRxDecapNativeWifi = 1, kRxDecapEthernet = 2, kRxDecap8023 = 3;
 // The receive DMA's ring selection (HTT_H2T 0x0c, 18 words), as this chip's host sends it for each radio buffer ring: word 0

@@ -333,12 +333,12 @@ void readArgs()
   // machdep.sm8750_wifi_phy changes it at run time and makes the station join again with it.
   gArgs.phy = bootArg("sm8750-wifi-phy", 0);
   if (gArgs.phy > kPhyHe) gArgs.phy = 0;
-  // sm8750-wifi-rxba=N (boot 10s, WifiBa.h): the access point's block-ack requests (it asks for them on an HT or VHT association,
-  // none on a legacy one): 0 not answered (boot 10r), 1 accepted without A-MSDUs (the default), 2 declined, 3 accepted with
-  // A-MSDUs as asked; machdep.sm8750_wifi_rxba changes it at run time (the station joins again). sm8750-wifi-reopool=0: every
+  // sm8750-wifi-rxba=N (boot 10s, WifiBa.h): the access point's block-ack requests (it asks for them on an HT/VHT/HE association,
+  // none on a legacy one): 0 not answered (boot 10r), 1 accepted without A-MSDUs, 2 declined, 3 accepted with A-MSDUs as asked
+  // (the default); machdep.sm8750_wifi_rxba changes it at run time (the station joins again). sm8750-wifi-reopool=0: every
   // join's reorder queues alternate between two blocks of the window as up to 10r, rather than fresh memory of the pool.
-  gArgs.rxba = bootArg("sm8750-wifi-rxba", kBaModeAccept);
-  if (gArgs.rxba > kBaModeAcceptAmsdu) gArgs.rxba = kBaModeAccept;
+  gArgs.rxba = bootArg("sm8750-wifi-rxba", kBaModeAcceptAmsdu);
+  if (gArgs.rxba > kBaModeAcceptAmsdu) gArgs.rxba = kBaModeAcceptAmsdu;
   gArgs.reoPool = bootArg("sm8750-wifi-reopool", 1) ? 1 : 0;
   // sm8750-wifi-kickout-ends=1 (2026-11-20, WIFI-DEAF-REJOIN.md): the firmware's kickout ends the association, as before
   gArgs.kickoutEnds = bootArg("sm8750-wifi-kickout-ends", 0) ? 1 : 0;
@@ -3144,10 +3144,10 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
        gLink.endpoint > 0 ? gLink.htc.ep[gLink.endpoint].ulPipe : 0u,
        gLink.endpoint > 0 ? gLink.htc.ep[gLink.endpoint].dlPipe : 0u, gLink.htc.creditReports, gLink.htc.creditsGiven,
        gLink.controlMessages);
-  note("level 6: the chip: %u radio chain(s), board %#x, high-throughput %#x very-high-throughput %#x, system %#x, "
+  note("level 6: the chip: %u radio chain(s), board %#x, high-throughput %#x very-high-throughput %#x (5G ext %#x), system %#x, "
        "%u scan channel(s), %u radio(s), chain mask %#x, %u memory request(s)",
-       gLink.caps.rfChains, gLink.caps.boardId, gLink.caps.htCaps, gLink.caps.vhtCaps, gLink.caps.sysCaps,
-       gLink.caps.scanChannels, gLink.caps.supportedMacs, gLink.caps.chainMask, gLink.caps.memRequests);
+       gLink.caps.rfChains, gLink.caps.boardId, gLink.caps.htCaps, gLink.caps.vhtCaps, gLink.caps.heRadio.vht5,
+       gLink.caps.sysCaps, gLink.caps.scanChannels, gLink.caps.supportedMacs, gLink.caps.chainMask, gLink.caps.memRequests);
   if (gLink.ready.seen) {
     char mac[24] = {};
     ScanEntry asAddress;
@@ -5825,8 +5825,8 @@ __attribute__((noinline)) void phyTurn(uint64_t now, bool stopping)
          c.bw160 && c.centerFreq2 ? c.centerFreq2 : (c.centerFreq ? c.centerFreq : gSta.choice.freq),
          c.nss, c.htRateCount, c.peerFlags, c.rateCaps);
     if (c.kind != kPhyLegacy)
-      note("level 7: the PHY's peer: HT caps %#x, VHT caps %#x, A-MPDU up to %u bytes, spacing %u us, VHT maps rx %#x tx %#x",
-           c.htCaps, c.vhtCaps, c.maxMpdu, c.mpduDensity, c.vhtRxMcs, c.vhtTxMcs);
+      note("level 7: the PHY's peer: HT caps %#x, VHT caps %#x (own %#x), A-MPDU up to %u bytes, spacing %u us, VHT maps rx %#x tx %#x",
+           c.htCaps, c.vhtCaps, c.ownVhtCap, c.maxMpdu, c.mpduDensity, c.vhtRxMcs, c.vhtTxMcs);
     if (c.kind == kPhyHe)
       note("level 7: the PHY's HE: ops %#x, mu_mode %#x, bw_nss_ovr %#x, mcs_cnt %u (rx0 %#x tx0 %#x)",
            c.heOpParams, c.heMuMode, c.heBwRxNssOverride, c.peerHeMcsCount, c.peerHe.rx[0], c.peerHe.tx[0]);
@@ -6230,6 +6230,7 @@ int level7(IOService *owner)
   env.reg = &gLink.reg;
   env.heRadio = &gLink.caps.heRadio;
   env.svc11ax = gLink.caps.he;
+  env.fwVhtCaps = gLink.caps.heRadio.vht5 ? gLink.caps.heRadio.vht5 : gLink.caps.vhtCaps;
   env.chanList = &gLink.chanList;
   env.htt = (gHttPlanned && gLink.httEndpoint > 0) ? &gHtt : nullptr;
   for (unsigned i = 0; i < kAssocFrameBuffers; ++i) env.frame[i] = gStaFrames[i];

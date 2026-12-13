@@ -115,6 +115,7 @@ struct AssocRequest {
   uint8_t firstChannel = 36, channelCount = 0;
   // boot 10r: this station's HT and VHT capability elements and WMM's information element (what WifiHtVht.h chose)
   bool ht = false, vht = false, wmm = false;
+  uint32_t vhtCap = kOwnVhtCap;
   const HeCaps *he = nullptr;
 };
 
@@ -209,8 +210,9 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     f[at++] = kDot11ElementVhtCap;
     f[at++] = kDot11VhtCapBytes;
     uint8_t *body = f + at;
-    put16(body, uint16_t(kOwnVhtCap & 0xffff));
-    put16(body + 2, uint16_t(kOwnVhtCap >> 16));
+    const uint32_t vhtCap = r.vhtCap ? r.vhtCap : kOwnVhtCap;
+    put16(body, uint16_t(vhtCap & 0xffff));
+    put16(body + 2, uint16_t(vhtCap >> 16));
     put16(body + 4, kOwnVhtMcsMap);      // receive MCS map, the highest rate left to the map
     put16(body + 6, 0);
     put16(body + 8, kOwnVhtMcsMap);      // transmit

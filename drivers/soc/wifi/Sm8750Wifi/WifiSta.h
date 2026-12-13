@@ -205,6 +205,7 @@ struct StaEnv {
   const RegDomain *reg = nullptr;
   const HeRadio *heRadio = nullptr;
   bool svc11ax = false;
+  uint32_t fwVhtCaps = 0;
   const ChanList *chanList = nullptr;
   const HttRx *htt = nullptr;           // null: the data interface is not connected (no peer map to wait for)
   StaDma frame[kAssocFrameBuffers];
@@ -575,6 +576,7 @@ inline bool postAssoc(Sta &s)
   r.channelCount = uint8_t(s.choice.channel >= 149 ? 5 : s.choice.channel >= 100 ? 12 : 4);
   r.ht = s.phy.kind != kPhyLegacy;
   r.vht = s.phy.kind >= kPhyVht && s.choice.net.vhtCapSeen;
+  r.vhtCap = s.phy.ownVhtCap;
   r.he = s.phy.kind == kPhyHe ? &s.phy.ownHe : nullptr;
   r.wmm = s.phy.qos;
   const uint32_t length = dot11BuildAssocRequest(d.va, d.bytes, r);
@@ -663,7 +665,8 @@ inline bool postVdevStart(Sta &s)
 {
   // boot 10r: the candidate's HT/VHT choice, made here (its first use) and kept for the association and the peer's
   s.phy = phyChoose(s.choice.net, s.options.phy, s.options.chains, s.choice.band5, s.choice.freq,
-                    s.env.heRadio, s.env.svc11ax, s.env.reg, (s.options.flags & kStaFlagRadarOk) != 0);
+                    s.env.heRadio, s.env.svc11ax, s.env.reg, (s.options.flags & kStaFlagRadarOk) != 0,
+                    s.env.fwVhtCaps);
   VdevStart v;
   v.vdevId = s.options.vdevId;
   v.freq = s.choice.freq;

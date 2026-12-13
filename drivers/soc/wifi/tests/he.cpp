@@ -109,6 +109,7 @@ void testServiceReadyExt()
     w[3] = flags;
     w[4] = bands;
     w[14] = maxBw5g;
+    w[16] = 0x339b79f2u;                     // vht_cap_info_5g (ath12k/wmi.h:2768)
     w[18] = 0x11223301u;                     // he_cap_info_5g
     w[19] = 0xfffa'fffau;                    // he_supp_mcs_5g (2-SS MCS0-11 <=80 & 160)
     w[20] = 0x3u;                            // tx_chain_mask_5g
@@ -121,7 +122,7 @@ void testServiceReadyExt()
     w[39] = 0x3u;                            // ppet ru_info = RU0 + RU1
     w[40] = 0x0003u | (0x0021u << 6);        // SS0
     w[41] = 0x001cu | (0x000eu << 6);        // SS1
-    w[51] = 0x00004400u;                     // he_cap_info_5g_ext (bytes 4..5)
+    w[51] = 0x00004440u;                     // he_cap_info_5g_ext: mac[4] AMSDU_IN_AMPDU (0x40), mac[5] 0x44
     w[56] = low5g;
     w[57] = high5g;
     w[58] = nssRatio;
@@ -151,9 +152,10 @@ void testServiceReadyExt()
   assert(sr.hwMode == 1 && sr.phyMap == 0x7u && sr.hwModeConfig == 0x200u);
   assert(sr.regCapsSeen && sr.regCap1 == 0xaau && sr.regCap2 == 0xbbu && sr.regModes == 0xccu);
   assert(sr.heRadio.phyId == 1 && sr.heRadio.caps.seen);
+  assert(sr.heRadio.vht5 == 0x339b79f2u);
   assert((sr.heRadio.caps.phy[0] & (kHePhyCap0Bw80 | kHePhyCap0Bw160)) == (kHePhyCap0Bw80 | kHePhyCap0Bw160));
   assert(sr.heRadio.caps.rx[0] == 0xfffau && sr.heRadio.caps.rx[1] == 0xfffau);
-  assert(sr.heRadio.caps.mac[0] == 0x01u && sr.heRadio.caps.mac[1] == 0x00u && sr.heRadio.caps.mac[4] == 0x00u &&
+  assert(sr.heRadio.caps.mac[0] == 0x01u && sr.heRadio.caps.mac[1] == 0x00u && sr.heRadio.caps.mac[4] == 0x40u &&
          sr.heRadio.caps.mac[5] == 0x44u);
   assert(sr.heRadio.covers(5210, 80));
   assert(sr.heRadio.covers(5250, 160));

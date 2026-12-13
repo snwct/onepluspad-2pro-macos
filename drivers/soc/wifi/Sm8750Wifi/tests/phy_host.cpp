@@ -117,6 +117,20 @@ int main()
     const uint8_t *wmm = vht + 2 + kDot11VhtCapBytes;
     CHECK(wmm[0] == kDot11ElementVendor && wmm[1] == 7 && wmm[2] == 0x00 && wmm[3] == 0x50 && wmm[4] == 0xf2 && wmm[5] == 2 &&
           wmm[6] == 0 && wmm[7] == 1);
+    // Firmware-derived VHT capabilities (ath12k/mac.c:8575): fallback on 0, clamp reserved Max MPDU 3 -> 2, strip TXBF.
+    CHECK(ownVhtCapFromFw(0) == kOwnVhtCap);
+    const uint32_t wcnFwVht = 0x339b79f2u;
+    const uint32_t expectedVht = kDot11VhtCapMaxMpdu11454 | kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 | kDot11VhtCapRxStbc1 |
+                                 (7u << kDot11VhtCapAmpduShift);
+    CHECK(ownVhtCapFromFw(wcnFwVht) == expectedVht);
+    CHECK((ownVhtCapFromFw(0x02000033u) & kDot11VhtCapMaxMpduMask) == kDot11VhtCapMaxMpdu11454);
+    CHECK(((ownVhtCapFromFw(0x02000031u) & kDot11VhtCapAmpduMask) >> kDot11VhtCapAmpduShift) == 4u);
+    const PhyChoice vhtFw = phyChoose(ap, kPhyVht, 2, true, 5180, wcnFwVht);
+    CHECK(vhtFw.ownVhtCap == expectedVht);
+    r.vhtCap = vhtFw.ownVhtCap;
+    CHECK(dot11BuildAssocRequest(f, sizeof f, r) == len);
+    const uint32_t wireVht = uint32_t(vht[2]) | uint32_t(vht[3]) << 8 | uint32_t(vht[4]) << 16 | uint32_t(vht[5]) << 24;
+    CHECK(wireVht == expectedVht);
     // too small a buffer: refused, not cut
     CHECK(dot11BuildAssocRequest(f, len - 1, r) == 0);
   }

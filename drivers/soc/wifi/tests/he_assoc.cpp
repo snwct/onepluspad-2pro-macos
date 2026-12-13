@@ -22,6 +22,7 @@ HeRadio makeHeRadio(bool allow160 = true)
   r.macRange = {5180, 5885};
   r.halRange = {5180, 5885};
   r.maxWidth = allow160 ? 3u : 2u;
+  r.vht5 = 0x339b79f2u;
   r.txChains = 3u;
   r.rxChains = 3u;
   r.nssRatio = 5u;  // enable=1, ratio=WMI_NSS_RATIO_1_NSS (2)
@@ -319,6 +320,7 @@ void testStaHeJoinSequence()
   env.reg = &reg;
   env.heRadio = &radio;
   env.svc11ax = true;
+  env.fwVhtCaps = 0;  // heRadio->vht5 (WMI_TAG_MAC_PHY_CAPABILITIES.vht_cap_info_5g) drives ownVhtCap even when legacy word 11 is 0
   env.frame[kStaFrameAuth] = StaDma{authBuf, 0x1000, sizeof authBuf};
   env.frame[kStaFrameAssoc] = StaDma{assocBuf, 0x2000, sizeof assocBuf};
   env.frame[kStaFrameDeauth] = StaDma{deauthBuf, 0x3000, sizeof deauthBuf};
@@ -330,7 +332,7 @@ void testStaHeJoinSequence()
   assert(staSetProfile(sta, ssid, 7, Sm8750WifiSecOpen, nullptr));
 
   std::vector<uint32_t> cmds;
-  uint32_t txCookie = 0;
+  uint32_t txCookie = 0, assocLen = 0;
   uint64_t t = 100;
   auto stepCmd = [&](std::vector<uint8_t> &msg) {
     const uint32_t id = wmiEventId(msg.data(), uint32_t(msg.size()));
@@ -376,6 +378,7 @@ void testStaHeJoinSequence()
         ans[0] = uint8_t(kDot11FcTypeManagement | kDot11Auth);
         ans[kDot11HeaderBytes + 2] = 2;  // authSeq = 2
       } else {
+        assocLen = wmiGet(mc, 5);
         ans[0] = uint8_t(kDot11FcTypeManagement | kDot11AssocResponse);
         ans[kDot11HeaderBytes + 4] = 5;  // AID = 5
       }
@@ -407,6 +410,24 @@ void testStaHeJoinSequence()
   }
   assert(sta.step == kStaAssociated);
   assert(sta.heMuSent && sta.peerAssocSent);
+  const uint32_t expectedVht = ownVhtCapFromFw(0x339b79f2u);
+  assert(sta.phy.ownVhtCap == expectedVht);
+  // Inspect serialized wire Assoc Request in assocBuf to verify VHT Capabilities Info carries heRadio->vht5.
+  assert(assocLen > kDot11HeaderBytes + 4 && assocLen <= sizeof assocBuf);
+  bool foundVhtIe = false;
+  for (uint32_t pos = kDot11HeaderBytes + 4; pos + 2 <= assocLen;) {
+    const uint8_t ieId = assocBuf[pos], ieLen = assocBuf[pos + 1];
+    assert(pos + 2 + ieLen <= assocLen);
+    if (ieId == kDot11ElementVhtCap) {
+      assert(ieLen == kDot11VhtCapBytes);
+      const uint32_t wireVht = uint32_t(assocBuf[pos + 2]) | uint32_t(assocBuf[pos + 3]) << 8 |
+                               uint32_t(assocBuf[pos + 4]) << 16 | uint32_t(assocBuf[pos + 5]) << 24;
+      assert(wireVht == expectedVht);
+      foundVhtIe = true;
+    }
+    pos += 2u + ieLen;
+  }
+  assert(foundVhtIe);
 }
 
 void testScanAddMergesHe()

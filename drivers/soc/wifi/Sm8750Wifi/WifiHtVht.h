@@ -26,6 +26,18 @@ constexpr uint8_t kOwnAmpduParams = 0x03;   // the largest A-MPDU 2^(13+3)-1 byt
 constexpr uint32_t kOwnVhtCap = kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 | kDot11VhtCapRxStbc1 | (3u << kDot11VhtCapAmpduShift);
 constexpr uint16_t kOwnVhtMcsMap = 0xfffa;  // streams 1 and 2: MCS 0-9; 3-8: none
 
+// Derive advertised VHT capabilities from firmware WMI_TAG_MAC_PHY_CAPABILITIES.vht_cap_info_5g (ath12k/wmi.c:528,
+// ath12k/mac.c:8575), restricted to non-TXBF capabilities implemented by this station. Falls back to kOwnVhtCap when 0.
+inline uint32_t ownVhtCapFromFw(uint32_t fwVhtCaps)
+{
+  if (!fwVhtCaps) return kOwnVhtCap;
+  uint32_t cap = fwVhtCaps & (kDot11VhtCapMaxMpduMask | kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 | kDot11VhtCapAmpduMask);
+  if ((cap & kDot11VhtCapMaxMpduMask) == kDot11VhtCapMaxMpduMask)
+    cap = (cap & ~kDot11VhtCapMaxMpduMask) | kDot11VhtCapMaxMpdu11454;  // code 3 is reserved in IEEE 802.11ac
+  if (fwVhtCaps & kDot11VhtCapRxStbcMask) cap |= kDot11VhtCapRxStbc1;
+  return cap;
+}
+
 enum PhyKind : uint32_t { kPhyLegacy = 0, kPhyHt = 1, kPhyVht = 2, kPhyHe = 3 };
 
 struct PhyChoice {
@@ -33,7 +45,7 @@ struct PhyChoice {
   bool qos = false, bw40 = false, bw80 = false, ht40Above = false;
   uint32_t phyMode = kWmiModeLegacy5;
   uint32_t centerFreq = 0;          // the operating width's centre (0: the channel's own)
-  uint32_t peerFlags = 0, htCaps = 0, maxMpdu = 0, mpduDensity = 0, rateCaps = 0, nss = 1, vhtCaps = 0;
+  uint32_t peerFlags = 0, htCaps = 0, maxMpdu = 0, mpduDensity = 0, rateCaps = 0, nss = 1, vhtCaps = 0, ownVhtCap = kOwnVhtCap;
   uint8_t htRates[16] = {};
   uint32_t htRateCount = 0;
   // the VHT rate set as the firmware reads it (its "receive" is the peer's transmit: the field names are the wire's)
@@ -72,10 +84,12 @@ inline uint16_t vhtLimit(uint16_t theirs, uint16_t ours)
 // channel's. HT needs the network's HT capability and operation elements and WMM; VHT needs 5 GHz and its VHT capability and
 // operation elements as well. 40 MHz needs the network's HT operation to name a secondary channel and its HT capability to allow
 // 40 MHz; 80 MHz needs its VHT operation's width 1 and a centre segment.
-inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains, bool band5, uint32_t freq)
+inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains, bool band5, uint32_t freq,
+                           uint32_t fwVhtCaps = 0)
 {
   using namespace phydetail;
   PhyChoice c;
+  c.ownVhtCap = ownVhtCapFromFw(fwVhtCaps);
   c.phyMode = band5 ? kWmiModeLegacy5 : kWmiModeLegacy24;
   if (wish == kPhyLegacy) return c;
   if (!net.htCapSeen || !net.htOpSeen) {
@@ -192,9 +206,11 @@ inline unsigned heCommonNss(uint16_t rx, uint16_t tx)
 // Negotiates 5 GHz HE80/HE160 (or HE40/HE20 when narrower) on top of HT/VHT choice, falling back to VHT/HT/legacy
 // when wish < kPhyHe, firmware lacks 11ax/EXT caps, regulatory forbids 11ax, or the AP does not speak HE.
 inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains, bool band5, uint32_t freq,
-                           const HeRadio *heRadio, bool svc11ax, const RegDomain *reg, bool allowRadar)
+                           const HeRadio *heRadio, bool svc11ax, const RegDomain *reg, bool allowRadar,
+                           uint32_t fwVhtCaps = 0)
 {
-  PhyChoice c = phyChoose(net, wish, chains, band5, freq);
+  const uint32_t vhtCaps = (heRadio && heRadio->vht5) ? heRadio->vht5 : fwVhtCaps;
+  PhyChoice c = phyChoose(net, wish, chains, band5, freq, vhtCaps);
   if (wish < kPhyHe || !band5 || !svc11ax || !heRadio || !heRadio->caps.seen || !c.qos) return c;
   if (!net.he.seen || !net.heOp.seen) {
     c.why = "the network sends no HE capability or operation element";

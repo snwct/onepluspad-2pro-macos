@@ -109,7 +109,7 @@ struct Dp {
   static_assert(kDpTxBuffers <= UINT16_MAX);
   uint32_t freeTx = 0;             // index of first free TX cookie, kDpTxBuffers ends the list
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
-  bool planned = false, programmed = false, txReady = false;
+  bool planned = false, programmed = false, txReady = false, rxInContinuation = false, rxAmsduActive = false;
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
   uint32_t writes = 0;
   uint32_t reoCookieCfg = 0, wbmCookieConvert = 0;   // read back at programming, for the log (WifiHw.h)
@@ -344,6 +344,8 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace 
 {
   using namespace dpdetail;
   if (!dp.planned) return;
+  dp.rxInContinuation = false;
+  dp.rxAmsduActive = false;
   for (uint32_t block = 0; block < kDpBlocks; ++block) {
     if (block > lastBlock) return;
     trace(block);
@@ -429,7 +431,12 @@ inline void dpTxSetupPeer(Dp &dp, const ChipIo &io, uint32_t vdevId, uint32_t pd
   dpTxSetup(dp, io, vdevId, pdevId, search ? peer->hwPeerId : 0, search ? peer->astHash : 0);
 }
 
-inline void dpTxStop(Dp &dp) { dp.txReady = false; }
+inline void dpTxStop(Dp &dp)
+{
+  dp.txReady = false;
+  dp.rxInContinuation = false;
+  dp.rxAmsduActive = false;
+}
 
 // The receive DMA's ring selection for radio buffer ring `radio` (0, 1): what this chip's host sends for each of them — data
 // frames (unicast, multicast, null data) and BARs to the host, the descriptor's TLVs (MPDU start, MSDU end, the packet) at the
@@ -581,28 +588,39 @@ inline void dpFlushTx(Dp &dp, const ChipIo &io)
 enum DpRxKind : uint32_t { kDpRxEthernet = 0, kDpRxEapol = 1 };
 
 namespace dpdetail {
-// One received MSDU out of its buffer: the descriptor's checks (done, no error, not null data, one buffer, Ethernet II, a
-// length that fits), then deliver(kind, frame, length). `first`/`last`/`continuation` are the MSDU's place in its MPDU, as the
-// ring entry (or, for a released buffer, the descriptor) gives it. Returns true when the frame was delivered.
+// RFC 1042 LLC/SNAP header (aa:aa:03:00:00:00) appearing as the first A-MSDU subframe's Ethernet DA indicates
+// a forged QoS A-MSDU Present bit on a non-A-MSDU frame (CVE-2020-24588; net/wireless/util.c:936-943, ath10k/htt_rx.c:2270-2278).
+inline bool isRfc1042Da(const uint8_t *frame)
+{
+  return frame[0] == 0xaa && frame[1] == 0xaa && frame[2] == 0x03 && frame[3] == 0x00 && frame[4] == 0x00 && frame[5] == 0x00;
+}
+
+// One received MSDU out of its buffer: the descriptor's checks (done, no error, not null data, Ethernet II, a length that
+// fits), then deliver(kind, frame, length, csumValid). `first`/`last` are the MSDU's place in its MPDU; WCN7860 decapsulates
+// each single-buffer A-MSDU subframe into its own 802.3 buffer. `allowAmsdu` is true on REO2SW1 and false on WBM2SW3; EAPOL,
+// group-addressed frames, and RFC 1042 first-subframe DAs inside an A-MSDU (including 1-subframe A-MSDUs marked by
+// RX_MPDU_START_INFO6_AMSDU_PRESENT, CVE-2020-24588) are always rejected. Returns true when the frame was delivered.
 // Deliver receives csumValid (SM8750_WIFI_CSUM_* verified by hardware; 0 for EAPOL).
 template <class Deliver>
-inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool continuation, Deliver &deliver)
+inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool allowAmsdu, Deliver &deliver)
 {
   const uint32_t info14 = get32(va + kRxDescInfo14), info13 = get32(va + kRxDescInfo13);
-  const uint32_t info5 = get16(va + kRxDescInfo5), info11 = get32(va + kRxDescInfo11);
+  const uint32_t info5 = get16(va + kRxDescInfo5), info7 = get16(va + kRxDescInfo7), info11 = get32(va + kRxDescInfo11);
+  const uint32_t mpduInfo6 = get32(va + kRxDescMpduInfo6);
   const uint32_t pad = (info5 >> kRxDescL3PadShift) & kRxDescL3PadMask;
   const uint32_t length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
   const uint32_t decap = (info11 >> kRxDescDecapShift) & kRxDescDecapMask;
+  const bool amsdu = !first || !last || ((mpduInfo6 & kRxDescMpduAmsduPresent) != 0);
   dp.st.lastDecap = decap;
   if (!(info14 & kRxDescMsduDone)) {
     ++dp.st.rxNotDone;
-  } else if (info13 & kRxDescErrors) {
+  } else if ((info13 & kRxDescErrors) || (info7 & kRxDescAmsduParserErr)) {
     ++dp.st.rxErrors;
-    dp.st.lastErrors = info13 & kRxDescErrors;
+    dp.st.lastErrors = (info13 & kRxDescErrors) | ((info7 & kRxDescAmsduParserErr) ? kRxDescAmsduErr : 0u);
   } else if (info13 & kRxDescNullData) {
     ++dp.st.rxNullData;
-  } else if (!first || !last || continuation) {
-    ++dp.st.rxMulti;   // an MSDU over more than one buffer: not at this level (2 KiB buffers carry 1500-byte frames)
+  } else if (amsdu && !allowAmsdu) {
+    ++dp.st.rxMulti;
   } else if (decap != kRxDecapEthernet) {
     ++dp.st.rxNotEthernet;
   } else if (length < 14 || kRxDescBytes + pad + length > kRxBufferBytes) {
@@ -610,6 +628,11 @@ inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool
   } else {
     const uint8_t *frame = va + kRxDescBytes + pad;
     const bool eapol = frame[12] == 0x88 && frame[13] == 0x8e;
+    const bool group = (info13 & kRxDescMcbc) != 0 || (frame[0] & 1) != 0;
+    if (amsdu && ((first && isRfc1042Da(frame)) || eapol || group)) {
+      ++dp.st.rxMulti;
+      return false;
+    }
     ++dp.st.rxFrames;
     dp.st.rxBytes += length;
     if (eapol) {
@@ -658,18 +681,35 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
       ++dp.st.rxEntries;
       const uint32_t info0 = get32(e + 28), msdu = get32(e + 16);
       if (info0 & kDpReoBufTypeLinkDesc) {   // a link descriptor on the data ring: not ours to read at this level
+        dp.rxAmsduActive = false;
         ++dp.st.rxLinkDesc;
         continue;
       }
+      // Track multi-buffer MSDU continuation chains (ath12k/wifi7/dp_rx.c:778-783) and per-MPDU A-MSDU allow-list state
+      // (CVE-2020-24588): non-first subframes are delivered only while every prior subframe of the same MPDU passed cleanly
+      // on REO2SW1, preventing forged subframe-2 delivery after subframe 1 fails or is diverted to another ring.
+      const bool cont = (msdu & kDpMsduContinuation) != 0;
+      const bool first = (msdu & kDpMsduFirst) != 0;
+      const bool last = (msdu & kDpMsduLast) != 0;
+      const bool wasInCont = dp.rxInContinuation;
+      const bool inCont = wasInCont || cont;
+      dp.rxInContinuation = cont;
+      if (first && !wasInCont) dp.rxAmsduActive = false;
       const uint32_t cookie = cookieOf(e);
       HttRx *rx = dp.rx;
       if (!rx || cookie + 1 >= kRxRefillEntries || addrOf(e) != rx->refillBus[cookie]) {
+        dp.rxAmsduActive = false;
         ++dp.st.rxBadCookie;
         continue;
       }
-      const uint8_t *va = rx->refillVa[cookie];
-      if (va)
-        deliverBuffer(dp, va, (msdu & kDpMsduFirst) != 0, (msdu & kDpMsduLast) != 0, (msdu & kDpMsduContinuation) != 0, deliver);
+      if (inCont || (!first && !dp.rxAmsduActive)) {
+        dp.rxAmsduActive = false;
+        ++dp.st.rxMulti;
+      } else {
+        const uint8_t *va = rx->refillVa[cookie];
+        const bool delivered = va && deliverBuffer(dp, va, first, last, true, deliver);
+        dp.rxAmsduActive = delivered && !last;
+      }
       // Retain completed buffers until all synchronous deliver callbacks finish; flush once at end of poll.
       if (httRefillReturn(*rx, cookie, rx->refillBus[cookie])) ++dp.st.rxRecycled;
     }
