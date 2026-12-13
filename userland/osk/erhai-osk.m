@@ -6,7 +6,7 @@
 // Runs in both LoginWindow and Aqua sessions via org.erhai.osk.plist. Uses
 // IOKit notifications on dispatch_get_main_queue() with zero polling:
 //   - ErhaiKeyboard's "piano-keyboard-attached" property (kIOMessageServicePropertyChange)
-//   - External keyboard IOHIDDevice arrival/termination (usage page 0x01, usage 0x06)
+//   - External keyboard IOHIDDevice arrival/termination (PrimaryUsage 0x01/0x06)
 //
 // Diagnostics:
 //   erhai-osk --probe | --once | --stderr
@@ -14,6 +14,7 @@
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/hid/IOHIDKeys.h>
+#include <IOKit/hid/IOHIDUsageTables.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <os/log.h>
@@ -24,6 +25,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include "OskPolicy.h"
+
+_Static_assert(ERHAI_OSK_HID_PAGE_GENERIC_DESKTOP == kHIDPage_GenericDesktop &&
+                   ERHAI_OSK_HID_USAGE_GD_KEYBOARD == kHIDUsage_GD_Keyboard,
+               "OskPolicy.h HID keyboard usage constants must match IOHIDUsageTables.h");
 
 #define APP_ID "org.erhai.osk"
 #define COVER_CLASS "ErhaiKeyboard"
@@ -49,6 +54,8 @@ typedef struct {
     uint64_t regId;
     uint32_t vendorId;
     uint32_t productId;
+    uint32_t primaryUsagePage;
+    uint32_t primaryUsage;
     char ioClass[128];
     char transport[64];
     char product[128];
@@ -167,38 +174,42 @@ static void readStringProperty(io_service_t service, CFStringRef key, bool searc
     }
 }
 
-static bool hidHasKeyboardUsage(io_service_t service) {
-    uint32_t page = 0, usage = 0;
-    if (readUint32Property(service, CFSTR("PrimaryUsagePage"), &page) &&
-        readUint32Property(service, CFSTR("PrimaryUsage"), &usage) &&
-        page == 1u && usage == 6u) {
-        return true;
-    }
-    CFTypeRef pairs = IORegistryEntryCreateCFProperty(service, CFSTR("DeviceUsagePairs"), kCFAllocatorDefault, 0);
-    if (!pairs) return false;
-    bool found = false;
+static void hidInspectUsages(io_service_t service,
+                             uint32_t *primaryPage,
+                             uint32_t *primaryUsage,
+                             bool *hasKeyboard) {
+    *primaryPage = 0;
+    *primaryUsage = 0;
+    readUint32Property(service, CFSTR(kIOHIDPrimaryUsagePageKey), primaryPage);
+    readUint32Property(service, CFSTR(kIOHIDPrimaryUsageKey), primaryUsage);
+    if (!hasKeyboard) return;
+    *hasKeyboard = (*primaryPage == kHIDPage_GenericDesktop && *primaryUsage == kHIDUsage_GD_Keyboard);
+    if (*hasKeyboard) return;
+
+    CFTypeRef pairs = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDDeviceUsagePairsKey), kCFAllocatorDefault, 0);
+    if (!pairs) return;
     if (CFGetTypeID(pairs) == CFArrayGetTypeID()) {
         CFArrayRef arr = (CFArrayRef)pairs;
         CFIndex count = CFArrayGetCount(arr);
-        for (CFIndex i = 0; i < count && !found; ++i) {
+        for (CFIndex i = 0; i < count; ++i) {
             CFTypeRef item = CFArrayGetValueAtIndex(arr, i);
             if (!item || CFGetTypeID(item) != CFDictionaryGetTypeID()) continue;
             CFDictionaryRef dict = (CFDictionaryRef)item;
-            CFTypeRef p = CFDictionaryGetValue(dict, CFSTR("DeviceUsagePage"));
-            CFTypeRef u = CFDictionaryGetValue(dict, CFSTR("DeviceUsage"));
+            CFTypeRef p = CFDictionaryGetValue(dict, CFSTR(kIOHIDDeviceUsagePageKey));
+            CFTypeRef u = CFDictionaryGetValue(dict, CFSTR(kIOHIDDeviceUsageKey));
             long pv = -1, uv = -1;
             if (p && u &&
                 CFGetTypeID(p) == CFNumberGetTypeID() &&
                 CFGetTypeID(u) == CFNumberGetTypeID() &&
                 CFNumberGetValue((CFNumberRef)p, kCFNumberLongType, &pv) &&
                 CFNumberGetValue((CFNumberRef)u, kCFNumberLongType, &uv) &&
-                pv == 1 && uv == 6) {
-                found = true;
+                pv == kHIDPage_GenericDesktop && uv == kHIDUsage_GD_Keyboard) {
+                *hasKeyboard = true;
+                break;
             }
         }
     }
     CFRelease(pairs);
-    return found;
 }
 
 static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool *hasUsage, bool *isExternal) {
@@ -208,14 +219,19 @@ static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool 
     if (IOObjectGetClass(service, cls) == KERN_SUCCESS) {
         strlcpy(info->ioClass, cls, sizeof(info->ioClass));
     }
-    readUint32Property(service, CFSTR("VendorID"), &info->vendorId);
-    readUint32Property(service, CFSTR("ProductID"), &info->productId);
-    readStringProperty(service, CFSTR("Transport"), true, info->transport, sizeof(info->transport));
-    readStringProperty(service, CFSTR("Product"), false, info->product, sizeof(info->product));
-    *hasUsage = hidHasKeyboardUsage(service);
+    readUint32Property(service, CFSTR(kIOHIDVendorIDKey), &info->vendorId);
+    readUint32Property(service, CFSTR(kIOHIDProductIDKey), &info->productId);
+    readStringProperty(service, CFSTR(kIOHIDTransportKey), true, info->transport, sizeof(info->transport));
+    readStringProperty(service, CFSTR(kIOHIDProductKey), false, info->product, sizeof(info->product));
+    hidInspectUsages(service, &info->primaryUsagePage, &info->primaryUsage, hasUsage);
     bool builtIn = false;
     readBoolProperty(service, CFSTR(kIOHIDBuiltInKey), &builtIn);
-    *isExternal = erhai_osk_is_external_keyboard(builtIn, info->vendorId, info->productId, info->transport, *hasUsage);
+    *isExternal = erhai_osk_is_external_keyboard(builtIn,
+                                                 info->vendorId,
+                                                 info->productId,
+                                                 info->transport,
+                                                 info->primaryUsagePage,
+                                                 info->primaryUsage);
 }
 
 static bool addExternalKeyboard(const ExternalKeyboard *info) {
@@ -325,12 +341,13 @@ static void drainHidMatched(io_iterator_t iterator, bool notifyReconcile) {
     bool changed = false;
     for (io_service_t s; (s = IOIteratorNext(iterator));) {
         ExternalKeyboard info;
-        bool hasUsage = false, isExternal = false;
-        inspectHidDevice(s, &info, &hasUsage, &isExternal);
+        bool isExternal = false;
+        inspectHidDevice(s, &info, NULL, &isExternal);
         IOObjectRelease(s);
         if (isExternal && addExternalKeyboard(&info)) {
-            note("external keyboard added: reg=%#llx class=%s vid=%#06x pid=%#06x transport=%s product=%s (total=%u)",
+            note("external keyboard added: reg=%#llx class=%s vid=%#06x pid=%#06x primary=%u/%u transport=%s product=%s (total=%u)",
                  (unsigned long long)info.regId, info.ioClass, info.vendorId, info.productId,
+                 info.primaryUsagePage, info.primaryUsage,
                  info.transport[0] ? info.transport : "-", info.product[0] ? info.product : "-", gExternalCount);
             changed = true;
         }
@@ -394,13 +411,13 @@ static void scanSnapshot(bool verboseProbe) {
         for (io_service_t s; (s = IOIteratorNext(it));) {
             ExternalKeyboard info;
             bool hasUsage = false, isExternal = false;
-            inspectHidDevice(s, &info, &hasUsage, &isExternal);
+            inspectHidDevice(s, &info, verboseProbe ? &hasUsage : NULL, &isExternal);
             IOObjectRelease(s);
-            if (!hasUsage) continue;
             if (isExternal) addExternalKeyboard(&info);
-            if (verboseProbe) {
-                printf("    reg=%#llx class=%s vid=%#06x pid=%#06x transport=%s product=\"%s\" external=%s\n",
+            if (verboseProbe && hasUsage) {
+                printf("    reg=%#llx class=%s vid=%#06x pid=%#06x primary=%u/%u transport=%s product=\"%s\" external=%s\n",
                        (unsigned long long)info.regId, info.ioClass, info.vendorId, info.productId,
+                       info.primaryUsagePage, info.primaryUsage,
                        info.transport[0] ? info.transport : "-", info.product[0] ? info.product : "-",
                        isExternal ? "yes" : "no");
             }
