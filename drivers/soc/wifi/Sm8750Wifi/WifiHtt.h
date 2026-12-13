@@ -73,41 +73,6 @@ struct HttRx {
   uint32_t announced = 0;
 };
 
-// Linux ath12k/hal.c SRNG pointer barriers on ARM64: dma_rmb() after reading head/tail, dma_wmb() before writing LMAC
-// SRNG head, dma_mb() before writing LMAC DST tail, and mb() (dsb sy) before non-LMAC DST MMIO tail writes.
-inline void dmaRmb()
-{
-#if defined(__aarch64__)
-  __asm__ volatile("dmb oshld" ::: "memory");
-#else
-  __atomic_thread_fence(__ATOMIC_ACQUIRE);
-#endif
-}
-inline void dmaWmb()
-{
-#if defined(__aarch64__)
-  __asm__ volatile("dmb oshst" ::: "memory");
-#else
-  __atomic_thread_fence(__ATOMIC_RELEASE);
-#endif
-}
-inline void dmaMb()
-{
-#if defined(__aarch64__)
-  __asm__ volatile("dmb osh" ::: "memory");
-#else
-  __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif
-}
-inline void mb()
-{
-#if defined(__aarch64__)
-  __asm__ volatile("dsb sy" ::: "memory");
-#else
-  __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif
-}
-
 namespace httdetail {
 
 inline void put32(uint8_t *at, uint32_t v)
@@ -351,7 +316,8 @@ inline uint32_t httRefillFlush(HttRx &rx, bool *deferred = nullptr)
     r.ours = (r.ours + 1) % r.entries;
   }
   if (count) {
-    dmaWmb();
+    // Order prior RX buffer reads and refill descriptor writes before advancing the firmware-visible head.
+    dmaMb();
     store(r.head, r.ours * r.entryWords);
     rx.refillPosted += count;
     rx.returnCount -= count;

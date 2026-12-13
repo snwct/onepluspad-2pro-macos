@@ -1424,9 +1424,10 @@ bool smmuStream(uint16_t stream)
 }
 
 // ================================================================================================== level 4: DMA, BAR0, MHI
-// The DMA window: one physically contiguous range below 2^36 (what ath12k and the 13T's cnss2 both allow this chip), the cacheable
-// alias cleaned out of the caches once and then only ever reached through a write-combined mapping, as Sm8750Dwc3's gadget memory
-// is: the endpoint's stream bypasses the SMMU, so a bus address is a physical address and nothing keeps the two views coherent.
+// The DMA window: one physically contiguous range below 2^36 (what ath12k and the 13T's cnss2 both allow this chip).
+// With sm8750-wifi-iova=1 (default), SM8750 PCIe0 and apps_smmu are hardware cache-coherent (sm8750.dtsi pcie0/apps_smmu
+// dma-coherent), so the CPU uses XNU's normal WB-RWA cached mapping directly and matches it in the SMMU stage-1 PTEs.
+// Only the bypass debug path (sm8750-wifi-iova=0) falls back to a write-combined alias.
 IOBufferMemoryDescriptor *gDmaBuffer;
 IOMemoryMap *gDmaMap;
 Arena gArena;
@@ -1468,30 +1469,35 @@ bool dmaWindow()
     return false;
   }
   bzero(cached, size_t(bytes));
-  cleanToPoc(cached, size_t(bytes));
-  gDmaMap = buffer->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-  uint8_t *va = gDmaMap ? reinterpret_cast<uint8_t *>(gDmaMap->getVirtualAddress()) : nullptr;
-  if (!va) {
-    buffer->complete();
-    buffer->release();
-    note("dma: no write-combined mapping of the window");
-    return false;
+  uint8_t *va = nullptr;
+  if (gArgs.iova) {
+    dsb();
+    va = cached;
+  } else {
+    cleanToPoc(cached, size_t(bytes));
+    gDmaMap = buffer->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+    va = gDmaMap ? reinterpret_cast<uint8_t *>(gDmaMap->getVirtualAddress()) : nullptr;
+    if (!va) {
+      buffer->complete();
+      buffer->release();
+      note("dma: no write-combined mapping of the window");
+      return false;
+    }
   }
   gDmaBuffer = buffer;
   gDmaPa = pa;
   // sm8750-wifi-iova=1: the chip's addresses are the 32-bit window's, which the SMMU translates to this range (iovaWindow()
   // below, called once stream 0x1401 has its bank); otherwise they are physical, which only works while the stream bypasses.
   arenaInit(gArena, va, gArgs.iova ? uint64_t(kIovaWindowBase) : pa, uint32_t(bytes));
-  note("dma: %llu MiB at %#llx (write-combined mapping %p), the endpoint's addresses are %s",
-       (unsigned long long)gArgs.dmaMib, (unsigned long long)pa, va,
+  note("dma: %llu MiB at %#llx (%s mapping %p), the endpoint's addresses are %s",
+       (unsigned long long)gArgs.dmaMib, (unsigned long long)pa, gArgs.iova ? "cached dma-coherent" : "write-combined", va,
        gArgs.iova ? "this window's 32-bit addresses (stream 0x1401 translates)" : "physical (stream 0x1401 bypasses)");
   return true;
 }
 
 // ---- the 32-bit window for the endpoint's stream (WifiSmmuWindow.h), with sm8750-wifi-iova=1 ----
 // The page table is a buffer of its own, not part of the window: the chip can reach every byte of the window, and its own
-// translation tables must not be among them. The table is cacheable and cleaned to the point of coherency once, as the SMMU's
-// walker is not coherent with the CPU's caches (the bank walks non-cacheable).
+// translation tables must not be among them. The context bank uses coherent WBWA/ISH walks (sm8750.dtsi apps_smmu dma-coherent).
 IOBufferMemoryDescriptor *gIovaTable;
 iova::Window gIovaWindow;
 iova::Plan gIovaPlan;
@@ -1517,14 +1523,14 @@ bool iovaWindow()
     return false;
   }
   if (!iova::buildWindow(gIovaWindow, words, words + 512, tablePa, gDmaPa, uint32_t(uint64_t(gArgs.dmaMib) << 20),
-                         kIovaWindowBase)) {
+                         kIovaWindowBase, true)) {
     table->complete();
     table->release();
     note("iova: the window (%#x + %u MiB over %#llx) does not fit the rule", kIovaWindowBase, gArgs.dmaMib,
          (unsigned long long)gDmaPa);
     return false;
   }
-  cleanToPoc(words, size_t(iova::kTableBytes));
+  dsb();   // order coherent page-table writes before SMMU bank activation
   gIovaTable = table;
   // The self-check before the chip is given any of these addresses: every block translates to where the window really is.
   for (uint32_t block = 0; block < gIovaWindow.blocks; ++block) {
@@ -1534,7 +1540,7 @@ bool iovaWindow()
     return false;
   }
   const char *failure = nullptr;
-  uint32_t rbSctlr = 0, rbCba2r = 0, rbCbar = 0, rbTtbr0Hi = 0, rbTtbr0Lo = 0, rbTcr = 0, rbTcr2 = 0, rbFsr = 0;
+  uint32_t rbSctlr = 0, rbCba2r = 0, rbCbar = 0, rbTtbr0Hi = 0, rbTtbr0Lo = 0, rbTcr = 0, rbTcr2 = 0, rbMair0 = 0, rbFsr = 0;
   uint32_t rbSmr = 0, rbS2cr = 0;
   {
     Sm8750AppsSmmuGuard smmuGuard(0x57494630u);
@@ -1546,7 +1552,7 @@ bool iovaWindow()
         const uint64_t deadline = nowMs() + 100;
         failure = iova::apply(gIovaPlan, kStreamEndpoint, tablePa, [](uint32_t off) { return smmuRead(off); },
                               [](uint32_t off, uint32_t v) { wr32(gSmmuVa + off, v); dsb(); },
-                              [deadline] { return nowMs() >= deadline; });
+                              [deadline] { return nowMs() >= deadline; }, true);
         const uint32_t cb = gIovaPlan.cb;
         if (failure) {
           rbSctlr = smmuRead(cb + iova::kCbSctlr);
@@ -1556,6 +1562,7 @@ bool iovaWindow()
           rbTtbr0Lo = smmuRead(cb + iova::kCbTtbr0Lo);
           rbTcr = smmuRead(cb + iova::kCbTcr);
           rbTcr2 = smmuRead(cb + iova::kCbTcr2);
+          rbMair0 = smmuRead(cb + iova::kCbMair0);
           rbFsr = smmuRead(cb + iova::kCbFsr);
           wr32(gSmmuVa + cb + iova::kCbSctlr, 0);   // the bank off again: the stream never pointed at it
           dsb();
@@ -1579,9 +1586,10 @@ bool iovaWindow()
   if (failure) {
     note("iova: stream %#x did not take the window: %s", kStreamEndpoint, failure);
     note("iova: bank %u read back: sctlr %08x (wrote %08x) cba2r %08x (1) cbar %08x (%08x) ttbr0 %08x:%08x (%08x:%08x) tcr %08x (%08x) "
-         "tcr2 %08x fsr %08x",
+         "tcr2 %08x mair0 %08x (%08x) fsr %08x",
          gIovaPlan.bank, rbSctlr, iova::kSctlrWindow, rbCba2r, rbCbar, iova::kCbarStage1, rbTtbr0Hi, rbTtbr0Lo,
-         iova::ttbr0Hi(tablePa, gIovaPlan.bank), uint32_t(tablePa), rbTcr, iova::kTcrWindow, rbTcr2, rbFsr);
+         iova::ttbr0Hi(tablePa, gIovaPlan.bank), uint32_t(tablePa), rbTcr, iova::kTcrCoherent, rbTcr2, rbMair0,
+         iova::kMair0Coherent, rbFsr);
     return false;
   }
   note("iova: stream %#x translates through bank %u (smr %08x s2cr %08x sctlr %08x)", kStreamEndpoint, gIovaPlan.bank,
@@ -1621,6 +1629,7 @@ void barWr(void *, uint32_t off, uint32_t value)
     ++gBadAccess;
     return;
   }
+  dmaWmb();   // order normal-memory DMA descriptors/buffers before any MMIO write (Linux writel __iowmb)
   wr32(gBarVa + off, value);
   dsb();
 }

@@ -17,9 +17,10 @@
 // Ours: the 32-bit input space (T0SZ 32, the walk starts at level 1, 4 entries of 1 GiB), the two-page table, the window's 2 MiB
 // blocks over one contiguous physical range, and the read-write leaf attributes the firmware's regions need.
 //
-// Portable: Read(offset from the SMMU base), Write(offset, value), Expired() bounds every wait; the owner cleans the table out of
-// the caches before the SMMU may walk it. Host tests: tests/qmi_host.cpp (the plan's choices, the table's descriptors, the walk of
-// every window address, the apply order and its read-backs).
+// Portable: Read(offset from the SMMU base), Write(offset, value), Expired() bounds every wait; non-coherent callers
+// (coherent = false) clean the page table out of the caches to PoC before bank activation, while coherent callers
+// (coherent = true) only order page-table stores with a DSB. Host tests: tests/qmi_host.cpp (the plan's choices, the table's
+// descriptors, the walk of every window address, the apply order and its read-backs).
 #pragma once
 #include <stdint.h>
 
@@ -51,11 +52,16 @@ constexpr uint32_t kSctlrRequired = kSctlrWindow & ~kSctlrAsidpne;
 constexpr uint32_t ttbr0Hi(uint64_t tablePa, unsigned bank) { return uint32_t(tablePa >> 32) | (bank & 0xffu) << 16; }   // ASID 55:48
 constexpr uint32_t kCbarStage1 = 1u << 16 | 0xfu << 12 | 3u << 8;   // stage 1 with stage 2 bypass; MemAttr, BPSHCFG
 constexpr uint32_t kFsrFaults = 0xc00001feu;
-// TCR (VA64): T0SZ 5:0, IRGN0 9:8, ORGN0 11:10, SH0 13:12, TG0 15:14 (0 = 4 KiB), EPD1 23. Non-cacheable non-shareable walks.
+// TCR (VA64): T0SZ 5:0, IRGN0 9:8, ORGN0 11:10, SH0 13:12, TG0 15:14 (0 = 4 KiB), EPD1 23.
+// Non-cacheable walks (kTcrWindow / kMair0Nc / kLeafRw) remain for non-coherent QUP/audio consumers;
+// coherent walks and WB-RWA + ISH leaves (kTcrCoherent / kMair0Coherent / kLeafRwCoherent) match Linux
+// sm8750.dtsi pcie0 dma-coherent, io-pgtable-arm.c:1012-1015,1069-1078, and drivers/soc/video/VideoSmmu.h:52-55.
 constexpr uint32_t kT0sz = 32;
 constexpr uint32_t kTcrWindow = kT0sz | 1u << 23;
+constexpr uint32_t kTcrCoherent = kT0sz | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);
 constexpr uint32_t tcr2Window(unsigned pasize) { return uint32_t(pasize) | 7u << 15; }   // output size, sign extension from the bus
 constexpr uint32_t kMair0Nc = 0x44;   // attribute 0: Normal, inner and outer non-cacheable
+constexpr uint32_t kMair0Coherent = 0xf404ff44u;   // idx0 NC, idx1 WB-RWA, idx2 Device-nGnRE, idx3 INC-OWBRWA
 inline unsigned idr2Oas(uint32_t idr2) { return (idr2 >> 4) & 0xfu; }
 constexpr unsigned kPaBits[6] = {32, 36, 40, 42, 44, 48};
 
@@ -63,9 +69,14 @@ constexpr unsigned kPaBits[6] = {32, 36, 40, 42, 44, 48};
 constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
 constexpr uint64_t kDescTable = 3, kDescBlock = 1;
 constexpr uint64_t kAf = 1ull << 10, kXn = 1ull << 54, kPxn = 1ull << 53;
-// Stage 1, attribute index 0, read-write at any privilege level, accessed, never executable.
+// Stage 1, attribute index 0 (NC), read-write at any privilege level, accessed, never executable (QUP/audio).
 constexpr uint64_t kLeafRw = kAf | 1ull << 6 | kXn | kPxn;
-constexpr uint64_t blockDesc(uint64_t pa) { return (pa & kOutMask) | kLeafRw | kDescBlock; }
+// Stage 1, attribute index 1 (MAIR0 0xff WB-RWA), inner-shareable (SH 11b), read-write, accessed, never executable (PCIe0).
+constexpr uint64_t kLeafRwCoherent = kAf | (3ull << 8) | (1ull << 6) | (1ull << 2) | kXn | kPxn;
+constexpr uint64_t blockDesc(uint64_t pa, bool coherent = false)
+{
+  return (pa & kOutMask) | (coherent ? kLeafRwCoherent : kLeafRw) | kDescBlock;
+}
 constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable; }
 
 // ---- the table: one level-1 page (4 entries of 1 GiB for a 32-bit input space) and one level-2 page (512 blocks of 2 MiB) ----
@@ -82,7 +93,7 @@ struct Window {
 // The window's blocks over one contiguous physical range. False when the range or the window does not fit the rule: both 2 MiB
 // aligned, the window inside the first gigabyte of the input space, and the whole range inside one level-2 page.
 inline bool buildWindow(Window &w, uint64_t *l1, uint64_t *l2, uint64_t tablePa, uint64_t arenaPa, uint32_t arenaBytes,
-                        uint32_t base)
+                        uint32_t base, bool coherent = false)
 {
   if (!l1 || !l2 || (tablePa & 0xfffu) || (arenaPa & (kIovaBlockBytes - 1)) || (base & (kIovaBlockBytes - 1)) || !arenaBytes)
     return false;
@@ -93,7 +104,7 @@ inline bool buildWindow(Window &w, uint64_t *l1, uint64_t *l2, uint64_t tablePa,
   for (unsigned i = 0; i < kL1Entries; ++i) l1[i] = 0;
   for (unsigned i = 0; i < kL2Entries; ++i) l2[i] = 0;
   l1[0] = tableDesc(tablePa + 4096);
-  for (uint32_t i = 0; i < blocks; ++i) l2[first + i] = blockDesc(arenaPa + uint64_t(i) * kIovaBlockBytes);
+  for (uint32_t i = 0; i < blocks; ++i) l2[first + i] = blockDesc(arenaPa + uint64_t(i) * kIovaBlockBytes, coherent);
   w.tablePa = tablePa;
   w.l1 = l1;
   w.l2 = l2;
@@ -206,23 +217,26 @@ inline Plan plan(uint16_t stream, uint64_t windowBytes, Read rd)
 // The bank programmed completely, then the one store that points the stream at it (and, for a new group, the match that makes the
 // entry live). Returns nullptr on success, else what failed; nothing is left half-programmed with the stream pointing at it.
 template <class Read, class Write, class Expired>
-inline const char *apply(const Plan &p, uint16_t stream, uint64_t tablePa, Read rd, Write wr, Expired expired)
+inline const char *apply(const Plan &p, uint16_t stream, uint64_t tablePa, Read rd, Write wr, Expired expired,
+                         bool coherent = false)
 {
   if (p.error) return p.error;
   if (!tablePa || (tablePa & 0xfffu)) return "the table is not page aligned";
   if ((tablePa + kTableBytes - 1) >> kPaBits[p.pasize]) return "the table lies outside the SMMU's output size";
   const uint32_t cb = p.cb;
+  const uint32_t tcr = coherent ? kTcrCoherent : kTcrWindow;
+  const uint32_t mair0 = coherent ? kMair0Coherent : kMair0Nc;
   wr(cb + kCbSctlr, 0);                      // translation off while the bank is programmed
   wr(cba2rOffset(p.bank), 1);                // 64-bit descriptors
   wr(cbarOffset(p.bank), kCbarStage1);
   wr(cb + kCbTcr2, tcr2Window(p.pasize));
-  wr(cb + kCbTcr, kTcrWindow);
+  wr(cb + kCbTcr, tcr);
   wr(cb + kCbTtbr0Lo, uint32_t(tablePa));
   wr(cb + kCbTtbr0Hi, ttbr0Hi(tablePa, p.bank));
   wr(cb + kCbTtbr1Lo, 0);
   wr(cb + kCbTtbr1Lo + 4, 0);
   wr(cb + kCbContextIdr, 0);
-  wr(cb + kCbMair0, kMair0Nc);
+  wr(cb + kCbMair0, mair0);
   wr(cb + kCbMair1, 0);
   wr(cb + kCbTlbiAll, 0xffffffffu);
   wr(cb + kCbTlbSync, 0xffffffffu);
@@ -233,7 +247,7 @@ inline const char *apply(const Plan &p, uint16_t stream, uint64_t tablePa, Read 
   wr(cb + kCbSctlr, kSctlrWindow);
   if ((rd(cb + kCbSctlr) & kSctlrRequired) != kSctlrRequired || rd(cba2rOffset(p.bank)) != 1 ||
       rd(cbarOffset(p.bank)) != kCbarStage1 || rd(cb + kCbTtbr0Lo) != uint32_t(tablePa) ||
-      rd(cb + kCbTtbr0Hi) != ttbr0Hi(tablePa, p.bank) || rd(cb + kCbTcr) != kTcrWindow)
+      rd(cb + kCbTtbr0Hi) != ttbr0Hi(tablePa, p.bank) || rd(cb + kCbTcr) != tcr || rd(cb + kCbMair0) != mair0)
     return "context bank readback";
   wr(s2crOffset(p.slot), p.bank);            // translate through the bank
   if ((rd(s2crOffset(p.slot)) & 0x300ffu) != p.bank) return "stream context readback";

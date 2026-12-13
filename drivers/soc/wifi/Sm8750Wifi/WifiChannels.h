@@ -196,7 +196,8 @@ inline bool ipcrCommand(Ipcr &p, const MhiIo &io, uint32_t channel, uint32_t com
   element(p.cmd.va + p.cmd.wp * kMhiElement, 0, 0, channel << 24 | command << 16);
   p.cmd.wp = (p.cmd.wp + 1) % p.cmd.elements;
   const uint64_t wp = p.cmd.bus + uint64_t(p.cmd.wp) * kMhiElement;
-  put64(p.cmd.ctx + kChanWp, wp);
+  dmaWmb();
+  mhidetail::store64(p.cmd.ctx + kChanWp, wp);
   doorbell(io, kMhiCrdbLo, wp);
   p.cmdPending = at;
   p.cmdChannel = channel;
@@ -286,7 +287,8 @@ inline unsigned ipcrPostRx(Ipcr &p, const MhiIo &io)
   }
   if (!posted) return 0;
   const uint64_t wp = p.in.bus + uint64_t(p.in.wp) * kMhiElement;
-  put64(p.in.ctx + kChanWp, wp);
+  dmaMb();
+  mhidetail::store64(p.in.ctx + kChanWp, wp);
   doorbell(io, p.chdb + 8 * kChanIpcrIn, wp);
   ++p.in.doorbells;
   return posted;
@@ -341,7 +343,8 @@ inline bool ipcrSubmitTx(Ipcr &p, const MhiIo &io, unsigned index, uint32_t leng
   p.tx[index].length = length;
   p.out.wp = next;
   const uint64_t wp = p.out.bus + uint64_t(next) * kMhiElement;
-  put64(p.out.ctx + kChanWp, wp);
+  dmaWmb();
+  mhidetail::store64(p.out.ctx + kChanWp, wp);
   doorbell(io, p.chdb + 8 * kChanIpcrOut, wp);
   ++p.out.doorbells;
   ++p.sent;
@@ -357,7 +360,7 @@ inline unsigned ipcrPollRing(Ipcr &p, MhiContexts &contexts, const MhiIo &io, un
   using namespace ipcrdetail;
   if (ring >= kMhiEventRings || !contexts.va || !p.erdb) return 0;
   uint8_t *ctx = mhiEventCtx(contexts, ring);
-  const uint64_t base = get64(ctx + 12), length = get64(ctx + 20), rp = get64(ctx + 28);
+  const uint64_t base = get64(ctx + 12), length = get64(ctx + 20), rp = mhidetail::load64(ctx + 28);
   if (!length || rp < base || rp >= base + length || (rp - base) % kMhiElement) {
     if (rp != base) ++p.dropped;
     return 0;
@@ -467,7 +470,8 @@ inline unsigned ipcrPollRing(Ipcr &p, MhiContexts &contexts, const MhiIo &io, un
   if (seen) {
     contexts.acked[ring] = at;
     const uint64_t give = at == base ? base + length - kMhiElement : at - kMhiElement;
-    put64(ctx + 36, give);
+    dmaMb();
+    mhidetail::store64(ctx + 36, give);
     doorbell(io, p.erdb + 8 * ring, give);
     contexts.acks += 1;
   }

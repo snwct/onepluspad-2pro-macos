@@ -19,6 +19,42 @@
 
 namespace sm8750wifi {
 
+// Outer-shareable ARM64 DMA barriers (Linux arch/arm64/include/asm/barrier.h:63-69):
+// dmaRmb() after reading device-written ring pointers, dmaWmb() before publishing descriptors/doorbells,
+// dmaMb() before recycling LMAC buffers, and mb() (dsb sy) before UMAC DST MMIO tail writes.
+inline void dmaRmb()
+{
+#if defined(__aarch64__)
+  __asm__ volatile("dmb oshld" ::: "memory");
+#else
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+}
+inline void dmaWmb()
+{
+#if defined(__aarch64__)
+  __asm__ volatile("dmb oshst" ::: "memory");
+#else
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
+inline void dmaMb()
+{
+#if defined(__aarch64__)
+  __asm__ volatile("dmb osh" ::: "memory");
+#else
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+inline void mb()
+{
+#if defined(__aarch64__)
+  __asm__ volatile("dsb sy" ::: "memory");
+#else
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
 // ---------------------------------------------------------------------------------------------- the firmware file's two parts
 // The secondary boot loader is the file's first `sblBytes` bytes. On peach a second ELF follows it, and BHIe carries only that
 // second ELF; on WCN7850 the file is one image and BHIe carries all of it. The test is the four bytes at `sblBytes` (facts: the
@@ -439,6 +475,27 @@ inline uint64_t get64(const uint8_t *at)
   for (unsigned i = 0; i < 8; ++i) v |= uint64_t(at[i]) << (8 * i);
   return v;
 }
+// Single-instruction 64-bit load/store for live MHI context rp/wp (offset 28/36 within a 44-byte context,
+// matching Linux drivers/bus/mhi/host/main.c:146-147,817 without byte-wise tearing).
+inline uint64_t load64(const uint8_t *at)
+{
+  uint64_t v = 0;
+#if defined(__aarch64__)
+  __asm__ volatile("ldr %0, [%1]" : "=r"(v) : "r"(at) : "memory");
+#else
+  __builtin_memcpy(&v, at, sizeof v);
+#endif
+  dmaRmb();
+  return v;
+}
+inline void store64(uint8_t *at, uint64_t v)
+{
+#if defined(__aarch64__)
+  __asm__ volatile("str %0, [%1]" : : "r"(v), "r"(at) : "memory");
+#else
+  __builtin_memcpy(at, &v, sizeof v);
+#endif
+}
 inline void reg64(const MhiIo &io, uint32_t low, uint64_t v)
 {
   io.write(io.ctx, low, uint32_t(v));
@@ -534,11 +591,12 @@ inline unsigned mhiEventAck(MhiContexts &c, const MhiIo &io, uint32_t reglen)
   unsigned moved = 0;
   for (unsigned r = 0; r < kMhiEventRings; ++r) {
     uint8_t *ctx = mhiEventCtx(c, r);
-    const uint64_t base = get64(ctx + 12), length = get64(ctx + 20), read = get64(ctx + 28);
+    const uint64_t base = get64(ctx + 12), length = get64(ctx + 20), read = load64(ctx + 28);
     if (read == c.acked[r] || read < base || read >= base + length) continue;
     c.acked[r] = read;
     const uint64_t write = read == base ? base + length - kMhiElement : read - kMhiElement;
-    put64(ctx + 36, write);
+    dmaMb();
+    store64(ctx + 36, write);
     doorbell64(io, erdb + 8 * r, write);
     ++moved;
   }

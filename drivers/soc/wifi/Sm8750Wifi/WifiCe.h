@@ -87,13 +87,12 @@ inline uint32_t get32(const uint8_t *at)
   return v;
 }
 // The chip's own pointer, and then the descriptors it points past: the two loads must not be reordered, or a descriptor could
-// be read before the write that filled it (this firmware's own host puts a read barrier in exactly this place). An acquire
-// fence is a `dmb ishld` on this processor and costs nothing on the host the tests run on.
+// be read before the write that filled it (Linux ath12k/hal.c:513 dma_rmb()).
 inline uint32_t load(const volatile uint32_t *at)
 {
   if (!at) return 0;
   const uint32_t value = *at;
-  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  dmaRmb();
   return value;
 }
 
@@ -270,6 +269,7 @@ inline unsigned cePostRx(Ce &ce, const ChipIo &io, unsigned index)
     ++posted;
   }
   if (posted) {
+    dmaMb();
     chipWrite(ce, io, pipe.dst.r2, pointerOf(pipe.dst, pipe.dst.ours));
     ce.posted += posted;
   }
@@ -316,6 +316,7 @@ inline bool ceSend(Ce &ce, const ChipIo &io, unsigned index, unsigned buffer, ui
   pipe.txSlot[pipe.src.ours] = buffer;
   out.length = length;
   pipe.src.ours = (pipe.src.ours + 1) % pipe.src.entries;
+  dmaWmb();
   chipWrite(ce, io, pipe.src.r2, pointerOf(pipe.src, pipe.src.ours));
   ++ce.sent;
   ce.bytesOut += length;
@@ -378,7 +379,11 @@ inline unsigned cePoll(Ce &ce, const ChipIo &io, Deliver deliver)
       ce.bytesIn += length;
       deliver(kCeReceived, pipe.pipe, pipe.rx[buffer].va, length, meta & kCeDescMetaMask);
     }
-    if (moved) chipWrite(ce, io, pipe.status.r2 + 4, pointerOf(pipe.status, pipe.status.ours));
+    if (moved) {
+      // UMAC DST ring MMIO tail write requires mb() (dsb sy), matching WifiDp.h publishTail and ath12k/hal.c:563.
+      mb();
+      chipWrite(ce, io, pipe.status.r2 + 4, pointerOf(pipe.status, pipe.status.ours));
+    }
   }
   return seen;
 }

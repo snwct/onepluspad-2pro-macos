@@ -1735,7 +1735,31 @@ static void testWindow()
   CHECK(iova::translate(w, kIovaWindowBase + w.bytes) == 0);                   // just above it
   CHECK(iova::translate(w, 0x40000000) == 0);                                  // another gigabyte: nothing is mapped
   CHECK(iova::busOf(w, w.bytes) == 0);
-  CHECK(iova::blockDesc(arenaPa) == (arenaPa | iova::kLeafRw | iova::kDescBlock));
+  // Default non-coherent VMSAv8-64 block descriptor pairs with default apply(coherent=false, MAIR0=0x44):
+  // UXN(54)|PXN(53)|AF(10)|AP_RW(6)|AttrIndx0(0)|Block(0).
+  CHECK(iova::blockDesc(arenaPa) == (arenaPa | 0x0060000000000441ull));
+  for (uint32_t block = 0; block < w.blocks; ++block) {
+    const uint64_t pa = arenaPa + uint64_t(block) * kIovaBlockBytes;
+    CHECK(table[512 + (kIovaWindowBase >> 21) + block] == (pa | 0x0060000000000441ull));
+  }
+  // Coherent VMSAv8-64 block descriptor pairs with apply(coherent=true, MAIR0=0xf404ff44):
+  // UXN(54)|PXN(53)|AF(10)|SH_IS(9:8=3)|AP_RW(6)|AttrIndx1(2)|Block(0).
+  {
+    std::vector<uint64_t> cohTable(2 * 512, 0);
+    iova::Window cw;
+    CHECK(iova::buildWindow(cw, cohTable.data(), cohTable.data() + 512, tablePa, arenaPa, 24u << 20, kIovaWindowBase, true));
+    CHECK(iova::blockDesc(arenaPa, true) == (arenaPa | 0x0060000000000745ull));
+    for (uint32_t block = 0; block < cw.blocks; ++block) {
+      const uint64_t pa = arenaPa + uint64_t(block) * kIovaBlockBytes;
+      CHECK(cohTable[512 + (kIovaWindowBase >> 21) + block] == (pa | 0x0060000000000745ull));
+    }
+  }
+  // 64-bit MHI context rp/wp load64/store64 round-trips full 36-bit physical addresses at 4-byte-aligned offsets (28, 36).
+  alignas(64) uint8_t ctxBuf[64] = {};
+  mhidetail::store64(ctxBuf + 28, 0x00000008c2001234ull);
+  mhidetail::store64(ctxBuf + 36, 0x00000008c2005678ull);
+  CHECK(mhidetail::load64(ctxBuf + 28) == 0x00000008c2001234ull);
+  CHECK(mhidetail::load64(ctxBuf + 36) == 0x00000008c2005678ull);
   // What the builder refuses: a window or a range that is not 2 MiB aligned, a size that is not whole blocks, a window that would
   // leave the first gigabyte, and a table that is not page aligned.
   iova::Window bad;
@@ -1815,6 +1839,26 @@ static void testWindow()
     auto wrP = [&](uint32_t off, uint32_t value) { piano.wr(off, off == p2.cb + iova::kCbSctlr ? value & ~dropped : value); };
     const char *failure = iova::apply(p2, kStreamEndpoint, tablePa, rdP, wrP, never);
     CHECK(dropped == iova::kSctlrAsidpne ? failure == nullptr : failure != nullptr);   // M not sticking is refused
+  }
+  // Coherent apply programs architectural LPAE TCR (0x00803520) and MAIR0 (0xf404ff44) and verifies MAIR0 readback.
+  {
+    SmmuModel coh;
+    auto rdC = [&](uint32_t off) { return coh.rd(off); };
+    auto wrC = [&](uint32_t off, uint32_t value) { coh.wr(off, value); };
+    iova::Plan pc = iova::plan(kStreamEndpoint, kSmmuBytes, rdC);
+    CHECK(!pc.error);
+    CHECK(iova::apply(pc, kStreamEndpoint, tablePa, rdC, wrC, never, true) == nullptr);
+    CHECK(coh.rd(pc.cb + iova::kCbTcr) == 0x00803520u);
+    CHECK(coh.rd(pc.cb + iova::kCbMair0) == 0xf404ff44u);
+    // Dropped MAIR0 coherent byte is caught by readback.
+    SmmuModel badMair;
+    auto rdB = [&](uint32_t off) { return badMair.rd(off); };
+    iova::Plan pb = iova::plan(kStreamEndpoint, kSmmuBytes, rdB);
+    CHECK(!pb.error);
+    auto wrB = [&](uint32_t off, uint32_t value) {
+      badMair.wr(off, off == pb.cb + iova::kCbMair0 ? 0x00000044u : value);
+    };
+    CHECK(iova::apply(pb, kStreamEndpoint, tablePa, rdB, wrB, never, true) != nullptr);
   }
   // A context TLB that never finishes is a timeout, not a hang.
   SmmuModel stuck;
