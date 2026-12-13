@@ -22,6 +22,7 @@
 // frame to en0. Nothing here allocates, maps or sleeps.
 #pragma once
 #include <stdint.h>
+#include "Sm8750WifiNet.h"
 #include "WifiCe.h"
 #include "WifiHtt.h"
 #include "WifiHw.h"
@@ -37,6 +38,7 @@ namespace sm8750wifi {
 // Linux's 32768-entry pool (core.c:51,54, dp.c:473), sized to firmware MSDU descriptors kWmiCfgNumMsduDesc=0x400 (wifi7/wmi.c:92).
 constexpr uint32_t kDpTclEntries = 512, kDpTxCompEntries = kWmiCfgNumMsduDesc, kDpReoEntries = 2048, kDpReoExcEntries = 128,
                    kDpRelEntries = 16384, kDpIdleEntries = 32768;
+static_assert(SM8750_WIFI_NET_QUEUE_SLOTS == kDpTclEntries, "software TX queue tracks TCL ring depth");
 constexpr uint32_t kDpTxBuffers = kDpTxCompEntries - 1, kDpTxBufferBytes = 2048;
 // Linux ath12k/dp.h:204 DP_WBM_RELEASE_RING_SIZE = 64.
 constexpr uint32_t kDpLinkReturnEntries = 64;
@@ -487,9 +489,43 @@ inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
   return seen;
 }
 
-// An 802.3 frame out: a transmit buffer, the descriptor, the TCL ring's head. False when the station is not up, the frame does
-// not fit, every buffer is in flight or the ring is full (the caller keeps the frame for a later turn or drops it).
-inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t length)
+// Translate SM8750_WIFI_CSUM_* transmit offload requests into TCL descriptor info2 enable bits.
+inline uint32_t dpTclCksumBits(uint32_t flags)
+{
+  uint32_t bits = 0;
+  if (flags & SM8750_WIFI_CSUM_IP4) bits |= kDpTclCksumIp4;
+  if (flags & SM8750_WIFI_CSUM_TCP4) bits |= kDpTclCksumTcp4;
+  if (flags & SM8750_WIFI_CSUM_UDP4) bits |= kDpTclCksumUdp4;
+  if (flags & SM8750_WIFI_CSUM_TCP6) bits |= kDpTclCksumTcp6;
+  if (flags & SM8750_WIFI_CSUM_UDP6) bits |= kDpTclCksumUdp6;
+  return bits;
+}
+
+// Translate QCC2072 msdu_end info11/info13 into verified SM8750_WIFI_CSUM_* bits.
+// Linux ath12k/wifi7/dp_rx.c:329-334 clears checksum offload when either IP or L4 checksum fails;
+// fragmented packets and packets with IP extension headers also fall back to software verification.
+inline uint32_t dpRxCksumValid(uint32_t info11, uint32_t info13)
+{
+  if ((info11 & (kRxDescIpFrag | kRxDescIpExtnHdrValid)) || !(info11 & kRxDescIpFixedHdrValid)) return 0;
+  if (info13 & (kRxDescIpCksumFail | kRxDescTcpUdpCksumFail)) return 0;
+  const bool v4 = (info11 & kRxDescIpv4) != 0;
+  const bool v6 = (info11 & kRxDescIpv6) != 0;
+  if (v4 == v6) return 0;
+  uint32_t valid = v4 ? SM8750_WIFI_CSUM_IP4 : 0u;
+  const bool tcp = (info11 & kRxDescTcp) != 0;
+  const bool udp = (info11 & kRxDescUdp) != 0;
+  if (tcp != udp && (info11 & kRxDescTcpUdpHdrValid)) {
+    if (v4 && tcp) valid |= SM8750_WIFI_CSUM_TCP4;
+    else if (v4 && udp) valid |= SM8750_WIFI_CSUM_UDP4;
+    else if (v6 && tcp) valid |= SM8750_WIFI_CSUM_TCP6;
+    else if (v6 && udp) valid |= SM8750_WIFI_CSUM_UDP6;
+  }
+  return valid;
+}
+
+// Stage one 802.3 frame into a TX buffer and the TCL ring in memory without MMIO.
+// Caller must reap completions beforehand if dp.freeTx == kDpTxBuffers and call dpFlushTx() after a non-empty batch.
+inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t csumFlags = 0)
 {
   using namespace dpdetail;
   if (!dp.txReady) {
@@ -500,7 +536,6 @@ inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t leng
     ++dp.st.txTooLong;
     return false;
   }
-  if (dp.freeTx == kDpTxBuffers) dpReapTx(dp, io);
   const uint32_t buffer = dp.freeTx;
   if (buffer == kDpTxBuffers) {
     ++dp.st.txNoBuffer;
@@ -522,17 +557,24 @@ inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t leng
   put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
   put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
   put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
-  put32(e + 16, length & 0xffffu);                                              // no offset, not to the firmware
+  put32(e + 16, (length & 0xffffu) | dpTclCksumBits(csumFlags));               // no offset, not to the firmware
   put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);
   put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
   put32(e + 28, 0);
   r.ours = (r.ours + 1) % r.entries;
-  dmaWmb();
-  write(dp, io, r.r2, r.ours * r.words);
   ++dp.st.txFrames;
   dp.st.txBytes += length;
-  if (length >= 14 && frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
+  if (frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
   return true;
+}
+
+// Publish all staged TCL descriptors to hardware with one DMA barrier and doorbell write.
+inline void dpFlushTx(Dp &dp, const ChipIo &io)
+{
+  using namespace dpdetail;
+  CeRing &r = dp.tcl;
+  dmaWmb();
+  write(dp, io, r.r2, r.ours * r.words);
 }
 
 // What a received frame is to the owner: 0 an 802.3 frame for en0, 1 an EAPOL frame (for the 802.1X path).
@@ -542,6 +584,7 @@ namespace dpdetail {
 // One received MSDU out of its buffer: the descriptor's checks (done, no error, not null data, one buffer, Ethernet II, a
 // length that fits), then deliver(kind, frame, length). `first`/`last`/`continuation` are the MSDU's place in its MPDU, as the
 // ring entry (or, for a released buffer, the descriptor) gives it. Returns true when the frame was delivered.
+// Deliver receives csumValid (SM8750_WIFI_CSUM_* verified by hardware; 0 for EAPOL).
 template <class Deliver>
 inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool continuation, Deliver &deliver)
 {
@@ -573,7 +616,8 @@ inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool
       ++dp.st.rxEapol;
       dp.st.lastEapolLength = length;
     }
-    deliver(eapol ? kDpRxEapol : kDpRxEthernet, frame, length);
+    const uint32_t csumValid = eapol ? 0u : dpRxCksumValid(info11, info13);
+    deliver(eapol ? kDpRxEapol : kDpRxEthernet, frame, length, csumValid);
     return true;
   }
   return false;
@@ -590,8 +634,8 @@ inline bool dpTrafficPending(const Dp &dp)
 }
 
 // One turn: the transmit completions, the received MSDUs (each delivered and its buffer posted again), the release rings'
-// buffers posted again, the exception ring passed over. `deliver(kind, frame, length)` gets each frame; the frame lives in the
-// receive buffer only until deliver returns. Returns how many entries were seen.
+// buffers posted again, the exception ring passed over. `deliver(kind, frame, length, csumValid)` gets each frame; the frame
+// lives in the receive buffer only until deliver returns. Returns how many entries were seen.
 template <class Deliver>
 inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
 {

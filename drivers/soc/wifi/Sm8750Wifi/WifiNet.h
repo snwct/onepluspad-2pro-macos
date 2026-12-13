@@ -252,16 +252,17 @@ inline const char *netEapolMessageName(uint32_t message)
 
 // ---------------------------------------------------------------------------------------------- the frame queue
 // Frames handed in by other threads (en0's output, the 802.1X port's EAPOL_TX) for the ladder's thread to send; a fixed ring
-// of copies. EAPOL frames may go out before the port is open; the others only after. (Boot 10s: 128 slots, 32 up to 10r; boot
-// 10r's uploads filled 32 at once: 3627 frames refused.)
+// of copies. EAPOL frames may go out before the port is open; the others only after. Sized to SM8750_WIFI_NET_QUEUE_SLOTS
+// (512, matching kDpTclEntries) so burst uploads do not stall IOBasicOutputQueue prematurely.
 constexpr uint32_t kNetQueueSlots = SM8750_WIFI_NET_QUEUE_SLOTS;
 struct NetFrame {
   uint16_t length = 0;
+  uint8_t csumFlags = 0;
   bool eapol = false;
   uint8_t bytes[SM8750_WIFI_NET_FRAME_MAX];
 };
 struct NetQueue {
-  // The slots are the owner's: the kext allocates them once at its start, up to kNetQueueSlots (200 KiB: not in its static
+  // The slots are the owner's: the kext allocates them once at its start, up to kNetQueueSlots (~800 KiB: not in its static
   // data, which the kernel collection places in the few gaps its own data leaves). None: every frame is refused as "full".
   NetFrame *slot = nullptr;
   uint32_t slots = 0;
@@ -282,7 +283,8 @@ inline uint32_t netDataCapacity(const NetQueue &q)
 enum class NetOffer { queued, down, full, retry, badFrame };
 
 template <class Copy>
-inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, uint32_t length, Copy copy)
+inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, uint32_t length, Copy copy,
+                         uint32_t csumFlags = 0)
 {
   if (!open) return NetOffer::down;
   if (length < 14 || length > SM8750_WIFI_NET_FRAME_MAX) return NetOffer::badFrame;
@@ -295,6 +297,7 @@ inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, ui
   NetFrame &f = q.slot[q.head];
   if (!copy(f)) return NetOffer::badFrame;
   if (!control) ++q.dataCount;
+  f.csumFlags = control ? 0 : uint8_t(csumFlags & SM8750_WIFI_CSUM_MASK);
   f.eapol = control;
   f.length = uint16_t(length);
   q.head = (q.head + 1) % q.slots;
@@ -329,6 +332,7 @@ inline void netQueuePop(NetQueue &q, bool sent)
   if (q.head == q.tail) return;
   if (!q.slot[q.tail].eapol) --q.dataCount;
   q.slot[q.tail].length = 0;
+  q.slot[q.tail].csumFlags = 0;
   q.tail = (q.tail + 1) % q.slots;
   if (sent) ++q.sent;
   else ++q.dropped;
@@ -355,6 +359,39 @@ template <class Step> inline TxSlice netDrain(unsigned budget, Step step)
 }
 
 inline bool netShouldWait(const NetQueue &q, bool blocked) { return blocked || q.head == q.tail; }
+
+// Batch consecutive data-frame deliveries under a single hold and flush before control/EAPOL handoff or poll end.
+template <class Acquire, class Deliver, class Flush>
+class NetRxBatch {
+  Acquire acquire_;
+  Deliver deliver_;
+  Flush flush_;
+  bool holding_ = false;
+  bool queued_ = false;
+
+ public:
+  NetRxBatch(Acquire acquire, Deliver deliver, Flush flush)
+      : acquire_(acquire), deliver_(deliver), flush_(flush) {}
+  ~NetRxBatch() { flush(); }
+
+  bool deliver(const uint8_t *frame, uint32_t length, uint32_t csumValid)
+  {
+    if (!holding_) holding_ = acquire_();
+    if (!holding_) return false;
+    if (!deliver_(frame, length, csumValid)) return false;
+    queued_ = true;
+    return true;
+  }
+
+  void flush()
+  {
+    if (!holding_) return;
+    const bool hadFrames = queued_;
+    queued_ = false;
+    holding_ = false;
+    flush_(hadFrames);
+  }
+};
 
 // ----------------------------------------------------------------------------------------------------- the keys
 // The firmware of this chip family installs a group key only after the pairwise one: a group key that comes first waits here

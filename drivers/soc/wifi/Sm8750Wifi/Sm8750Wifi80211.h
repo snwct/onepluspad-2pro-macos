@@ -1267,7 +1267,7 @@ errno_t Sm8750Wifi80211::mediaIoctl(struct ifmediareq *m)
   if (!m) return EINVAL;
   m->ifm_current = IFM_IEEE80211 | IFM_AUTO;
   m->ifm_mask = 0;
-  m->ifm_status = IFM_AVALID | (fLinkUp ? IFM_ACTIVE : 0);
+  m->ifm_status = IFM_AVALID | (__atomic_load_n(&fLinkUp, __ATOMIC_ACQUIRE) ? IFM_ACTIVE : 0);
   m->ifm_active = IFM_IEEE80211 | IFM_AUTO;
   m->ifm_count = 1;
   return 0;
@@ -1279,11 +1279,7 @@ errno_t Sm8750Wifi80211::mediaIoctl(struct ifmediareq *m)
 void Sm8750Wifi80211::applyMedium()
 {
   const bool on11 = (shengMode() & sm8750wifi::a80211::kShengMedium) != 0 && fMedium11 != nullptr;
-  IONetworkMedium *chosen = on11 ? fMedium11 : fMedium;
-  if (!chosen || !fMedium11 || on11 == fMedium11On) return;
-  fMedium11On = on11;
-  setSelectedMedium(chosen);
-  setLinkStatus(fLinkUp ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, chosen, fLinkUp ? kLinkSpeed : 0);
+  if (!setMedium11(on11)) return;
   note80211("%s: the selected medium is %s (the family's SIOCGIFMEDIA answer follows it)", fIfName,
             on11 ? "IEEE 802.11 auto" : "Ethernet auto full duplex");
 }

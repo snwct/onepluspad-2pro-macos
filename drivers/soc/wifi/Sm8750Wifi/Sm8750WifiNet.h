@@ -30,20 +30,32 @@ extern "C" {
  * address Sm8750Wifi publishes as the registry property sm8750-wifi-mac, and the link callback passes it again.
  *
  * Received frames: every frame of the associated access point except EAPOL (type 0x888e, which goes to the 802.1X port) is
- * given to `input`, on Sm8750Wifi's own thread, only while the link is up. The frame lives only during the call (copy it).
- * Sent frames: sm8750_wifi_net_send copies the frame into Sm8750Wifi's queue and returns at once; the queue is drained by
- * Sm8750Wifi's thread. Only while the link is up (after the authorization): ENETDOWN otherwise.
- * The link: `link(ctx, 1, mac)` when the port is authorized (open networks: right after the association; WPA2: when the
- * 802.1X client sends SM8750_WIFI_8021X_AUTHORIZE), `link(ctx, 0, mac)` when the association ends. */
-#define SM8750_WIFI_NET_VERSION 1u
+ * given to `input`, on Sm8750Wifi's own thread, only while the link is up; `flush` submits the queued batch at the end of a
+ * poll or before an EAPOL handoff. The frame lives only during `input` (copy it). `csum_valid` carries SM8750_WIFI_CSUM_*
+ * bits verified by hardware.
+ * Sent frames: sm8750_wifi_net_send / sm8750_wifi_net_send_mbuf copy the frame into Sm8750Wifi's queue and return at once; the
+ * queue is drained by Sm8750Wifi's thread. Only while the link is up (after the authorization): ENETDOWN otherwise.
+ * The link: `link(ctx, 1, mac, rate_mbps)` when the port is authorized (open networks: right after the association; WPA2:
+ * when the 802.1X client sends SM8750_WIFI_8021X_AUTHORIZE), `link(ctx, 0, mac, 0)` when the association ends. */
+#define SM8750_WIFI_NET_VERSION 2u
 #define SM8750_WIFI_NET_FRAME_MAX 1600u
-#define SM8750_WIFI_NET_QUEUE_SLOTS 128u
+#define SM8750_WIFI_NET_QUEUE_SLOTS 512u
+
+/* Hardware TCP/IP checksum offload flags shared across the kext boundary (RX verified / TX requested). */
+#define SM8750_WIFI_CSUM_IP4  (1u << 0)
+#define SM8750_WIFI_CSUM_TCP4 (1u << 1)
+#define SM8750_WIFI_CSUM_UDP4 (1u << 2)
+#define SM8750_WIFI_CSUM_TCP6 (1u << 3)
+#define SM8750_WIFI_CSUM_UDP6 (1u << 4)
+#define SM8750_WIFI_CSUM_MASK \
+  (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4 | SM8750_WIFI_CSUM_UDP4 | SM8750_WIFI_CSUM_TCP6 | SM8750_WIFI_CSUM_UDP6)
 
 struct sm8750_wifi_net_client {
-  uint32_t version;                                                   /* SM8750_WIFI_NET_VERSION */
-  void *ctx;                                                          /* given back to both callbacks */
-  void (*input)(void *ctx, const uint8_t *frame, uint32_t length);   /* a received frame */
-  void (*link)(void *ctx, int up, const uint8_t *mac);               /* the link's state and the station's address (6 bytes) */
+  uint32_t version;                                                                      /* SM8750_WIFI_NET_VERSION */
+  void *ctx;                                                                             /* given back to callbacks */
+  void (*input)(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid);  /* a received frame */
+  void (*flush)(void *ctx);                                                              /* submit queued input frames */
+  void (*link)(void *ctx, int up, const uint8_t *mac, uint32_t rate_mbps);               /* link state, MAC (6 B), PHY rate */
 };
 
 /* 0, or EBUSY (a client is attached already), EINVAL (a field missing, another version). The client is called as soon as
@@ -55,7 +67,7 @@ typedef uint32_t (*sm8750_wifi_queue_handler)(void *ctx, enum sm8750_wifi_queue_
 int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client *client, sm8750_wifi_queue_handler handler);
 struct __mbuf;
 /* Copies the mbuf without consuming it. EAGAIN lets IOBasicOutputQueue retain and retry it. */
-int sm8750_wifi_net_send_mbuf(void *ctx, struct __mbuf *packet, uint32_t length, int can_retry);
+int sm8750_wifi_net_send_mbuf(void *ctx, struct __mbuf *packet, uint32_t length, int can_retry, uint32_t csum_flags);
 /* Returns when no callback of the client runs and none will start. Never call it from inside a callback. */
 void sm8750_wifi_net_detach(void *ctx);
 /* 0 queued, ENETDOWN (no link), ENOBUFS (the queue is full: the frame is dropped), EMSGSIZE (shorter than 14 bytes or longer

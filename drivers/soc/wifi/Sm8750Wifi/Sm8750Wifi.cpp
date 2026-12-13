@@ -3120,7 +3120,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
     step = linkRun(gLink, nowMs());
     // Level 8's rings programmed at level 6's start (bit 5): released buffers are given back from here on; frames are counted
     // and dropped (nothing is associated yet).
-    if (gDpPlanned && gDp.programmed) dpPoll(gDp, gChipIo, [](uint32_t, const uint8_t *, uint32_t) {});
+    if (gDpPlanned && gDp.programmed) dpPoll(gDp, gChipIo, [](uint32_t, const uint8_t *, uint32_t, uint32_t) {});
     if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {   // MHI still carries the firmware's health while the copy engine runs
       note("level 6: the chip reported a system error or its crash dump environment during %s", linkStepName(step));
       gChipDead = true;
@@ -4281,7 +4281,7 @@ void allocateLists()
 }
 // The association as the other threads may read it (under gNetLock): what EAPOL_TX's frame needs and what a request must name.
 struct NetLink {
-  uint32_t state = SM8750_WIFI_8021X_STATE_IDLE, generation = 0;
+  uint32_t state = SM8750_WIFI_8021X_STATE_IDLE, generation = 0, rateMbps = 0;
   uint8_t own[6] = {}, bssid[6] = {};
   bool txEapol = false, txData = false;   // EAPOL frames may go out (associated); every frame may (authorized)
 };
@@ -4668,12 +4668,13 @@ void portRegister()
 }
 
 // ---- en0's side (Sm8750WifiEthernet's threads) ----
-void netLinkSnapshot(uint32_t state, bool txEapol, bool txData)
+void netLinkSnapshot(uint32_t state, bool txEapol, bool txData, uint32_t rateMbps = 0)
 {
   IOLockLock(gNetLock);
   gNetLink.state = state;
   gNetLink.txEapol = txEapol;
   gNetLink.txData = txData;
+  gNetLink.rateMbps = rateMbps;
   IOLockUnlock(gNetLock);
 }
 
@@ -4685,10 +4686,11 @@ void netTellLink(bool up)
   IOLockLock(gNetLock);
   const bool attached = gNetAttached;
   const sm8750_wifi_net_client client = gNetClient;
+  const uint32_t rateMbps = up ? gNetLink.rateMbps : 0;
   uint8_t mac[6];
   for (unsigned i = 0; i < 6; ++i) mac[i] = gNetLink.own[i];
   IOLockUnlock(gNetLock);
-  if (attached && client.link) client.link(client.ctx, up ? 1 : 0, mac);
+  if (attached && client.link) client.link(client.ctx, up ? 1 : 0, mac, rateMbps);
   gNetToldUp = up;
   gNetToldAny = true;
   IOLockUnlock(gNetCallLock);
@@ -4703,7 +4705,7 @@ extern "C" int sm8750_wifi_net_attach(const struct sm8750_wifi_net_client *clien
 
 extern "C" int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client *client, sm8750_wifi_queue_handler handler)
 {
-  if (!client || client->version != SM8750_WIFI_NET_VERSION || !client->input || !client->link) return EINVAL;
+  if (!client || client->version != SM8750_WIFI_NET_VERSION || !client->input || !client->flush || !client->link) return EINVAL;
   if (!gTxLock || !gNetLock || !gNetCallLock) return ENODEV;
   IOLockLock(gNetCallLock);
   IOLockLock(gNetLock);
@@ -4716,10 +4718,11 @@ extern "C" int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client 
   gNetClient = *client;
   gNetAttached = true;
   const bool up = gNetLink.txData;
+  const uint32_t rateMbps = up ? gNetLink.rateMbps : 0;
   uint8_t mac[6];
   for (unsigned i = 0; i < 6; ++i) mac[i] = gNetLink.own[i];
   IOLockUnlock(gNetLock);
-  client->link(client->ctx, up ? 1 : 0, mac);
+  client->link(client->ctx, up ? 1 : 0, mac, rateMbps);
   IOLockUnlock(gNetCallLock);
   return 0;
 }
@@ -4739,7 +4742,7 @@ extern "C" void sm8750_wifi_net_detach(void *ctx)
 }
 
 template <class Copy>
-static int offerFrame(void *ctx, uint32_t length, bool retry, Copy copy)
+static int offerFrame(void *ctx, uint32_t length, bool retry, uint32_t csumFlags, Copy copy)
 {
   if (length < 14 || length > SM8750_WIFI_NET_FRAME_MAX) {
     __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
@@ -4751,7 +4754,7 @@ static int offerFrame(void *ctx, uint32_t length, bool retry, Copy copy)
   const bool open = gNetLink.txData && gUserControl.allowed(gUserControl.read()) &&
                     (!ctx || (gNetAttached && gNetClient.ctx == ctx));
   IOLockUnlock(gNetLock);
-  const NetOffer result = netOffer(gTxQueue, open, false, retry, length, copy);
+  const NetOffer result = netOffer(gTxQueue, open, false, retry, length, copy, csumFlags);
   if (result == NetOffer::queued) wakeTx();
   if (result == NetOffer::retry) ++gTxStalls;
   IOLockUnlock(gTxLock);
@@ -4768,16 +4771,16 @@ static int offerFrame(void *ctx, uint32_t length, bool retry, Copy copy)
 extern "C" int sm8750_wifi_net_send(const uint8_t *frame, uint32_t length)
 {
   if (!frame) return EMSGSIZE;
-  return offerFrame(nullptr, length, false, [&](NetFrame &f) {
+  return offerFrame(nullptr, length, false, 0, [&](NetFrame &f) {
     netdetail::copy(f.bytes, frame, length);
     return true;
   });
 }
 
-extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t length, int can_retry)
+extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t length, int can_retry, uint32_t csum_flags)
 {
   if (!ctx || !packet) return EINVAL;
-  return offerFrame(ctx, length, can_retry != 0, [&](NetFrame &f) {
+  return offerFrame(ctx, length, can_retry != 0, csum_flags, [&](NetFrame &f) {
     return mbuf_copydata(packet, 0, length, f.bytes) == 0;
   });
 }
@@ -5129,8 +5132,9 @@ void level8Selection()
        "TLVs at 0, 140 and 264, the frame at %u)", kRxDescBytes);
 }
 
-// One received frame: EAPOL to the port, everything else to en0 (while its link is up).
-void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint64_t now)
+// One received frame: EAPOL to the port, everything else batched to en0 (while its link is up).
+template <class Batch>
+void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid, uint64_t now, Batch &batch)
 {
   stackMark();
   if (!gL8.firstRxAt) {
@@ -5139,6 +5143,8 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint64_
          kind == kDpRxEapol ? "EAPOL" : "Ethernet", (unsigned long long)(gL8.associatedAt ? now - gL8.associatedAt : 0));
   }
   if (kind == kDpRxEapol) {
+    // Flush queued Ethernet frames and release gNetCallLock before taking gPortLock or enqueueing to the 802.1X socket.
+    batch.flush();
     bool fromAp = true;
     for (unsigned i = 0; i < 6; ++i) fromAp = fromAp && frame[6 + i] == gSta.bssid[i];
     if (!fromAp) ++gL8.eapolNotFromAp;
@@ -5179,18 +5185,8 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint64_
     ++gL8.en0Dropped;
     return;
   }
-  IOLockLock(gNetCallLock);
-  IOLockLock(gNetLock);
-  const bool attached = gNetAttached;
-  const sm8750_wifi_net_client client = gNetClient;
-  IOLockUnlock(gNetLock);
-  if (attached && client.input) {
-    client.input(client.ctx, frame, length);
-    ++gL8.toEn0;
-  } else {
-    ++gL8.en0Dropped;
-  }
-  IOLockUnlock(gNetCallLock);
+  if (batch.deliver(frame, length, csumValid)) ++gL8.toEn0;
+  else ++gL8.en0Dropped;
 }
 
 // The association's state, as the join machine has it, into the data path, en0 and the port.
@@ -5244,7 +5240,7 @@ void level8Follow(uint64_t now)
     gL8.authorizedAt = now;
     gL8.disconnectGraceUntil = 0;
     gL8.disconnectGraceLogged = false;
-    netLinkSnapshot(SM8750_WIFI_8021X_STATE_AUTHORIZED, true, gDp.txReady);
+    netLinkSnapshot(SM8750_WIFI_8021X_STATE_AUTHORIZED, true, gDp.txReady, phyMetrics(gSta.phy, gSta.choice.net).rateMbps);
     netTellLink(true);
     gL8.lastState = SM8750_WIFI_8021X_STATE_AUTHORIZED;
     portSendLink(SM8750_WIFI_8021X_STATE_AUTHORIZED);
@@ -5420,34 +5416,35 @@ void level8Requests(uint64_t now)
 // The frames waiting to go out: EAPOL ones once associated, the rest once the port is open.
 bool level8Transmit()
 {
-  // One slice can fill the hardware TX buffer pool (WifiDp.h kDpTxBuffers). Re-enter the
-  // worker loop between slices so WBM completions, RX and WMI control get a turn.
-  const TxSlice slice = netDrain(kDpTxBuffers, [] {
-    IOLockLock(gTxLock);
-    const NetFrame *f = netQueuePeek(gTxQueue);
-    TxStep step = TxStep::empty;
-    if (f) {
-      step = TxStep::advanced;
-      if (f->eapol && !gDp.txReady && gL8.live && (gArgs.l8 & kL8Tx)) step = TxStep::blocked;
-      else if (!gDp.txReady || (!f->eapol && !gSta.authorized)) netQueuePop(gTxQueue, false);
-      else {
-        const uint32_t noBuffer = gDp.st.txNoBuffer, ringFull = gDp.st.txRingFull;
-        if (dpSend(gDp, gChipIo, f->bytes, f->length)) netQueuePop(gTxQueue, true);
-        else {
-          gNoBuffer += gDp.st.txNoBuffer - noBuffer;
-          gRingFull += gDp.st.txRingFull - ringFull;
-          step = TxStep::blocked;
-        }
-      }
-    }
-    IOLockUnlock(gTxLock);
-    return step;
-  });
+  // Reap completed TX cookies before taking gTxLock so PCIe MMIO never runs under gTxLock.
+  if (gDp.freeTx == kDpTxBuffers) dpReapTx(gDp, gChipIo);
+  // Stage frames into the TCL ring in memory under one gTxLock hold, then ring the doorbell once outside gTxLock.
+  // One slice can fill up to kDpTxBuffers; re-enter the worker loop between slices so RX and WMI control get a turn.
+  bool staged = false;
   IOLockLock(gTxLock);
+  const TxSlice slice = netDrain(kDpTxBuffers, [&] {
+    const NetFrame *f = netQueuePeek(gTxQueue);
+    if (!f) return TxStep::empty;
+    if (f->eapol && !gDp.txReady && gL8.live && (gArgs.l8 & kL8Tx)) return TxStep::blocked;
+    if (!gDp.txReady || (!f->eapol && !gSta.authorized)) {
+      netQueuePop(gTxQueue, false);
+      return TxStep::advanced;
+    }
+    const uint32_t noBuffer = gDp.st.txNoBuffer, ringFull = gDp.st.txRingFull;
+    if (dpStageTx(gDp, f->bytes, f->length, f->csumFlags)) {
+      staged = true;
+      netQueuePop(gTxQueue, true);
+      return TxStep::advanced;
+    }
+    gNoBuffer += gDp.st.txNoBuffer - noBuffer;
+    gRingFull += gDp.st.txRingFull - ringFull;
+    return TxStep::blocked;
+  });
   if (slice == TxSlice::budget && netQueueCount(gTxQueue)) ++gTxBudget;
   const bool resume = netQueueResume(gTxQueue);
   if (resume) ++gTxResumes;
   IOLockUnlock(gTxLock);
+  if (staged) dpFlushTx(gDp, gChipIo);
   if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
   return slice == TxSlice::blocked;
 }
@@ -5477,7 +5474,34 @@ bool level8Turn(uint64_t now)
   stackMark();
   level8Selection();
   level8Follow(now);   // the association's answer of this turn first: message 1 may be in the same turn's frames
-  dpPoll(gDp, gChipIo, [&](uint32_t kind, const uint8_t *frame, uint32_t length) { level8Deliver(kind, frame, length, now); });
+  {
+    bool attached = false;
+    sm8750_wifi_net_client client = {};
+    NetRxBatch batch(
+        [&] {
+          if (!gNetCallLock) return false;
+          IOLockLock(gNetCallLock);
+          IOLockLock(gNetLock);
+          attached = gNetAttached;
+          client = gNetClient;
+          IOLockUnlock(gNetLock);
+          return true;
+        },
+        [&](const uint8_t *frame, uint32_t length, uint32_t csumValid) {
+          if (!attached || !client.input) return false;
+          client.input(client.ctx, frame, length, csumValid);
+          return true;
+        },
+        [&](bool hadFrames) {
+          if (hadFrames && attached && client.flush) client.flush(client.ctx);
+          attached = false;
+          client = sm8750_wifi_net_client{};
+          IOLockUnlock(gNetCallLock);
+        });
+    dpPoll(gDp, gChipIo, [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
+      level8Deliver(kind, frame, length, csumValid, now, batch);
+    });
+  }
   level8Follow(now);
   level8Requests(now);
   const bool blocked = level8Transmit();

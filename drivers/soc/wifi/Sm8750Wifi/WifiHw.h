@@ -1071,6 +1071,9 @@ constexpr uint32_t kDpBankStation = kDpBankEncapEthernet | kDpBankIndexLookup | 
 constexpr uint32_t kDpRbmSw0 = 5, kDpRbmSw1 = 6, kDpRbmIdleDescDev0 = 1;
 constexpr uint32_t kDpTclBankShift = 2, kDpTclCmdNumShift = 16, kDpTclVdevShift = 24, kDpTclTidShift = 4, kDpTclPmacShift = 9;
 constexpr uint32_t kDpTclTidOverwrite = 1u << 0, kDpTclToFw = 1u << 21, kDpTclCacheSetShift = 20;
+// TCL data command info2 checksum insertion enables (ath12k/wifi7/hal_desc.h:1097-1101, dp_tx.c:245-249).
+constexpr uint32_t kDpTclCksumIp4 = 1u << 16, kDpTclCksumUdp4 = 1u << 17, kDpTclCksumUdp6 = 1u << 18,
+                   kDpTclCksumTcp4 = 1u << 19, kDpTclCksumTcp6 = 1u << 20;
 constexpr uint32_t kDpTclMetaVdevType = 1, kDpTclMetaVdevShift = 3, kDpTclMetaPdevShift = 11;
 // A WBM release entry (8 words, no cookie conversion): the buffer address info (the cookie in 31:12 of word 1, the manager in
 // 11:8), info0 the release source (2:0: 0 TQM, 1 receive DMA, 2 REO, 3 firmware, 4 software), the descriptor type (8:6), the
@@ -1106,6 +1109,12 @@ constexpr uint32_t kRxDescBytes = 392, kRxDescInfo5 = 46, kRxDescInfo10 = 76, kR
 constexpr uint32_t kRxDescMsduEndTag = 0, kRxDescMpduStartTag = 140, kRxDescPktHdr = 264;
 constexpr uint32_t kRxDescL3PadShift = 10, kRxDescL3PadMask = 0x3, kRxDescFirstMsdu = 1u << 12, kRxDescLastMsdu = 1u << 13;
 constexpr uint32_t kRxDescMsduLenMask = 0x3fff, kRxDescDecapShift = 8, kRxDescDecapMask = 0x3;
+// QCC2072 msdu_end info11/info13 checksum classification and failure bits (ath12k/wifi7/hal_rx_desc.h:731-741,771-772,
+// hal_qcc2072.c:349-359).
+constexpr uint32_t kRxDescIpv4 = 1u << 10, kRxDescIpv6 = 1u << 11, kRxDescTcp = 1u << 12, kRxDescUdp = 1u << 13,
+                   kRxDescIpFrag = 1u << 14, kRxDescIpFixedHdrValid = 1u << 19, kRxDescIpExtnHdrValid = 1u << 20,
+                   kRxDescTcpUdpHdrValid = 1u << 21;
+constexpr uint32_t kRxDescTcpUdpCksumFail = 1u << 18, kRxDescIpCksumFail = 1u << 19;
 constexpr uint32_t kRxDescMcbc = 1u << 2, kRxDescNullData = 1u << 7;
 constexpr uint32_t kRxDescErrors = (1u << 31) | (1u << 29) | (1u << 28) | (1u << 27) | (1u << 17) | (1u << 16) | (1u << 12);
 constexpr uint32_t kRxDescMsduDone = 1u << 31, kRxDescTidShift = 15, kRxDescTidMask = 0xf;
