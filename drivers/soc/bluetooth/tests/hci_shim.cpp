@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <vector>
 
 namespace {
@@ -622,6 +623,83 @@ static void testLeEventMaskAndLinkReadySynthesis()
   assert(streamOut[7] == 0x04u && streamOut[11] == 0x01u && streamOut[12] == 0xfcu);
 }
 
+static void testPlacementNewAndPassiveBle50()
+{
+  // Poison raw storage with 0xa5 before placement ::new to verify value-initialization clears
+  // every member (including cumulative counters untouched by resetController()) without relying
+  // on pre-zeroed memory, then verify passive BLE 5.0 0x3e/0x07 (DLE-only) and 0x3e/0x0c (2M PHY).
+  alignas(ErhaiBtHciShim) uint8_t storage[sizeof(ErhaiBtHciShim)];
+  std::memset(storage, 0xa5, sizeof(storage));
+  ErhaiBtHciShim *shim = ::new (static_cast<void *>(storage)) ErhaiBtHciShim();
+
+  assert(!shim->txPending() && shim->rxAvailable() == 0u);
+  assert(shim->rxFramer.pos == 0u && shim->rxFramer.total == 0u);
+  assert(!shim->sawLeMaskThisFrame && !shim->hasRandomAddress && !shim->hasLeFeatures);
+  assert(shim->scoMtu == 0u && shim->advSetRandomMask == 0u && shim->leHandleCount == 0u);
+  assert(shim->leMaskCount == 0u && shim->leMaskPatched == 0u && shim->vscCount == 0u && shim->leAclPbFixed == 0u);
+  shim->resetController();
+
+  const uint8_t wcnLeFeatEv[15] = {
+      0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00,
+      0x3f, 0x01, 0x00, 0x00, 0x00, 0x65, 0x00, 0x00,
+  };
+  shim->forwardRealRx(wcnLeFeatEv, sizeof(wcnLeFeatEv), [](const uint8_t *, size_t n) { return n; });
+
+  // Passive BLE 5.0 peer with DLE=1, 2M PHY=0 (e.g. BLE HID keyboard): emits only 0x3e/0x07 (14 B).
+  const uint8_t enhConn02[] = {
+      0x04, 0x3e, 0x1f, 0x0a, 0x00, 0x02, 0x00, 0x00,
+      0x00, 1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0c, 0x00, 0x00, 0x00, 0x24, 0x00, 0x00,
+  };
+  const uint8_t remFeat02[] = {
+      0x04, 0x3e, 0x0c, 0x04, 0x00, 0x02, 0x00,
+      0x7d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  };
+  const std::vector<uint8_t> expDle02 = {
+      0x04, 0x3e, 0x0b, 0x07, 0x02, 0x00, 0x1b, 0x00, 0x48, 0x01, 0x1b, 0x00, 0x48, 0x01,
+  };
+  std::vector<uint8_t> out;
+  auto pushOut = [&](const uint8_t *p, size_t n) {
+    out.insert(out.end(), p, p + n);
+    return n;
+  };
+  shim->forwardRealRx(enhConn02, sizeof(enhConn02), pushOut);
+  assert(shim->isLeHandle(0x0002u));
+  out.clear();
+  assert(shim->forwardRealRx(remFeat02, sizeof(remFeat02), pushOut) == sizeof(remFeat02));
+  assert(shim->rxAvailable() == expDle02.size());
+  shim->drainRx(pushOut);
+  assert(out.size() == sizeof(remFeat02) + expDle02.size());
+  assert(std::vector<uint8_t>(out.begin() + sizeof(remFeat02), out.end()) == expDle02);
+
+  // Passive BLE 5.0 peer with DLE=1 and 2M PHY=1: emits both 0x3e/0x07 (14 B) and 0x3e/0x0c (9 B).
+  const uint8_t enhConn03[] = {
+      0x04, 0x3e, 0x1f, 0x0a, 0x00, 0x03, 0x00, 0x00,
+      0x00, 2, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0c, 0x00, 0x00, 0x00, 0x24, 0x00, 0x00,
+  };
+  const uint8_t remFeat03[] = {
+      0x04, 0x3e, 0x0c, 0x04, 0x00, 0x03, 0x00,
+      0x7d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  };
+  const std::vector<uint8_t> expDle03 = {
+      0x04, 0x3e, 0x0b, 0x07, 0x03, 0x00, 0x1b, 0x00, 0x48, 0x01, 0x1b, 0x00, 0x48, 0x01,
+  };
+  const std::vector<uint8_t> expPhy03 = {
+      0x04, 0x3e, 0x06, 0x0c, 0x00, 0x03, 0x00, 0x01, 0x01,
+  };
+  shim->forwardRealRx(enhConn03, sizeof(enhConn03), pushOut);
+  assert(shim->isLeHandle(0x0003u));
+  out.clear();
+  assert(shim->forwardRealRx(remFeat03, sizeof(remFeat03), pushOut) == sizeof(remFeat03));
+  assert(shim->rxAvailable() == expDle03.size() + expPhy03.size());
+  shim->drainRx(pushOut);
+  assert(out.size() == sizeof(remFeat03) + expDle03.size() + expPhy03.size());
+  assert(std::vector<uint8_t>(out.begin() + sizeof(remFeat03),
+                              out.begin() + sizeof(remFeat03) + expDle03.size()) == expDle03);
+  assert(std::vector<uint8_t>(out.begin() + sizeof(remFeat03) + expDle03.size(), out.end()) == expPhy03);
+
+  shim->~ErhaiBtHciShim();
+}
+
 }  // namespace
 
 int main()
@@ -632,6 +710,7 @@ int main()
   testHfpScoVscRoutingAndFraming();
   testLeAclPacketBoundarySanitization();
   testLeEventMaskAndLinkReadySynthesis();
+  testPlacementNewAndPassiveBle50();
   std::puts("hci_shim: Broadcom VSCs, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
   return 0;
 }

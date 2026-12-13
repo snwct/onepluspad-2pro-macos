@@ -60,7 +60,6 @@ struct ErhaiBtHciShim {
     bool stopAfterFrame = false;
   } rxFramer;
 
-  bool enableLeReadyEvents = true;
   bool sawLeMaskThisFrame = false;
   bool hasRandomAddress = false;
   bool hasLeFeatures = false;
@@ -218,7 +217,7 @@ struct ErhaiBtHciShim {
       if (!hasLeFeatures || (leFeatures[5] & 0x18u) == 0u) {
         params[5] = uint8_t(params[5] & ~0x01u);
       }
-      if (enableLeReadyEvents && (params[0] & 0x01u)) {
+      if ((params[0] & 0x01u) != 0u) {
         if (!hasLeFeatures || (leFeatures[0] & 0x20u) != 0u) params[0] = uint8_t(params[0] | 0x40u);
         if (!hasLeFeatures || (leFeatures[1] & 0x09u) != 0u) params[1] = uint8_t(params[1] | 0x08u);
       }
@@ -250,7 +249,7 @@ struct ErhaiBtHciShim {
 
   void onLeRemoteFeatures(const uint8_t *m)
   {
-    if (!enableLeReadyEvents || m[1] != 0x00u) return;
+    if (m[1] != 0x00u) return;
     const uint16_t handle = uint16_t(m[2]) | (uint16_t(m[3] & 0x0fu) << 8);
     const int idx = findLeHandle(handle);
     if (idx < 0) return;

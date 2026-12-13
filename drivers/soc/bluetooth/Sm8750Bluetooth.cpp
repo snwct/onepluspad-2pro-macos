@@ -21,6 +21,12 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
+#if __has_include(<new>)
+#include <new>
+#else
+// The kernel has no <new>: XNU's own forward declaration (libkern/c++/safe_allocation.h).
+void *operator new(size_t, void *) noexcept;
+#endif
 #include <PianoPowerContract.h>
 #define PIANO_WCN_RAILS_KERNEL
 #include <PianoWcnRails.h>
@@ -898,11 +904,12 @@ bool Sm8750Bluetooth::start(IOService *provider)
     return true;
   }
   {
-    fShim = static_cast<ErhaiBtHciShim *>(IOMallocZeroData(sizeof(ErhaiBtHciShim)));
-    if (!fShim) {
+    void *shimMem = IOMallocZeroData(sizeof(ErhaiBtHciShim));
+    if (!shimMem) {
       stage(-1, "no HCI shim buffer");
       return true;
     }
+    fShim = ::new (shimMem) ErhaiBtHciShim();
     fShim->resetController();
     if (!publishRadio()) {
       stage(-500, "bt-path1: no valid address or bluetooth service; the H4 endpoint stays absent");
@@ -935,6 +942,7 @@ void Sm8750Bluetooth::stop(IOService *provider)
   fUartIrq.destroy();
   if (fTransport) qbt_transport_unregister_sysctls();
   if (fShim) {
+    fShim->~ErhaiBtHciShim();
     IOFreeData(fShim, sizeof(ErhaiBtHciShim));
     fShim = nullptr;
   }

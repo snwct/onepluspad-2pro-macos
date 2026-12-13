@@ -5,7 +5,7 @@
 //               window; the SMMU stream scan), the decoders (RCG and DFS rates, FIFO geometry, serial clock), the clock plan for
 //               115200 and 3.2 Mbit/s on both QUP generations, the UART set-up plan, FIFO word packing and the RX status decode
 //   HciH4.h     the encoder and the byte-stream decoder (split packets, IBS bytes between packets, resynchronisation, oversized);
-//               the LE event mask patcher (bluetoothd's own command order, split at every offset, look-alike ACL payload, switch)
+//               the LE event mask patcher (bluetoothd's own command order, split at every offset, look-alike ACL payload)
 //   QcaCodec.h  the commands' bytes, the reply parsers, the file names, the NVM tag patcher and its bounds, the download plan, and
 //               the whole set-up sequence against a simulated controller, with faults (no answer at the new speed, a missing board
 //               NVM, no NVM at all, a hardware error during the download, a failing reset, a malformed version, a stop request)
@@ -305,41 +305,35 @@ static void testLeMask()
 {
   const std::vector<uint8_t> in = leMaskStream();
   // LE event mask normalization inside ErhaiBtHciShim: 0x101f -> 0x185f when bit 0 set, 0x61a7b/0x1002 untouched.
-  for (bool en : {false, true}) {
-    ErhaiBtHciShim shim;
-    shim.resetController();
-    shim.enableLeReadyEvents = en;
-    size_t off = 0;
-    std::vector<uint64_t> froms, tos;
-    while (off < in.size() || shim.txPending()) {
-      const int act = shim.pullFrame([&](uint8_t *dst, size_t max) -> size_t {
-        const size_t rem = in.size() - off;
-        const size_t n = rem < 1 ? rem : 1;
-        const size_t take = n < max ? n : max;
-        if (take) {
-          dst[0] = in[off++];
-        }
-        return take;
-      });
-      if (!act) {
-        if (off >= in.size()) break;
-        continue;
+  ErhaiBtHciShim shim;
+  shim.resetController();
+  size_t off = 0;
+  std::vector<uint64_t> froms, tos;
+  while (off < in.size() || shim.txPending()) {
+    const int act = shim.pullFrame([&](uint8_t *dst, size_t max) -> size_t {
+      const size_t rem = in.size() - off;
+      const size_t n = rem < 1 ? rem : 1;
+      const size_t take = n < max ? n : max;
+      if (take) {
+        dst[0] = in[off++];
       }
-      if (act == 1) {
-        if (shim.sawLeMaskThisFrame) {
-          froms.push_back(shim.lastLeMaskFrom);
-          tos.push_back(shim.lastLeMaskTo);
-        }
-        shim.consumeForwarded();
-      }
+      return take;
+    });
+    if (!act) {
+      if (off >= in.size()) break;
+      continue;
     }
-    CHECK(shim.leMaskCount == 4);
-    if (!en) {
-      CHECK(shim.leMaskPatched == 0 && froms[0] == 0x101f && tos[0] == 0x101f && tos[1] == 0x061a7b);
-    } else {
-      CHECK(shim.leMaskPatched == 2 && tos[0] == 0x185f && tos[1] == 0x061a7b && tos[2] == 0x1002 && tos[3] == 0x185f);
+    if (act == 1) {
+      if (shim.sawLeMaskThisFrame) {
+        froms.push_back(shim.lastLeMaskFrom);
+        tos.push_back(shim.lastLeMaskTo);
+      }
+      shim.consumeForwarded();
     }
   }
+  CHECK(shim.leMaskCount == 4);
+  CHECK(shim.leMaskPatched == 2 && froms[0] == 0x101f && tos[0] == 0x185f);
+  CHECK(tos[1] == 0x061a7b && tos[2] == 0x1002 && tos[3] == 0x185f);
 }
 
 // ------------------------------------------------------------------------------------------------------------ QCA codec

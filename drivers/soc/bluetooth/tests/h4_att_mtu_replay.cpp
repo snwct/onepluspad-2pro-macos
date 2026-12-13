@@ -622,15 +622,18 @@ static void testLeLinkInterleavedSyntheticBoundary()
     assert(frames.size() == 3u && frames[0] == bigAcl && frames[1].size() == 13u && frames[2] == rsp185);
   }
 
-  // 5b. Full LE link-up + ATT MTU negotiation with interleaved VSCs, look-alike ACLs, and short TTY RX FIFO (17 B).
+  // 5b. Full LE link-up + ATT MTU negotiation with interleaved VSCs, look-alike ACLs, synthetic 0x3e/0x07, and short TTY RX FIFO (17 B).
   {
     PumpRxHarness h;
     h.shim.resetController();
-    h.shim.enableLeReadyEvents = false;  // Isolate interleaved VSC framing from synthetic LE-ready events tested in hci_shim.cpp.
     h.ttyCap = 17u;
 
     std::vector<std::vector<uint8_t>> realSeq = {
         leConn, leFeat, leDle, lePhy, nocp, rsp185, nocp, rsp293,
+    };
+    const std::vector<uint8_t> synthDleEv = {
+        0x04u, 0x3eu, 0x0bu, 0x07u, 0x40u, 0x00u,
+        0x1bu, 0x00u, 0x48u, 0x01u, 0x1bu, 0x00u, 0x48u, 0x01u,
     };
     std::vector<uint8_t> rawWire;
     for (const auto &f : realSeq) rawWire.insert(rawWire.end(), f.begin(), f.end());
@@ -660,20 +663,24 @@ static void testLeLinkInterleavedSyntheticBoundary()
     }
     assert(vscSent == 3u && h.shim.rxFramer.pos == 0u);
     const auto decoded = parseH4RxFrames(hostRx);
-    assert(decoded.size() == realSeq.size() + 3u);
+    assert(decoded.size() == realSeq.size() + 4u);
 
-    // Every real frame must appear in exact original order and byte-for-byte intact; every synthetic reply must be intact.
-    size_t realIdx = 0, synthIdx = 0;
+    // Every real frame must appear in exact original order and byte-for-byte intact; synthetic VSC replies
+    // and the synthetic 0x3e/0x07 emitted right after leFeat must each arrive intact at frame boundaries.
+    size_t realIdx = 0, synthVsc = 0, synthDle = 0;
     for (const auto &f : decoded) {
       if (f.size() == 8u && f[0] == 0x04u && f[1] == 0x0eu && f[4] == 0x5au && f[5] == 0x0cu) {
         assert(f[6] == 0x00u && f[7] == 0x00u);
-        ++synthIdx;
+        ++synthVsc;
+      } else if (f == synthDleEv) {
+        assert(realIdx == 2u);  // emitted after leConn + leFeat, before leDle
+        ++synthDle;
       } else {
         assert(realIdx < realSeq.size() && f == realSeq[realIdx]);
         ++realIdx;
       }
     }
-    assert(realIdx == realSeq.size() && synthIdx == 3u);
+    assert(realIdx == realSeq.size() && synthVsc == 3u && synthDle == 1u);
   }
 }
 
