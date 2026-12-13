@@ -446,6 +446,15 @@ void testScanAddMergesHe()
   assert(entry && entry->he.seen && entry->heOp.seen);
   assert((entry->he.phy[0] & kHePhyCap0Bw160) != 0);
   assert((entry->heOp.params >> 24) == 0x15u && entry->heOp.vht[2] == 0);
+
+  // If the same BSSID advertises a different non-hidden SSID without HE, stale HE elements must be cleared.
+  auto renamedNoHe = buildHeBeacon(false, true, false, false);
+  const size_t ssidOff = kDot11HeaderBytes + kDot11BeaconFixedBytes;
+  assert(renamedNoHe[ssidOff] == kDot11ElementSsid && renamedNoHe[ssidOff + 1] == 7);
+  std::memcpy(&renamedNoHe[ssidOff + 2], "renamed", 7);
+  entry = scanAdd(scan, makeRx(renamedNoHe, -46));
+  assert(entry && scan.count == 1 && entry->ssidLength == 7 && std::memcmp(entry->ssidRaw, "renamed", 7) == 0);
+  assert(!entry->he.seen && !entry->heOp.seen);
 }
 
 }  // namespace

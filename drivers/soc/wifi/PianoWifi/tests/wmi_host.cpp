@@ -2058,6 +2058,94 @@ static void testOffice()
   CHECK(scanAdd(full, strong.rx) && full.evicted == 2 && full.entries[7].bssid[4] == 3);
 }
 
+static void testScanAddRenameAndHidden()
+{
+  auto buildFrame = [](const std::vector<uint8_t> &ies, uint8_t subtype = kDot11SubtypeBeacon, uint8_t capLo = 0x11) {
+    std::vector<uint8_t> f(kDot11HeaderBytes + kDot11BeaconFixedBytes + ies.size(), 0);
+    f[0] = uint8_t(kDot11FcTypeManagement | subtype);
+    const uint8_t bssid[6] = {0x02, 0x44, 0x55, 0x66, 0x77, 0x88};
+    std::memcpy(f.data() + 10, bssid, 6);
+    std::memcpy(f.data() + 16, bssid, 6);
+    f[kDot11HeaderBytes + 8] = 100;
+    f[kDot11HeaderBytes + 10] = capLo;
+    std::memcpy(f.data() + kDot11HeaderBytes + kDot11BeaconFixedBytes, ies.data(), ies.size());
+    return f;
+  };
+  auto makeRx = [](const std::vector<uint8_t> &frame, int32_t rssi = -45) {
+    WmiMgmtRx rx;
+    rx.freq = 5180;
+    rx.channel = 36;
+    rx.signalDbm = rx.rssi = rssi;
+    rx.frame = frame.data();
+    rx.bytes = uint32_t(frame.size());
+    return rx;
+  };
+  // 1. Same BSSID renamed from WPA2+DTIM to Open clears stale SSID, security, RSN, and DTIM;
+  //    renaming again via Probe Response to WPA2 updates all fields and resets counters.
+  {
+    ScanListWith<4> list;
+    const std::vector<uint8_t> wpa2Ies = {
+        0, 6, 'O', 'l', 'd', 'N', 'e', 't',
+        3, 1, 36,
+        5, 4, 0, 3, 0, 0,   // TIM (DTIM period = 3)
+        48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0,
+    };
+    const auto fOld = buildFrame(wpa2Ies);
+    ScanEntry *e = scanAdd(list, makeRx(fOld, -40));
+    CHECK(e && list.count == 1 && e->ssidLength == 6 && std::memcmp(e->ssidRaw, "OldNet", 6) == 0);
+    CHECK(e->security.rsn && e->rsnElementLength > 0 && e->dtimPeriod == 3);
+
+    const std::vector<uint8_t> openIes = {0, 6, 'N', 'e', 'w', 'N', 'e', 't', 3, 1, 36};
+    const auto fNew = buildFrame(openIes, kDot11SubtypeBeacon, 0x01);
+    e = scanAdd(list, makeRx(fNew, -42));
+    CHECK(e && list.count == 1 && !e->hidden && e->ssidLength == 6 && std::memcmp(e->ssidRaw, "NewNet", 6) == 0);
+    CHECK(!e->security.rsn && !e->security.wpa1 && e->rsnElementLength == 0);
+    CHECK(e->dtimPeriod == 0 && e->beacons == 1 && e->probes == 0);
+
+    const std::vector<uint8_t> wpa2ProbeIes = {
+        0, 7, 'W', 'p', 'a', 'N', 'e', 't', '2',
+        3, 1, 36,
+        48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0,
+    };
+    const auto fProbe = buildFrame(wpa2ProbeIes, kDot11SubtypeProbeResponse, 0x11);
+    e = scanAdd(list, makeRx(fProbe, -38));
+    CHECK(e && list.count == 1 && e->ssidLength == 7 && std::memcmp(e->ssidRaw, "WpaNet2", 7) == 0);
+    CHECK(e->security.rsn && e->rsnElementLength > 0 && e->beacons == 0 && e->probes == 1);
+  }
+  // 2. Hidden beacons (empty or all-NUL) never clobber a learned SSID, and named probes keep hidden beacon DTIM.
+  {
+    ScanListWith<4> list;
+    const std::vector<uint8_t> hiddenBeaconIes = {0, 0, 3, 1, 36, 5, 4, 0, 2, 0, 0};
+    const auto fHiddenEmpty = buildFrame(hiddenBeaconIes);
+    ScanEntry *e = scanAdd(list, makeRx(fHiddenEmpty, -50));
+    CHECK(e && e->hidden && e->dtimPeriod == 2);
+
+    const std::vector<uint8_t> probeIes = {0, 8, 'M', 'y', 'H', 'i', 'd', 'd', 'e', 'n', 3, 1, 36};
+    const auto fProbe = buildFrame(probeIes, kDot11SubtypeProbeResponse);
+    e = scanAdd(list, makeRx(fProbe, -48));
+    CHECK(e && !e->hidden && e->ssidLength == 8 && std::memcmp(e->ssidRaw, "MyHidden", 8) == 0 && e->dtimPeriod == 2);
+
+    e = scanAdd(list, makeRx(fHiddenEmpty, -49));
+    CHECK(e && !e->hidden && e->ssidLength == 8 && std::memcmp(e->ssidRaw, "MyHidden", 8) == 0);
+    const std::vector<uint8_t> hiddenNulIes = {0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 3, 1, 36};
+    const auto fHiddenNul = buildFrame(hiddenNulIes);
+    e = scanAdd(list, makeRx(fHiddenNul, -47));
+    CHECK(e && !e->hidden && e->ssidLength == 8 && std::memcmp(e->ssidRaw, "MyHidden", 8) == 0);
+  }
+  // 3. Raw SSID byte comparison distinguishes non-ASCII UTF-8 SSIDs that both print as "???".
+  {
+    ScanListWith<4> list;
+    const std::vector<uint8_t> utf8A = {0, 3, 0xe4, 0xb8, 0xad, 3, 1, 36, 5, 4, 0, 4, 0, 0};
+    const std::vector<uint8_t> utf8B = {0, 3, 0xe6, 0x96, 0x87, 3, 1, 36};
+    const auto fA = buildFrame(utf8A);
+    const auto fB = buildFrame(utf8B);
+    ScanEntry *e = scanAdd(list, makeRx(fA, -45));
+    CHECK(e && e->ssidLength == 3 && e->ssidRaw[0] == 0xe4 && e->dtimPeriod == 4);
+    e = scanAdd(list, makeRx(fB, -45));
+    CHECK(e && list.count == 1 && e->ssidLength == 3 && e->ssidRaw[0] == 0xe6 && e->dtimPeriod == 0);
+  }
+}
+
 int main()
 {
   testCodec();
@@ -2071,6 +2159,7 @@ int main()
   testFaults();
   testExpire();
   testOffice();
+  testScanAddRenameAndHidden();
   testCountry();
   testScanCapacity();
   testBoardMac();

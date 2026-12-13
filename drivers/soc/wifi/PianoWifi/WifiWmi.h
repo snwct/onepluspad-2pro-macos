@@ -868,6 +868,19 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
     bool same = true;
     for (unsigned k = 0; k < 6; ++k) same = same && have.bssid[k] == found.bssid[k];
     if (!same) continue;
+    // If an access point reuses the same BSSID for a different non-hidden SSID,
+    // replace the entry wholesale so stale SSID, security, RSN, DTIM, and PHY
+    // elements cannot leak across the reconfigured BSS.
+    if (have.ssidLength && !have.hidden && found.ssidLength && !found.hidden) {
+      bool sameSsid = have.ssidLength == found.ssidLength;
+      for (unsigned k = 0; sameSsid && k < found.ssidLength; ++k) sameSsid = have.ssidRaw[k] == found.ssidRaw[k];
+      if (!sameSsid) {
+        have = found;
+        have.beacons = isProbe ? 0 : 1;
+        have.probes = isProbe ? 1 : 0;
+        return &have;
+      }
+    }
     // T-18 (office, many access points of one network): the signal is this round's strongest, not the best ever heard: a
     // far access point heard strong an hour ago must not win the rejoin over the one next to the tablet now
     if (have.heardRound != list.round || found.rssi > have.rssi) have.rssi = found.rssi;
