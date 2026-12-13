@@ -825,6 +825,11 @@ paths = ["tests/image/test_persist_name.py", "image/erhai-persist.sh"]
 run = "python3 tests/image/test_persist_name.py"
 
 [[test]]
+name = "image-state-reporter"
+paths = ["tests/image/test_state_reporter.py", "image/bringup/erhai-state.sh"]
+run = "python3 tests/image/test_state_reporter.py"
+
+[[test]]
 name = "installer"
 paths = ["tests/installer/test_install.py", "tools/installer/", "tools/installer-pack", "tools/boot-hook.py", "boot/menu/", "boot/installer/device", "boards/erhai/board.toml"]
 run = "python3 tests/installer/test_install.py"

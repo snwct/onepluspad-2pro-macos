@@ -29,6 +29,12 @@ if (!$forever && open(my $ba, '-|', '/usr/sbin/sysctl', '-n', 'kern.bootargs')) 
     close $ba;
     $forever = 1 if defined $line && $line =~ /\berhai-watch-forever=1\b/;
 }
+my $boot_time = 0;
+if (open(my $bt, '-|', '/usr/sbin/sysctl', '-n', 'kern.boottime')) {
+    my $line = <$bt>;
+    close $bt;
+    $boot_time = $1 if defined $line && $line =~ /\bsec\s*=\s*(\d+)/;
+}
 if ($watch) {
     # Release rc.server only after its child has left the boot task's process group.
     pipe(my $reader, my $writer) or die "pipe: $!";
@@ -47,7 +53,7 @@ open(STDOUT, '>', '/dev/console') or die "console: $!";
 $| = 1;
 
 my @services = qw(WindowServer loginwindow Dock Finder SystemUIServer opendirectoryd fskitd logd cryptexd apsd);
-my (%read_file, %reported);
+my (%read_file, %incomplete, %reported);
 my $last_window_pid = 0;
 my $window_exits = 0;
 my $budget = 6144;
@@ -63,18 +69,42 @@ sub field {
 
 sub read_report {
     my ($path) = @_;
-    open(my $in, '<:raw', $path) or return;
+    open(my $in, '<:raw', $path) or return (0);
+    my $first = <$in>;
+    return (0) unless defined $first;
+    my $header = eval { $json->decode($first) };
+    if (ref($header) eq 'HASH') {
+        if (exists $header->{threads}) {
+            return (1) unless ref($header->{threads}) eq 'ARRAY';
+            return (1, $header, $header);
+        }
+        # OSAnalytics submissionConfig.plist: bug_type 309 is a JSON crash report;
+        # other IPS types (such as 298 Jetsam) have no threads array.
+        return (1) if defined $header->{bug_type} && $header->{bug_type} ne '309';
+        return (1) if defined $header->{app_name} && $reported{$header->{app_name}};
+        local $/;
+        my $rest = <$in>;
+        if (!defined $rest || $rest !~ /\S/) {
+            return (defined $header->{bug_type} ? 0 : 1);
+        }
+        my $body = eval { $json->decode($rest) };
+        return (0) unless ref($body) eq 'HASH';
+        return (1) unless ref($body->{threads}) eq 'ARRAY';
+        return (1, $body, $header);
+    }
     local $/;
-    my $raw = <$in>;
-    my ($header, $used) = eval { $json->decode_prefix($raw) };
-    return unless ref($header) eq 'HASH';
-    # Modern IPS starts with one metadata object followed by the JSON body.
-    my $body = $header;
+    my $rest = <$in>;
+    my $raw = $first . (defined $rest ? $rest : '');
+    my ($head, $used) = eval { $json->decode_prefix($raw) };
+    return (0) unless ref($head) eq 'HASH';
+    my $body = $head;
     if (!exists $body->{threads}) {
+        return (1) if defined $head->{bug_type} && $head->{bug_type} ne '309';
         $body = eval { $json->decode(substr($raw, $used)) };
     }
-    return unless ref($body) eq 'HASH' && ref($body->{threads}) eq 'ARRAY';
-    return ($body, $header);
+    return (0) unless ref($body) eq 'HASH';
+    return (1) unless ref($body->{threads}) eq 'ARRAY';
+    return (1, $body, $head);
 }
 
 sub crash_summary {
@@ -107,10 +137,13 @@ sub crash_summary {
 }
 
 sub new_reports {
-    return if $budget <= 0;
+    if ($budget <= 0) {
+        %incomplete = ();
+        return 0;
+    }
     my @roots = grep { -d $_ } ('/Library/Logs/DiagnosticReports', '/private/var/db',
         '/private/var/mobile/Library/Logs/CrashReporter', glob('/Users/*/Library/Logs/DiagnosticReports'));
-    my @paths;
+    my (@paths, %modified, %stamp);
     {
         # Some protected directories are unreadable even to the system reporter.
         local $SIG{__WARN__} = sub {
@@ -118,17 +151,36 @@ sub new_reports {
         };
         find({no_chdir => 1, wanted => sub {
             my $p = $File::Find::name;
-            push @paths, $p if $p =~ /\.ips\z/i && !$read_file{$p} && !-l $p && -f $p;
+            return unless $p =~ /\.ips\z/i && !$read_file{$p} && !-l $p;
+            my @st = stat($p);
+            return unless @st && -f _;
+            if ($boot_time && $st[9] < $boot_time) {
+                $read_file{$p} = 1;
+                return;
+            }
+            $modified{$p} = $st[9];
+            $stamp{$p} = "$st[7]:$st[9]";
+            push @paths, $p;
         }}, @roots) if @roots;
     }
     # Print the first available WindowServer report even in a storm of unrelated crashes.
-    my %modified = map { $_ => ((stat($_))[9] // 0) } @paths;
     @paths = sort { ($b =~ m{/WindowServer[-_]}i) <=> ($a =~ m{/WindowServer[-_]}i)
                     || $modified{$a} <=> $modified{$b} || $a cmp $b } @paths;
+    my ($emitted, %next_incomplete) = (0);
     for my $path (@paths) {
-        my ($body, $header) = read_report($path);
-        next unless $body;       # ReportCrash may still be writing this file.
+        my ($complete, $body, $header) = read_report($path);
+        if (!$complete) {
+            # ReportCrash may still be writing this file; stop retrying if size and
+            # mtime are unchanged across a full poll interval.
+            if (defined $incomplete{$path} && $incomplete{$path} eq $stamp{$path}) {
+                $read_file{$path} = 1;
+            } else {
+                $next_incomplete{$path} = $stamp{$path};
+            }
+            next;
+        }
         $read_file{$path} = 1;
+        next unless $body;
         my $name = $body->{procName} // $header->{app_name} // $header->{name};
         next unless defined $name;
         next if $reported{$name}++;
@@ -139,8 +191,11 @@ sub new_reports {
             print $line;
             $available -= length($line);
             $budget -= length($line);
+            $emitted = 1;
         }
     }
+    %incomplete = %next_incomplete;
+    return $emitted;
 }
 
 sub window_exit_log {
@@ -206,21 +261,26 @@ while (1) {
     my $user = !defined($uid) ? 'unknown' : ($uid == 0 ? 'root' : (getpwuid($uid) // $uid));
     printf "ERHAI-STATE uptime_s=%d %s console_user=%s\n", clock_gettime(CLOCK_MONOTONIC),
         join(' ', map { "$_=" . ($running{$_} // 0) } @services), $user;
+    my $window_exited = 0;
     if ($watch && $sampled) {
         my $now = clock_gettime(CLOCK_MONOTONIC);
-        if ($last_window_pid && $last_window_pid != $window_pid && $window_exits < 3) {
-            ++$window_exits;
-            my $seconds = int($now - $last_sample) + 5;
-            window_exit_log($last_window_pid, $window_pid, $seconds > 20 ? $seconds : 20);
+        if ($last_window_pid && $last_window_pid != $window_pid) {
+            $window_exited = 1;
+            if ($window_exits < 3) {
+                ++$window_exits;
+                my $seconds = int($now - $last_sample) + 5;
+                window_exit_log($last_window_pid, $window_pid, $seconds > 20 ? $seconds : 20);
+            }
         }
         $last_window_pid = $window_pid;
         $last_sample = $now;
     }
-    new_reports();
+    my $reported_now = new_reports();
     last unless $watch;
-    if ($sampled && $running{WindowServer} && $running{Dock} && $running{Finder} && $running{SystemUIServer}) {
+    if ($sampled && $running{WindowServer} && $running{Dock} && $running{Finder} && $running{SystemUIServer}
+        && !$window_exited && !$reported_now && !%incomplete) {
         ++$healthy_passes;
-        if (!$forever && $healthy_passes >= 2 && $budget == 6144 && !$window_exits) {
+        if (!$forever && $healthy_passes >= 2) {
             print "ERHAI-STATE settled\n";
             last;
         }
