@@ -55,11 +55,15 @@ static void testVscAndRxFramerAcrossSessions()
 
   Fifo txIn;
   txIn.push({0x01, 0x03, 0x0c, 0x00});              // HCI_Reset -> forwarded
-  txIn.push({0x01, 0x79, 0xfc, 0x00});              // Broadcom verbose config -> 0x85
+  txIn.push({0x01, 0x79, 0xfc, 0x00});              // Broadcom verbose config -> 0xb8 (BCM_4388C2)
   txIn.push({0x01, 0x5a, 0x0c, 0x00});              // Read_Default_Erroneous_Data_Reporting -> 0x00 (disabled)
   txIn.push({0x01, 0x5b, 0x0c, 0x01, 0x01});        // Write_Default_Erroneous_Data_Reporting -> 0x00
-  txIn.push({0x01, 0x5a, 0xfc, 0x00});              // Broadcom extended config -> 0x85
+  txIn.push({0x01, 0x5a, 0xfc, 0x00});              // Broadcom extended config -> 0xb8 (BCM_4388C2)
   txIn.push({0x01, 0x01, 0xfc, 0x06, 1, 2, 3, 4, 5, 6});  // Broadcom Write_BD_ADDR -> 0x00
+  txIn.push({0x01, 0x1a, 0xfc, 0x06, 6, 5, 4, 3, 2, 1});  // SRS Write_BD_ADDR -> 0x00
+  txIn.push({0x01, 0xd0, 0xfd, 0x02, 0x01, 0x17});        // SRS ReadVerboseConfigVersionInfo -> 0x79b8 (0xb8/SRS_7932) rev 1
+  txIn.push({0x01, 0xd0, 0xfd, 0x04, 0x02, 0x99, 0xaa, 0xbb});  // Other SRS 0xfdd0 -> 0x01 echoing [sub1, sub2]
+  txIn.push({0x01, 0xd0, 0xfd, 0x01, 0x05});              // Short SRS 0xfdd0 (<2 B) -> 0x01
   txIn.push({0x01, 0x2e, 0xfc, 0x00});              // Broadcom Download_Minidriver -> 0x01 Unknown Command
   txIn.push({0x01, 0x01, 0x10, 0x00});              // Read_Local_Version_Information -> forwarded
 
@@ -70,14 +74,18 @@ static void testVscAndRxFramerAcrossSessions()
   assert(toCtrl.size() == 2);
   assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x03, 0x0c, 0x00}));
   assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x01, 0x10, 0x00}));
-  assert(shim.vscCount == 6);
+  assert(shim.vscCount == 10);
 
   const std::vector<uint8_t> expectedVsc = {
-      0x04, 0x0e, 0x0a, 0x01, 0x79, 0xfc, 0x00, 0x85, 0x01, 0x00, 0x01, 0x01, 0x00,
+      0x04, 0x0e, 0x0a, 0x01, 0x79, 0xfc, 0x00, 0xb8, 0x01, 0x00, 0x01, 0x01, 0x00,
       0x04, 0x0e, 0x05, 0x01, 0x5a, 0x0c, 0x00, 0x00,
       0x04, 0x0e, 0x04, 0x01, 0x5b, 0x0c, 0x00,
-      0x04, 0x0e, 0x0c, 0x01, 0x5a, 0xfc, 0x00, 0x85, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x04, 0x0e, 0x0c, 0x01, 0x5a, 0xfc, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x04, 0x0e, 0x04, 0x01, 0x01, 0xfc, 0x00,
+      0x04, 0x0e, 0x04, 0x01, 0x1a, 0xfc, 0x00,
+      0x04, 0x0e, 0x09, 0x01, 0xd0, 0xfd, 0x00, 0x01, 0x17, 0xb8, 0x79, 0x01,
+      0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x01, 0x02, 0x99,
+      0x04, 0x0e, 0x04, 0x01, 0xd0, 0xfd, 0x01,
       0x04, 0x0e, 0x04, 0x01, 0x2e, 0xfc, 0x01,
   };
   assert(toHost == expectedVsc);
@@ -157,6 +165,20 @@ static void testLeOwnAddressSanitization()
   txIn.push(extConn2043.data(), extConn2043.size());                              // 0x2043 oat[1] 1 -> 0
 
   // 0x2036 (hci_cp_le_set_ext_adv_params): own_addr_type is params[10]; tx_power (params[19]) must NOT be modified.
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toHost.empty());
+  assert(toCtrl.size() == 6);
+  assert(toCtrl[0][4 + 5] == 0x00);
+  assert(toCtrl[1][4 + 0] == 0x01 && toCtrl[1][4 + 1] == 0x01);
+  assert(toCtrl[2][4 + 0] == 0x02);
+  assert(toCtrl[3][4 + 5] == 0x00);
+  assert(toCtrl[4][4 + 12] == 0x02);
+  assert(toCtrl[5][4 + 1] == 0x00);
+  toCtrl.clear();
+
+  // Pre-set 0x2035 before set creation is cached locally with synthetic CC, then replayed after 0x2036 succeeds.
   txIn.push({0x01, 0x35, 0x20, 0x07, 0x02, 0xc1, 0x11, 0x22, 0x33, 0x44, 0xc5});
   std::vector<uint8_t> extAdvSet2 = {0x01, 0x36, 0x20, 0x19};
   extAdvSet2.resize(4 + 25, 0x00);
@@ -164,38 +186,67 @@ static void testLeOwnAddressSanitization()
   extAdvSet2[4 + 10] = 0x01;  // own_addr_type = random
   extAdvSet2[4 + 19] = 0x03;  // tx_power = +3 dBm (odd bit 0 must stay untouched!)
   txIn.push(extAdvSet2.data(), extAdvSet2.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x35, 0x20, 0x00}));
+  assert(toCtrl.size() == 1);
+  assert(toCtrl[0][4 + 10] == 0x01 && toCtrl[0][4 + 19] == 0x03);
+  toHost.clear();
+  toCtrl.clear();
+
+  // Complete 0x2036 and replayed 0x2035.
+  const uint8_t cc2036Ok[8] = {0x04, 0x0e, 0x05, 0x01, 0x36, 0x20, 0x00, 0x05};
+  const uint8_t cc2035Ok[7] = {0x04, 0x0e, 0x04, 0x02, 0x35, 0x20, 0x00};
+  assert(shim.forwardRealRx(cc2036Ok, sizeof(cc2036Ok), [](const uint8_t *, size_t n) { return n; }) == 8u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x35, 0x20, 0x07, 0x02, 0xc1, 0x11, 0x22, 0x33, 0x44, 0xc5}));
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2035Ok, sizeof(cc2035Ok), [&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  }) == 7u);
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x05, 0x02, 0x36, 0x20, 0x00, 0x05}));
+  toHost.clear();
 
   std::vector<uint8_t> extAdvSet1 = extAdvSet2;
   extAdvSet1[4 + 0] = 0x01;   // set 1 has no random address yet
   txIn.push(extAdvSet1.data(), extAdvSet1.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1);
+  assert(toCtrl[0][4 + 10] == 0x00 && toCtrl[0][4 + 19] == 0x03);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2036Ok, sizeof(cc2036Ok), [&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  }) == 8u);
+  assert(toHost.size() == 8u);
+  toHost.clear();
 
-  // Remove set 2 (0x203c): set 2 now strips params[10] 1 -> 0 while keeping params[19] == 0x03.
+  // Remove set 2 (0x203c) and confirm Command Complete status=0x00: set 2 now strips
+  // params[10] 1 -> 0 while keeping params[19] == 0x03.
   txIn.push({0x01, 0x3c, 0x20, 0x01, 0x02});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1);
+  toCtrl.clear();
+  const uint8_t cc203cOk[7] = {0x04, 0x0e, 0x04, 0x01, 0x3c, 0x20, 0x00};
+  assert(shim.forwardRealRx(cc203cOk, sizeof(cc203cOk), [](const uint8_t *, size_t n) { return n; }) == 7u);
   txIn.push(extAdvSet2.data(), extAdvSet2.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1);
+  assert(toCtrl[0][4 + 10] == 0x00 && toCtrl[0][4 + 19] == 0x03);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2036Ok, sizeof(cc2036Ok), [](const uint8_t *, size_t n) { return n; }) == 8u);
 
   // Global random address (0x2005) enables random oat; HCI_Reset (0x0c03) clears it.
   txIn.push({0x01, 0x05, 0x20, 0x06, 0xd0, 0x01, 0x02, 0x03, 0x04, 0xd5});
   txIn.push({0x01, 0x0b, 0x20, 0x07, 0x01, 0x10, 0x00, 0x10, 0x00, 0x01, 0x00});
   txIn.push({0x01, 0x03, 0x0c, 0x00});
   txIn.push({0x01, 0x0b, 0x20, 0x07, 0x01, 0x10, 0x00, 0x10, 0x00, 0x01, 0x00});
-
-  std::vector<std::vector<uint8_t>> toCtrl;
-  std::vector<uint8_t> toHost;
   drainAllTx(shim, txIn, toCtrl, toHost);
-
   assert(toHost.empty());
-  assert(toCtrl.size() == 15);
-  assert(toCtrl[0][4 + 5] == 0x00);
-  assert(toCtrl[1][4 + 0] == 0x01 && toCtrl[1][4 + 1] == 0x01);
-  assert(toCtrl[2][4 + 0] == 0x02);
+  assert(toCtrl.size() == 4);
+  assert(toCtrl[1][4 + 5] == 0x01);
   assert(toCtrl[3][4 + 5] == 0x00);
-  assert(toCtrl[4][4 + 12] == 0x02);
-  assert(toCtrl[5][4 + 1] == 0x00);
-  assert(toCtrl[7][4 + 10] == 0x01 && toCtrl[7][4 + 19] == 0x03);
-  assert(toCtrl[8][4 + 10] == 0x00 && toCtrl[8][4 + 19] == 0x03);
-  assert(toCtrl[10][4 + 10] == 0x00 && toCtrl[10][4 + 19] == 0x03);
-  assert(toCtrl[12][4 + 5] == 0x01);
-  assert(toCtrl[14][4 + 5] == 0x00);
 }
 
 static void testOversizedUnknownDropAndA2dpReassembly()
@@ -700,6 +751,512 @@ static void testPlacementNewAndPassiveBle50()
   shim->~ErhaiBtHciShim();
 }
 
+static void testSrsAtomicScanTranslation()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+
+  // Teach WCN7860 local LE features (including Extended Advertising bit 12 = feat[1] & 0x10).
+  const uint8_t wcnFeat[15] = {
+      0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00,
+      0xff, 0xf9, 0x01, 0xff, 0xbe, 0x65, 0x00, 0x00,
+  };
+  shim.forwardRealRx(wcnFeat, sizeof(wcnFeat), [](const uint8_t *, size_t n) { return n; });
+
+  // 1. 0x2001 LE_Set_Event_Mask with Advertising Report (bit 1) auto-enables Extended Adv Report (bit 12).
+  Fifo txIn;
+  txIn.push({0x01, 0x01, 0x20, 0x08, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00});
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0][4 + 1] & 0x10u) == 0x10u);  // bit 12 enabled for 0x3e/0x0d
+  assert((toCtrl[0][4 + 5] & 0x01u) == 0x00u);  // bit 40 stripped
+  toCtrl.clear();
+
+  // 2. Cold start SRS _SRS_LESetScanEnable (enable=1, fdup=1, passive=0, oat=1 [random, stripped since no rand addr],
+  //    fpol=0, interval=0x01e0 (300ms), window=0x0030 (30ms)), followed by a queued HCI_NOP (held until scan finishes).
+  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x01, 0x01, 0x00, 0x01, 0x00, 0xe0, 0x01, 0x30, 0x00});
+  txIn.push({0x01, 0x01, 0x10, 0x00});  // queued host command must wait while scanTrans != Idle
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  // Step 1: 0x2041 LE_Set_Extended_Scan_Parameters (oat stripped 1 -> 0, LE 1M PHY = 0x01)
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x41, 0x20, 0x08, 0x00, 0x00, 0x01, 0x00, 0xe0, 0x01, 0x30, 0x00}));
+  assert(shim.txPending());
+  toCtrl.clear();
+
+  // Feed an interleaved unrelated Command Complete (0x0c01), an Extended Adv Report (0x3e/0x0d),
+  // an ACL packet, AND the 0x2041 Command Complete — split 1 byte at a time with 1-byte deliver backpressure!
+  const std::vector<uint8_t> rxBurst = {
+      0x04, 0x0e, 0x04, 0x01, 0x01, 0x0c, 0x00,                          // unrelated CC (must pass through)
+      0x04, 0x3e, 0x05, 0x0d, 0x01, 0x13, 0x00, 0x00,                    // ExtAdvReport (must pass through)
+      0x02, 0x40, 0x20, 0x02, 0x00, 0xaa, 0xbb,                          // ACL RX (must pass through)
+      0x04, 0x0e, 0x04, 0x01, 0x41, 0x20, 0x00,                          // 0x2041 CC (must be suppressed!)
+  };
+  std::vector<uint8_t> rxOut;
+  size_t pos = 0;
+  while (pos < rxBurst.size()) {
+    const size_t took = shim.forwardRealRx(rxBurst.data() + pos, 1, [&](const uint8_t *p, size_t n) -> size_t {
+      if (n == 0) return 0;
+      rxOut.push_back(p[0]);
+      return 1;  // 1-byte short write stress test
+    });
+    pos += took;
+    // If flushScanHeld paused on short write, call again with remaining bytes
+    if (took == 0) {
+      (void)shim.forwardRealRx(rxBurst.data() + pos, rxBurst.size() - pos, [&](const uint8_t *p, size_t n) -> size_t {
+        if (n == 0) return 0;
+        rxOut.push_back(p[0]);
+        return 1;
+      });
+    }
+  }
+  assert(rxOut.size() == 7u + 8u + 7u);  // all 3 unrelated packets intact, 0x2041 CC suppressed
+  assert(std::memcmp(rxOut.data(), rxBurst.data(), rxOut.size()) == 0);
+  assert(shim.rxAvailable() == 0u);  // not done yet; 0x2042 staged
+
+  // Step 2: pullFrame emits staged 0x2042 (enable=1, fdup=1), STILL holding queued 0x1001!
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
+  toCtrl.clear();
+
+  // Feed 0x2042 Command Complete followed back-to-back by another ExtAdvReport
+  const uint8_t cc2042AndAdv[] = {
+      0x04, 0x0e, 0x04, 0x01, 0x42, 0x20, 0x00,
+      0x04, 0x3e, 0x03, 0x0d, 0x01, 0x55,
+  };
+  rxOut.clear();
+  const size_t c1 = shim.forwardRealRx(cc2042AndAdv, sizeof(cc2042AndAdv), [&](const uint8_t *p, size_t n) {
+    rxOut.insert(rxOut.end(), p, p + n);
+    return n;
+  });
+  assert(c1 == 7u);
+  assert(rxOut.empty());
+  assert(shim.leScanActive);
+  assert(shim.rxAvailable() == 9u);
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    rxOut.insert(rxOut.end(), p, p + n);
+    return n;
+  });
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x01}));
+  // Trailing ExtAdvReport passes cleanly afterward
+  rxOut.clear();
+  assert(shim.forwardRealRx(cc2042AndAdv + c1, sizeof(cc2042AndAdv) - c1, [&](const uint8_t *p, size_t n) {
+    rxOut.insert(rxOut.end(), p, p + n);
+    return n;
+  }) == 6u);
+  assert(rxOut.size() == 6u && rxOut[3] == 0x0du);
+
+  // Queued host 0x1001 now flows immediately!
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && (toCtrl[0] == std::vector<uint8_t>{0x01, 0x01, 0x10, 0x00}));
+  toCtrl.clear();
+
+  // 3. Dynamic reconfigure while leScanActive == true -> 3-step: 0x2042(0) -> 0x2041 -> 0x2042(1).
+  txIn.push({0x01, 0x05, 0x20, 0x06, 0x11, 0x22, 0x33, 0x44, 0x55, 0xc6});  // set random addr
+  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x60, 0x00, 0x30, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 2u);
+  assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
+  toCtrl.clear();
+
+  const uint8_t cc2042Ok[7] = {0x04, 0x0e, 0x04, 0x01, 0x42, 0x20, 0x00};
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x41, 0x20, 0x08, 0x01, 0x00, 0x01, 0x01, 0x60, 0x00, 0x30, 0x00}));
+  toCtrl.clear();
+
+  // Simulate 0x2041 error (0x12) -> immediately aborts and returns SRS reply with status 0x12.
+  const uint8_t cc2041Err[7] = {0x04, 0x0e, 0x04, 0x01, 0x41, 0x20, 0x12};
+  assert(shim.forwardRealRx(cc2041Err, sizeof(cc2041Err), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  rxOut.clear();
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    rxOut.insert(rxOut.end(), p, p + n);
+    return n;
+  });
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x12, 0x04, 0x01}));
+  assert(!shim.leScanActive && !shim.txPending());
+
+  // 4. Stop scan (enable=0) -> single 0x2042(0) -> SRS reply status 0x00.
+  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  rxOut.clear();
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    rxOut.insert(rxOut.end(), p, p + n);
+    return n;
+  });
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x01}));
+  assert(!shim.leScanActive && !shim.txPending());
+
+  // 5. SRS _SRS_LESetScanEnableWithParametersMultiCore (0xfdd0 sub 0x04 0x39, 38 B start + 32 B stop).
+  toCtrl.clear();
+  std::vector<uint8_t> mcStart(4 + 38, 0x00);
+  mcStart[0] = 0x01u; mcStart[1] = 0xd0u; mcStart[2] = 0xfdu; mcStart[3] = 38u;
+  mcStart[4 + 0] = 0x04u; mcStart[4 + 1] = 0x39u; mcStart[4 + 2] = 0x02u;
+  mcStart[4 + 9] = 0x01u;   // core 0 enabled
+  mcStart[4 + 13] = 0x02u;  // filter_dup = 2 (reset per period)
+  mcStart[4 + 16] = 0x01u;  // own_addr_type = 1 (random addr set above)
+  mcStart[4 + 17] = 0x00u;  // filter_policy = 0
+  mcStart[4 + 18] = 0x01u;  // scanning_phys = 1M
+  mcStart[4 + 20] = 0x01u;  // scan_type = active
+  mcStart[4 + 21] = 0xe0u; mcStart[4 + 22] = 0x01u;  // interval = 0x01e0 (300ms)
+  mcStart[4 + 23] = 0x30u; mcStart[4 + 24] = 0x00u;  // window = 0x0030 (30ms)
+  txIn.push(mcStart.data(), mcStart.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x41, 0x20, 0x08, 0x01, 0x00, 0x01, 0x01, 0xe0, 0x01, 0x30, 0x00}));
+  toCtrl.clear();
+
+  const uint8_t cc2041Ok[7] = {0x04, 0x0e, 0x04, 0x01, 0x41, 0x20, 0x00};
+  assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00}));
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  rxOut.clear();
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    rxOut.insert(rxOut.end(), p, p + n);
+    return n;
+  });
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x39}));
+  assert(shim.leScanActive && !shim.txPending());
+
+  // MultiCore stop (32 B, core0_en=0) -> single 0x2042(0) -> reply echoing 04 39.
+  std::vector<uint8_t> mcStop(4 + 32, 0x00);
+  mcStop[0] = 0x01u; mcStop[1] = 0xd0u; mcStop[2] = 0xfdu; mcStop[3] = 32u;
+  mcStop[4 + 0] = 0x04u; mcStop[4 + 1] = 0x39u; mcStop[4 + 2] = 0x02u;
+  txIn.push(mcStop.data(), mcStop.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  rxOut.clear();
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    rxOut.insert(rxOut.end(), p, p + n);
+    return n;
+  });
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x39}));
+  assert(!shim.leScanActive && !shim.txPending());
+}
+
+static void testExtAdvSetRandDeferredReplay()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+
+  // Exact Apple bluetoothd boot sequence: pre-program random addresses for handles 0, 7, 2, 5
+  // via 0x2035 BEFORE any 0x207f (v2) creates the advertising sets, then create handle 2 with
+  // 0x207f (27 B, own_addr_type=0x01), followed by queued 0x2037 and 0x2039.
+  Fifo txIn;
+  txIn.push({0x01, 0x35, 0x20, 0x07, 0x00, 0xc2, 0x11, 0x22, 0x33, 0x44, 0x01});
+  txIn.push({0x01, 0x35, 0x20, 0x07, 0x02, 0xc2, 0x11, 0x22, 0x33, 0x44, 0x02});
+  std::vector<uint8_t> v2Set2 = {0x01, 0x7f, 0x20, 0x1b};
+  v2Set2.resize(4 + 27, 0x00);
+  v2Set2[4 + 0] = 0x02;   // handle 2
+  v2Set2[4 + 10] = 0x01;  // own_addr_type = random
+  txIn.push(v2Set2.data(), v2Set2.size());
+  txIn.push({0x01, 0x39, 0x20, 0x06, 0x01, 0x01, 0x02, 0x00, 0x00, 0x00});  // queued 0x2039 must wait!
+
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  // Both 0x2035 pre-sets answered locally; only 0x207f forwarded; 0x2039 held while advRandTrans != Idle.
+  assert(toHost.size() == 14u);
+  assert(toCtrl.size() == 1u && toCtrl[0] == v2Set2);
+  assert(shim.txPending());
+  toHost.clear();
+  toCtrl.clear();
+
+  // Interleaved ExtAdvReport + 0x207f Command Complete (Selected_Tx_Power=0x04), 1 byte at a time
+  // with 1-byte backpressure.
+  const std::vector<uint8_t> rx1 = {
+      0x04, 0x3e, 0x04, 0x0d, 0x01, 0x13, 0x00,        // interleaved ExtAdvReport
+      0x04, 0x0e, 0x05, 0x01, 0x7f, 0x20, 0x00, 0x04,  // 0x207f CC (held!)
+  };
+  for (size_t pos = 0; pos < rx1.size();) {
+    const size_t took = shim.forwardRealRx(rx1.data() + pos, 1, [&](const uint8_t *p, size_t n) -> size_t {
+      if (!n) return 0;
+      toHost.push_back(p[0]);
+      return 1;
+    });
+    pos += took;
+    if (!took) {
+      (void)shim.forwardRealRx(rx1.data() + pos, rx1.size() - pos, [&](const uint8_t *p, size_t n) -> size_t {
+        if (!n) return 0;
+        toHost.push_back(p[0]);
+        return 1;
+      });
+    }
+  }
+  assert(toHost.size() == 7u && toHost[1] == 0x3eu);
+  assert(shim.hasReadyWork());  // synthetic 0x2035 is staged and MUST keep BT worker awake!
+  assert(shim.advRandReplayed == 1u);
+  toHost.clear();
+
+  // Next TX drain emits replayed 0x2035 for handle 2 (still holding queued 0x2039!).
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x35, 0x20, 0x07, 0x02, 0xc2, 0x11, 0x22, 0x33, 0x44, 0x02}));
+  toCtrl.clear();
+
+  // Controller completes 0x2035 (ncmd=3) -> shim releases original 0x207f reply with ncmd=3 and tx_power=0x04.
+  const uint8_t cc2035[7] = {0x04, 0x0e, 0x04, 0x03, 0x35, 0x20, 0x00};
+  assert(shim.forwardRealRx(cc2035, sizeof(cc2035), [&](const uint8_t *p, size_t n) -> size_t {
+    if (!n) return 0;
+    toHost.push_back(p[0]);
+    return 1;  // backpressure flushAdvRandHeld
+  }) == 7u);
+  assert(shim.hasReadyWork());
+  while (shim.hasReadyWork()) {
+    (void)shim.drainHeldRx([&](const uint8_t *p, size_t n) -> size_t {
+      if (!n) return 0;
+      toHost.push_back(p[0]);
+      return 1;
+    });
+  }
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x05, 0x03, 0x7f, 0x20, 0x00, 0x04}));
+  toHost.clear();
+
+  // Queued 0x2039 now flows cleanly, and subsequent 0x2035 rotation on created handle 2 forwards directly!
+  txIn.push({0x01, 0x35, 0x20, 0x07, 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x5f});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toHost.empty());
+  assert(toCtrl.size() == 2u);
+  assert(toCtrl[0][1] == 0x39u && toCtrl[0][2] == 0x20u);
+  assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x35, 0x20, 0x07, 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x5f}));
+  toCtrl.clear();
+
+  // Error path 1: 8-byte 0x207f error CC (status 0x12) -> no replay, error flushed directly to host.
+  std::vector<uint8_t> v2Set0 = v2Set2;
+  v2Set0[4 + 0] = 0x00;
+  txIn.push(v2Set0.data(), v2Set0.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  toCtrl.clear();
+  const uint8_t cc207fErr[8] = {0x04, 0x0e, 0x05, 0x01, 0x7f, 0x20, 0x12, 0x00};
+  assert(shim.forwardRealRx(cc207fErr, sizeof(cc207fErr), [&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  }) == 8u);
+  assert((toHost == std::vector<uint8_t>(cc207fErr, cc207fErr + 8)));
+  assert(shim.advRandReplayed == 1u);
+  assert(!shim.txPending());
+  toHost.clear();
+
+  // Error path 2: 7-byte Unknown HCI Command CC (plen=4, status=0x01) for 0x207f must not deadlock TX.
+  txIn.push(v2Set0.data(), v2Set0.size());
+  txIn.push({0x01, 0x03, 0x0c, 0x00});  // queued HCI_Reset must unblock after 7-byte error CC
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0] == v2Set0);
+  toCtrl.clear();
+  const uint8_t cc207fShortErr[7] = {0x04, 0x0e, 0x04, 0x01, 0x7f, 0x20, 0x01};
+  assert(shim.forwardRealRx(cc207fShortErr, sizeof(cc207fShortErr), [&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  }) == 7u);
+  assert((toHost == std::vector<uint8_t>(cc207fShortErr, cc207fShortErr + 7)));
+  assert(!shim.txPending());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && (toCtrl[0] == std::vector<uint8_t>{0x01, 0x03, 0x0c, 0x00}));
+  toCtrl.clear();
+  toHost.clear();
+
+  // Error path 3: failed replayed 0x2035 CC must propagate error status in 0x2036 CC and not set applied mask.
+  txIn.push({0x01, 0x35, 0x20, 0x07, 0x03, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66});
+  std::vector<uint8_t> v1Set3(4 + 25, 0x00);
+  v1Set3[0] = 0x01; v1Set3[1] = 0x36; v1Set3[2] = 0x20; v1Set3[3] = 25;
+  v1Set3[4 + 0] = 0x03; v1Set3[4 + 10] = 0x01;
+  txIn.push(v1Set3.data(), v1Set3.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0] == v1Set3);
+  toCtrl.clear();
+  toHost.clear();
+  const uint8_t cc2036Ok[8] = {0x04, 0x0e, 0x05, 0x01, 0x36, 0x20, 0x00, 0x02};
+  assert(shim.forwardRealRx(cc2036Ok, sizeof(cc2036Ok), [&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  }) == 8u);
+  assert(toHost.empty() && shim.hasTxWork());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x35u && toCtrl[0][4] == 0x03u);
+  toCtrl.clear();
+  const uint8_t cc2035Fail[7] = {0x04, 0x0e, 0x04, 0x02, 0x35, 0x20, 0x12};
+  assert(shim.forwardRealRx(cc2035Fail, sizeof(cc2035Fail), [&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  }) == 7u);
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x05, 0x02, 0x36, 0x20, 0x12, 0x02}));
+  assert((shim.advSetRandAppliedMask & (1u << 3)) == 0u);
+  toHost.clear();
+
+  // Failed 0x203c (0x0c Command Disallowed) keeps set 3 created; succeeded 0x203c clears it.
+  txIn.push({0x01, 0x3c, 0x20, 0x01, 0x03});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  toCtrl.clear();
+  const uint8_t cc203cFail[7] = {0x04, 0x0e, 0x04, 0x01, 0x3c, 0x20, 0x0c};
+  assert(shim.forwardRealRx(cc203cFail, sizeof(cc203cFail), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert((shim.advSetCreatedMask & (1u << 3)) != 0u);
+  txIn.push({0x01, 0x3c, 0x20, 0x01, 0x03});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  const uint8_t cc203cOk[7] = {0x04, 0x0e, 0x04, 0x01, 0x3c, 0x20, 0x00};
+  assert(shim.forwardRealRx(cc203cOk, sizeof(cc203cOk), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert((shim.advSetCreatedMask & (1u << 3)) == 0u);
+
+  // Spec-compliant 0x2036 with only 0x2005 (no prior 0x2035 for handle 4) must not trigger unsolicited replay.
+  txIn.push({0x01, 0x05, 0x20, 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xc0});
+  std::vector<uint8_t> v1Set4 = v1Set3;
+  v1Set4[4 + 0] = 0x04;
+  txIn.push(v1Set4.data(), v1Set4.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 2u);
+  toCtrl.clear();
+  const uint64_t replaysBefore = shim.advRandReplayed;
+  assert(shim.forwardRealRx(cc2036Ok, sizeof(cc2036Ok), [&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  }) == 8u);
+  assert(shim.advRandReplayed == replaysBefore);
+  assert(toHost.size() == 8u && !shim.txPending());
+  toHost.clear();
+
+  // resetSession() mid-hold must advance rxFramer so the remainder of the interrupted packet stays framed.
+  txIn.push(v1Set4.data(), v1Set4.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  // Feed first 4 bytes of an 8-byte CC into advRandHold, then close session (resetSession).
+  assert(shim.forwardRealRx(cc2036Ok, 4u, [](const uint8_t *, size_t n) { return n; }) == 4u);
+  shim.resetSession();
+  assert(shim.rxFramer.pos == 4u && shim.rxFramer.total == 8u);
+  // Remaining 4 bytes of interrupted CC + fresh valid 7-byte CC must stay framed cleanly.
+  uint8_t tailAndNext[11] = {
+      cc2036Ok[4], cc2036Ok[5], cc2036Ok[6], cc2036Ok[7],
+      0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00,
+  };
+  assert(shim.forwardRealRx(tailAndNext, sizeof(tailAndNext), [&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  }) == sizeof(tailAndNext));
+  assert(shim.rxFramer.pos == 0u);
+  toHost.clear();
+
+  // Command Status (0x04 0x0f) for awaited AdvRandTrans (0x2036) or ScanTrans (0x2041) must clear
+  // transaction state instead of wedging TX, and failed 0x2035 on a created set must not mutate masks.
+  std::vector<uint8_t> v1Set5 = v1Set3;
+  v1Set5[4 + 0] = 0x05;
+  txIn.push(v1Set5.data(), v1Set5.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && shim.txPending());
+  toCtrl.clear();
+  const uint8_t cs2036Err[7] = {0x04, 0x0f, 0x04, 0x01, 0x01, 0x36, 0x20};
+  assert(shim.forwardRealRx(cs2036Err, sizeof(cs2036Err), [&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  }) == sizeof(cs2036Err));
+  assert(!shim.txPending() && toHost.size() == sizeof(cs2036Err));
+  toHost.clear();
+
+  // Created set 5: failed 0x2035 must not set advSetRandomMask / advSetRandCachedMask / advSetRandAppliedMask.
+  txIn.push(v1Set5.data(), v1Set5.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2036Ok, sizeof(cc2036Ok), [](const uint8_t *, size_t n) { return n; }) == 8u);
+  assert((shim.advSetCreatedMask & (1u << 5)) != 0u);
+  txIn.push({0x01, 0x35, 0x20, 0x07, 0x05, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xc5});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  toCtrl.clear();
+  const uint8_t cc2035Err[7] = {0x04, 0x0e, 0x04, 0x01, 0x35, 0x20, 0x12};
+  assert(shim.forwardRealRx(cc2035Err, sizeof(cc2035Err), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert((shim.advSetRandomMask & (uint64_t(1) << 5)) == 0u);
+  assert((shim.advSetRandCachedMask & (1u << 5)) == 0u);
+  assert((shim.advSetRandAppliedMask & (1u << 5)) == 0u);
+
+  // Command Status (0x04 0x0f) for awaited ScanTrans (0x2041) must complete SRS scan with error status.
+  const uint8_t srsScan[15] = {0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x01, 0x01, 0x01, 0x00,
+                               0x00, 0x20, 0x00, 0x10, 0x00};
+  txIn.push(srsScan, sizeof(srsScan));
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x41u && toCtrl[0][2] == 0x20u);
+  toCtrl.clear();
+  const uint8_t cs2041Err[7] = {0x04, 0x0f, 0x04, 0x0c, 0x01, 0x41, 0x20};
+  assert(shim.forwardRealRx(cs2041Err, sizeof(cs2041Err), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert(!shim.txPending());
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  });
+  assert(toHost.size() == 9u && toHost[4] == 0xd0u && toHost[5] == 0xfdu && toHost[6] == 0x0cu);
+  toHost.clear();
+
+  // Pipelined 0x2035 / 0x203c on created sets (FIFO order) and Command Status (0x0f) rejection.
+  std::vector<uint8_t> v1Set6 = v1Set3;
+  v1Set6[4 + 0] = 0x06;
+  txIn.push(v1Set6.data(), v1Set6.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2036Ok, sizeof(cc2036Ok), [](const uint8_t *, size_t n) { return n; }) == 8u);
+  assert((shim.advSetCreatedMask & (1u << 5)) != 0u && (shim.advSetCreatedMask & (1u << 6)) != 0u);
+
+  // Pipeline two 0x2035 commands (set 5 then set 6); first succeeds, second fails with Command Status 0x0f.
+  txIn.push({0x01, 0x35, 0x20, 0x07, 0x05, 0xc2, 0x00, 0x00, 0x00, 0x05, 0x55});
+  txIn.push({0x01, 0x35, 0x20, 0x07, 0x06, 0xc2, 0x00, 0x00, 0x00, 0x06, 0x66});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 2u);
+  toCtrl.clear();
+  const uint8_t cc2035Ok2[7] = {0x04, 0x0e, 0x04, 0x02, 0x35, 0x20, 0x00};
+  const uint8_t cs2035Err[7] = {0x04, 0x0f, 0x04, 0x12, 0x02, 0x35, 0x20};
+  assert(shim.forwardRealRx(cc2035Ok2, sizeof(cc2035Ok2), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert(shim.forwardRealRx(cs2035Err, sizeof(cs2035Err), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert((shim.advSetRandAppliedMask & (1u << 5)) != 0u && shim.advSetRandAddr[5][5] == 0x55u);
+  assert((shim.advSetRandAppliedMask & (1u << 6)) == 0u && (shim.advSetRandCachedMask & (1u << 6)) == 0u);
+  assert(shim.pendingSetRandCount == 0u);
+
+  // Pipelined out-of-range 0x2035(h=20) + created 0x2035(h=5): h=20 pushes a sentinel slot without
+  // mutating advSetRandomMask, so its 0x42 CC pops only the sentinel and h=5 commits cleanly on status=0.
+  txIn.push({0x01, 0x35, 0x20, 0x07, 0x14, 0xc2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee});
+  txIn.push({0x01, 0x35, 0x20, 0x07, 0x05, 0xc2, 0x00, 0x00, 0x00, 0x05, 0x77});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 2u && shim.pendingSetRandCount == 2u);
+  assert((shim.advSetRandomMask & (uint64_t(1) << 20)) == 0u);
+  toCtrl.clear();
+  const uint8_t cc2035Unknown[7] = {0x04, 0x0e, 0x04, 0x01, 0x35, 0x20, 0x42};
+  assert(shim.forwardRealRx(cc2035Unknown, sizeof(cc2035Unknown), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert(shim.pendingSetRandCount == 1u && (shim.advSetRandomMask & (uint64_t(1) << 20)) == 0u);
+  assert(shim.forwardRealRx(cc2035Ok2, sizeof(cc2035Ok2), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert(shim.pendingSetRandCount == 0u && shim.advSetRandAddr[5][5] == 0x77u);
+  assert((shim.advSetRandAppliedMask & (1u << 5)) != 0u);
+
+  // Pipeline two 0x203c removals (set 5 then set 6); first fails via Command Status 0x0f, second succeeds via CC.
+  txIn.push({0x01, 0x3c, 0x20, 0x01, 0x05});
+  txIn.push({0x01, 0x3c, 0x20, 0x01, 0x06});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 2u);
+  toCtrl.clear();
+  const uint8_t cs203cErr[7] = {0x04, 0x0f, 0x04, 0x0c, 0x02, 0x3c, 0x20};
+  assert(shim.forwardRealRx(cs203cErr, sizeof(cs203cErr), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert(shim.forwardRealRx(cc203cOk, sizeof(cc203cOk), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert((shim.advSetCreatedMask & (1u << 5)) != 0u);
+  assert((shim.advSetCreatedMask & (1u << 6)) == 0u);
+  assert(shim.pendingRemoveCount == 0u);
+
+  // resetSession() preserves controller-side leScanActive (only HCI Reset 0x0c03 clears it).
+  shim.leScanActive = true;
+  shim.resetSession();
+  assert(shim.leScanActive);
+  txIn.push({0x01, 0x03, 0x0c, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(!shim.leScanActive);
+  toCtrl.clear();
+}
+
 }  // namespace
 
 int main()
@@ -711,6 +1268,8 @@ int main()
   testLeAclPacketBoundarySanitization();
   testLeEventMaskAndLinkReadySynthesis();
   testPlacementNewAndPassiveBle50();
-  std::puts("hci_shim: Broadcom VSCs, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
+  testSrsAtomicScanTranslation();
+  testExtAdvSetRandDeferredReplay();
+  std::puts("hci_shim: Broadcom VSCs, SRS atomic scan translation, deferred ExtAdv rand-addr replay, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
   return 0;
 }

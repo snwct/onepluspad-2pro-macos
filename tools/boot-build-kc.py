@@ -55,6 +55,8 @@ USERLAND_BOOT_PREFIXES = (
     "sm8750-wifi-",
     "sm8750-rotate",
     "sm8750-bt",
+    "bt_pcie_srs",
+    "bt-transport-override",
     "sm8750-usb-shell",
 )
 

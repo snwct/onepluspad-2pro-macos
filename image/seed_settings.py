@@ -18,6 +18,7 @@ SETUP = 'Library/Managed Preferences/com.apple.SetupAssistant.managed.plist'
 # The same relative path holds the system-wide and each account's global preferences.
 GLOBAL = 'Library/Preferences/.GlobalPreferences.plist'
 HITOOLBOX = 'Library/Preferences/com.apple.HIToolbox.plist'
+BT_DEBUG = 'Library/Preferences/com.apple.MobileBluetooth.debug.plist'
 TEMPLATE = 'Library/User Template'
 SKIP_PANES = (
     'Accessibility AdditionalPrivacySettings Appearance AppleID AppStore Biometric Diagnostics '
@@ -121,6 +122,14 @@ def files(settings, originals):
     yield updated('Library/Preferences/com.apple.SoftwareUpdate.plist', {
         'AutomaticCheckEnabled': False, 'AutomaticDownload': False, 'AutomaticallyInstallMacOSUpdates': False,
         'ConfigDataInstall': True, 'CriticalUpdateInstall': True})
+    # Disable Broadcom scan-enhancement VSCs (0xfe29) on WCN7860; bluetoothd reads
+    # ScanEnhancements.DisableScanEnhancements as an NSString ("TRUE" / "YES") while SRS atomic scan VSCs
+    # (0xfdd0 04 01 / 04 39) are translated to standard BT 5.0 Extended Scan (0x2041/0x2042) in ErhaiBtHciShim.
+    bt_debug = plistlib.loads(originals[BT_DEBUG]) if BT_DEBUG in originals else {}
+    scan_enh = dict(bt_debug.get('ScanEnhancements', {})) if isinstance(bt_debug.get('ScanEnhancements'), dict) else {}
+    scan_enh.setdefault('DisableScanEnhancements', 'TRUE')
+    bt_debug['ScanEnhancements'] = scan_enh
+    yield BT_DEBUG, plistlib.dumps(bt_debug, fmt=plistlib.FMT_BINARY), 0o644, 0, 0
     name = settings.get('user')
     if not name:
         if settings.get('auto_login') or settings.get('accessibility_keyboard'):
