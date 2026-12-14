@@ -396,14 +396,23 @@ class Session {
   }
 
   // ------------------------------------------------------------------------------------------------------------- MCLK
-  // The MCLK PLL (Rivian ELU): configured only when it is not running (CONFIG_CTL words, L 0x32, standby, RESET_N | BYPASSNL), then
-  // RESET_N, RUN, LOCK_DET within 1.5 ms, the outputs, OUTCTRL. A PLL found running is used only at L 0x32 (960 MHz).
+  // The MCLK PLL (Rivian ELU): matches Linux drivers/clk/qcom/cambistmclkcc-sm8750.c (cam_bist_mclk_cc_sm8750_regs_configure)
+  // and drivers/clk/qcom/clk-alpha-pll.c (clk_rivian_evo_pll_configure / alpha_pll_lucid_5lpe_enable). Configured only once
+  // when not already in standby with our 960 MHz config (never rewriting CONFIG_CTL or L_VAL while RESET_N is deasserted/high
+  // on standby reopen); a PLL found running is used only at L 0x32 (960 MHz).
   bool pllOn()
   {
     const uint64_t p = kMclkCc + kMclkPll;
     const uint32_t mode = ops.rd(p), opmode = ops.rd(p + 4);
     if (pllRunning(mode, opmode)) return ops.rd(p + kPllRivianL) == 0x32;
-    if (!(mode & kPllLockDet)) {
+    const bool configured = (mode & 6u) == 6u && !(mode & kPllOutctrl) && !(opmode & 1u) &&
+                            ops.rd(p + kPllRivianL) == 0x32 && ops.rd(p + 0x18) == 0 && ops.rd(p + 0x28) == 0 &&
+                            ops.rd(p + 0x1c) == 0x12000000 && ops.rd(p + 0x20) == 0x00890263 &&
+                            ops.rd(p + 0x24) == 0x1af04237;
+    if (!configured) {
+      if (mode & 7u) put(p, mode & ~7u, "MCLK PLL0 MODE: assert reset before configure");
+      put(p + 0x18, 0, "MCLK PLL0 USER_CTL_U");
+      put(p + 0x28, 0, "MCLK PLL0 CONFIG_CTL_U2");
       put(p + 0x1c, 0x12000000, "MCLK PLL0 CONFIG_CTL");
       put(p + 0x20, 0x00890263, "MCLK PLL0 CONFIG_CTL_U");
       put(p + 0x24, 0x1af04237, "MCLK PLL0 CONFIG_CTL_U1");

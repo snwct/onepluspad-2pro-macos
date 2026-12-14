@@ -226,6 +226,7 @@ struct Board {
   bool rupPending = false;
   uint64_t nextFrameAt = 0;
   unsigned framesWritten = 0, framesDropped = 0, smmuFaults = 0, allocs = 0, frees = 0, cleans = 0, invalidates = 0;
+  unsigned mclkPllConfigWrites = 0, mclkPllResetClears = 0, camPll0ConfigWrites = 0, camPll0ResetClears = 0;
   unsigned rgb[8][4];              // the colour bars: each band's value per Bayer position (10 bits)
   // The scene: 0 the flat grey 300 + position (exposure and gain ignored); else a lit scene whose value above the black level (64)
   // is scene * exposure * gain / 1x / 1000 (at most 1023), with the controls a frame late (they apply at the next frame).
@@ -530,6 +531,7 @@ struct Board {
     if (inRange(pa, kCci0, kCci0Bytes)) return cciWrite(uint32_t(pa - kCci0), value);
     if (inRange(pa, kCsidLite0, kCsidLiteBytes)) return csidWrite(uint32_t(pa - kCsidLite0), value);
     if (pa == kCamCc + kCcPll0 || pa == kCamCc + kCcPll0 + kPllOpmode) {
+      if (pa == kCamCc + kCcPll0 && (v(pa) & kPllResetN) && !(value & kPllResetN)) ++camPll0ResetClears;
       r[pa] = value;
       const uint64_t p = kCamCc + kCcPll0;
       const uint32_t mode = v(p), op = v(p + kPllOpmode);
@@ -537,6 +539,18 @@ struct Board {
                         mxcVoted && !pll0NoLock;
       r[p] = (mode & ~kPllLockDet) | (lock ? kPllLockDet : 0);
       return;
+    }
+    if (pa >= kCamCc + kCcPll0 + kTaycanL && pa <= kCamCc + kCcPll0 + kTaycanConfigCtlU1) {
+      const uint64_t p = kCamCc + kCcPll0;
+      const bool dividerOrConfig = pa != p + kTaycanUserCtl ||
+                                   (value & ~kPllOutputs) != (v(pa) & ~kPllOutputs) ||
+                                   (!(v(pa) & kPllOutputs) && !(value & kPllOutputs));
+      if (dividerOrConfig) {
+        ++camPll0ConfigWrites;
+        // Taycan ELU config registers must not be rewritten while RESET_N is deasserted (high).
+        if (v(p) & kPllResetN)
+          violations.push_back("CAMCC PLL0 config register rewritten while RESET_N is deasserted (high)");
+      }
     }
     // CBCRs, GDSCs, RCGs, the PLL: by address.
     const uint64_t g = kCamCc + kGdscTitanTop;
@@ -585,12 +599,19 @@ struct Board {
       return;
     }
     if (pa == kMclkCc + kMclkPll || pa == kMclkCc + kMclkPll + 4) {
+      if (pa == kMclkCc + kMclkPll && (v(pa) & 4u) && !(value & 4u)) ++mclkPllResetClears;
       r[pa] = value;
       const uint32_t mode = v(kMclkCc + kMclkPll), op = v(kMclkCc + kMclkPll + 4);
       const bool lock = (mode & 4u) && (op & 1u) && v(kMclkCc + kMclkPll + kPllRivianL) == 0x32 &&
                         v(kMclkCc + kMclkPll + 0x1c) == 0x12000000 && !pllNoLock && mclkXo();
       r[kMclkCc + kMclkPll] = (mode & ~kPllLockDet) | (lock ? kPllLockDet : 0);
       return;
+    }
+    if (pa >= kMclkCc + kMclkPll + 0x10 && pa <= kMclkCc + kMclkPll + 0x28 && pa != kMclkCc + kMclkPll + kPllRivianUserCtl) {
+      ++mclkPllConfigWrites;
+      // Rivian ELU config registers (L_VAL / USER_CTL_U / CONFIG_CTL*) must not be rewritten while RESET_N is deasserted (high).
+      if (v(kMclkCc + kMclkPll) & 4u)
+        violations.push_back("MCLK PLL0 config register rewritten while RESET_N is deasserted (high)");
     }
     r[pa] = value;
   }
@@ -1599,10 +1620,75 @@ static void testLiveTargets() {
     verify(l.r.b);
   }
 }
+static void testPllStandbyReopen() {
+  Rig r;
+  PowerOptions po;
+  // 1) Cold open zeroes non-zero USER_CTL_U / CONFIG_CTL_U2, configures Rivian ELU, and parks it in standby on close.
+  r.b.r[kMclkCc + kMclkPll + 0x18] = 0x12345678u;
+  r.b.r[kMclkCc + kMclkPll + 0x28] = 0x87654321u;
+  const auto res1 = r.run(Sensor::front, po);
+  CHECK(res1.idOk && res1.cleanOff && res1.mclkHz == 24000000);
+  CHECK((r.b.v(kMclkCc + kMclkPll) & 7u) == 6u && (r.b.v(kMclkCc + kMclkPll) & kPllLockDet) == 0);
+  CHECK(r.b.v(kMclkCc + kMclkPll + 4) == 0 && r.b.v(kMclkCc + kMclkPll + kPllRivianL) == 0x32);
+  CHECK(r.b.v(kMclkCc + kMclkPll + 0x18) == 0 && r.b.v(kMclkCc + kMclkPll + 0x28) == 0);
+  CHECK(r.b.mclkPllConfigWrites == 6 && r.b.mclkPllResetClears == 0);
+  verify(r.b);
+
+  // 2) Reopen from standby must reuse existing config with zero config writes and zero RESET_N clears.
+  r.b.mclkPllConfigWrites = 0;
+  r.b.mclkPllResetClears = 0;
+  const auto res2 = r.run(Sensor::front, po);
+  CHECK(res2.idOk && res2.cleanOff && res2.mclkHz == 24000000);
+  CHECK(r.b.mclkPllConfigWrites == 0 && r.b.mclkPllResetClears == 0);
+  verify(r.b);
+
+  // 3) Foreign state with RESET_N high and wrong L_VAL must assert reset (RESET_N=0) before reconfiguring.
+  r.b.r[kMclkCc + kMclkPll] = 6u;
+  r.b.r[kMclkCc + kMclkPll + 4] = 0u;
+  r.b.r[kMclkCc + kMclkPll + kPllRivianL] = 0x20u;
+  r.b.mclkPllConfigWrites = 0;
+  r.b.mclkPllResetClears = 0;
+  const auto res3 = r.run(Sensor::front, po);
+  CHECK(res3.idOk && res3.cleanOff && r.b.v(kMclkCc + kMclkPll + kPllRivianL) == 0x32);
+  CHECK(r.b.mclkPllResetClears == 1 && r.b.mclkPllConfigWrites == 6);
+  verify(r.b);
+
+  // 4) Sibling CAMCC PLL0 (Taycan ELU): cold stream, standby reopen (zero config/reset writes), and foreign L_VAL recovery.
+  Rig sr;
+  auto runStream = [&]() {
+    Survey s = sr.survey();
+    Session<TestOps> session(sr.ops, po);
+    StreamOptions so;
+    so.ae = false;
+    so.frames = 1;
+    Stream<TestOps> st(sr.ops, session, so);
+    return st.run(Sensor::front, sr.loader, sr.pmic, sr.so, s);
+  };
+  const auto s1 = runStream();
+  CHECK(s1.ok && s1.cleanOff && sr.b.camPll0ConfigWrites == 7 && sr.b.camPll0ResetClears == 0);
+  CHECK((sr.b.v(kCamCc + kCcPll0) & (kPllResetN | kPllOutctrl | kPllLockDet)) == kPllResetN);
+  verify(sr.b);
+
+  sr.b.mclkPllConfigWrites = sr.b.mclkPllResetClears = 0;
+  sr.b.camPll0ConfigWrites = sr.b.camPll0ResetClears = 0;
+  const auto s2 = runStream();
+  CHECK(s2.ok && s2.cleanOff && sr.b.mclkPllConfigWrites == 0 && sr.b.mclkPllResetClears == 0);
+  CHECK(sr.b.camPll0ConfigWrites == 0 && sr.b.camPll0ResetClears == 0);
+  verify(sr.b);
+
+  sr.b.r[kCamCc + kCcPll0 + kTaycanL] = 0x20u;
+  sr.b.camPll0ConfigWrites = sr.b.camPll0ResetClears = 0;
+  const auto s3 = runStream();
+  CHECK(s3.ok && s3.cleanOff && sr.b.v(kCamCc + kCcPll0 + kTaycanL) == kPll0LVal);
+  CHECK(sr.b.camPll0ResetClears == 1 && sr.b.camPll0ConfigWrites == 7);
+  verify(sr.b);
+}
+
 int main() {
   testBoard(); testSensors(); testClient(); testFailures();
   testStream(false,false); testStream(true,false); testStream(false,true); testStream(true,true); testStream(false,false,true); testStream(true,false,true);
   testPairLayout(); testLiveTargets();
+  testPllStandbyReopen();
   printf("camera_host: %s (%d failures)\n",failures ? "FAILED":"L1-L4, failure cleanup, full readout, UserClient leases and alternating live targets passed",failures);
   return failures ? 1:0;
 }

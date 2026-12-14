@@ -922,17 +922,28 @@ class Stream {
       return true;
     }
     if (ops.rd(p + kTaycanUserCtl) & (1u << 25)) return fail(kStepL3Pll, StreamFailure::pll, "PLL0 in FSM vote mode");
-    put(p + kTaycanL, kPll0LVal, "PLL0 L_VAL: 0x3e, CAL_L 0x44");
-    put(p + kTaycanAlpha, kPll0Alpha, "PLL0 ALPHA: 0x8000 (1200 MHz)");
-    put(p + kTaycanConfigCtl, kPll0ConfigCtl, "PLL0 CONFIG_CTL");
-    put(p + kTaycanConfigCtlU, kPll0ConfigCtlU, "PLL0 CONFIG_CTL_U");
-    put(p + kTaycanConfigCtlU1, kPll0ConfigCtlU1, "PLL0 CONFIG_CTL_U1");
-    put(p + kTaycanUserCtl, kPll0UserCtl, "PLL0 USER_CTL: even /2, odd /3");
-    put(p + kTaycanUserCtlU, kPll0UserCtlU, "PLL0 USER_CTL_U");
-    put(p, ops.rd(p) & ~kPllOutctrl, "PLL0 MODE: OUTCTRL off");
-    put(p + kPllOpmode, 0, "PLL0 OPMODE: standby");
-    put(p, ops.rd(p) | kPllResetN, "PLL0 MODE: RESET_N");
-    u_.pllConfigured = true;
+    // Match Linux camcc-sm8750.c / clk_lucid_evo_pll_configure: configure once, never rewrite while RESET_N is high on standby reopen.
+    const bool configured = (mode & kPllResetN) && !(mode & kPllOutctrl) && !(opmode & 1u) &&
+                            ops.rd(p + kTaycanL) == kPll0LVal && ops.rd(p + kTaycanAlpha) == kPll0Alpha &&
+                            ops.rd(p + kTaycanConfigCtl) == kPll0ConfigCtl &&
+                            ops.rd(p + kTaycanConfigCtlU) == kPll0ConfigCtlU &&
+                            ops.rd(p + kTaycanConfigCtlU1) == kPll0ConfigCtlU1 &&
+                            (ops.rd(p + kTaycanUserCtl) & ~kPllOutputs) == kPll0UserCtl &&
+                            ops.rd(p + kTaycanUserCtlU) == kPll0UserCtlU;
+    if (!configured) {
+      if (mode & (kPllResetN | kPllOutctrl)) put(p, mode & ~(kPllResetN | kPllOutctrl), "PLL0 MODE: assert reset before configure");
+      put(p + kTaycanL, kPll0LVal, "PLL0 L_VAL: 0x3e, CAL_L 0x44");
+      put(p + kTaycanAlpha, kPll0Alpha, "PLL0 ALPHA: 0x8000 (1200 MHz)");
+      put(p + kTaycanConfigCtl, kPll0ConfigCtl, "PLL0 CONFIG_CTL");
+      put(p + kTaycanConfigCtlU, kPll0ConfigCtlU, "PLL0 CONFIG_CTL_U");
+      put(p + kTaycanConfigCtlU1, kPll0ConfigCtlU1, "PLL0 CONFIG_CTL_U1");
+      put(p + kTaycanUserCtl, kPll0UserCtl, "PLL0 USER_CTL: even /2, odd /3");
+      put(p + kTaycanUserCtlU, kPll0UserCtlU, "PLL0 USER_CTL_U");
+      put(p, ops.rd(p) & ~kPllOutctrl, "PLL0 MODE: OUTCTRL off");
+      put(p + kPllOpmode, 0, "PLL0 OPMODE: standby");
+      put(p, ops.rd(p) | kPllResetN, "PLL0 MODE: RESET_N");
+      u_.pllConfigured = true;
+    }
     u_.pll = true;
     put(p, ops.rd(p) | kPllResetN, "PLL0 MODE: RESET_N");
     put(p + kPllOpmode, 1, "PLL0 OPMODE: run");
