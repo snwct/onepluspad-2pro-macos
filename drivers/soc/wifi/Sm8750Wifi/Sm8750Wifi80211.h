@@ -7,9 +7,7 @@
 // What it adds, all of it public KPI or the families' own exported functions (no Apple class is subclassed, nothing is added to
 // the collection):
 //   - the identity airportd's enumeration and SystemConfiguration look for (private/host-checks/20261114-io80211/REPORT.md section
-//     4): the controller's class chain carries the name IO80211Controller (a class of ours by that name, between Sm8750WifiEthernet
-//     and this one: IO80211Family is not in our native collection, so the name is free; IOKit matching and IOObjectConformsTo
-//     compare class names), the interface carries IO80211InterfaceRole = "Infrastructure", and its ifnet the Wi-Fi subfamily
+//     4): the interface carries IO80211InterfaceRole = "Infrastructure", and its ifnet the Wi-Fi subfamily
 //     (BSD type 6 / IFT_ETHER, family Ethernet, subfamily 3) through IONetworkInterface::setInterfaceSubType, IONetworkingFamily's
 //     exported setter (not in the SDK header; 27.3 disassembly: it stores the value for attachToDataLinkLayer, which puts it in
 //     ifnet_init_eparams.subfamily, only before the interface is attached; docs/drivers/wifi-menu.md section 5.1);
@@ -59,13 +57,7 @@ extern "C" bool sm8750_netif_set_flags(IONetworkInterface *netif, unsigned short
 #define EJUSTRETURN (-2)   // sys/errno.h's kernel-private value: handled, the caller returns 0 and nothing after runs
 #endif
 
-// The class name airportd's launch match and SystemConfiguration's Wi-Fi test look for. Nothing but the name.
-class IO80211Controller : public Sm8750WifiEthernet {
-  OSDeclareDefaultStructors(IO80211Controller)
-};
-OSDefineMetaClassAndStructors(IO80211Controller, Sm8750WifiEthernet)
-
-class Sm8750Wifi80211 : public IO80211Controller {
+class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   OSDeclareDefaultStructors(Sm8750Wifi80211)
 
   using State = sm8750wifi::a80211::State;
@@ -223,7 +215,7 @@ static sm8750wifi::a80211::Caller wifiCaller(task_t task, bool ioctl)
 
 #include "Sm8750Wifi80211Uc.h"
 
-OSDefineMetaClassAndStructors(Sm8750Wifi80211, IO80211Controller)
+OSDefineMetaClassAndStructors(Sm8750Wifi80211, Sm8750WifiEthernet)
 
 namespace {
 const sm8750wifi::a80211::Identity kIdentity = {"Sm8750Wifi 1.0 (apple80211 M1)", "Qualcomm WCN7860", "Sm8750Wifi"};
@@ -366,14 +358,14 @@ IOService *Sm8750Wifi80211::probe(IOService *provider, SInt32 *score)
 {
   uint32_t on = 0;
   if (!PE_parse_boot_argn("sm8750-wifi-apple80211", &on, sizeof on) || !on) return nullptr;
-  return IO80211Controller::probe(provider, score);
+  return Sm8750WifiEthernet::probe(provider, score);
 }
 
 // Inside Sm8750WifiEthernet::start's attachInterface, before the interface is registered (and so before the network stack
 // attaches it): the subfamily and the role, which the network stack and airportd read once.
 bool Sm8750Wifi80211::configureInterface(IONetworkInterface *netif)
 {
-  if (!IO80211Controller::configureInterface(netif)) return false;
+  if (!Sm8750WifiEthernet::configureInterface(netif)) return false;
   fNetif = netif;
   // airportd uses the attachment's IFF_UP as its default power preference.
   // Publish administrative availability before that event can be queued; a
@@ -441,7 +433,7 @@ bool Sm8750Wifi80211::start(IOService *provider)
   // synchronous registration in Sm8750WifiEthernet::start.
   if (fState->sheng & (kShengInterfaceBinding | kShengInterfaceUc)) uc |= kUcOffer | kUcControllerName | kUcOverride | kUcOverrideIf;
   fUcMode = uc;
-  if (!IO80211Controller::start(provider)) return false;   // Sm8750WifiEthernet: the interface, its data path, the link down
+  if (!Sm8750WifiEthernet::start(provider)) return false;   // Sm8750WifiEthernet: the interface, its data path, the link down
   IOEthernetAddress mac = {};
   getHardwareAddress(&mac);
   for (unsigned i = 0; i < 6; ++i) fState->mac[i] = mac.bytes[i];
@@ -530,7 +522,7 @@ void Sm8750Wifi80211::attachStep()
   registerService();
   fRegistered = true;
   setProperty("sm8750-wifi-apple80211-answering", fIfName);   // the BSD name; the airportd starter waits for this key
-  note80211("%s: the controller is registered (class chain Sm8750Wifi80211 < IO80211Controller < Sm8750WifiEthernet): airportd's "
+  note80211("%s: the controller is registered (class chain Sm8750Wifi80211 < Sm8750WifiEthernet): airportd's "
             "IOKit match may fire", fIfName);
   // Publish the completed binding before sending the initial BSD notifications.
   postEvent(sm8750wifi::a80211::kEvPowerChanged);
@@ -1090,7 +1082,7 @@ void Sm8750Wifi80211::noteIdentity(const char *why)
   }
   char ifOverride[48] = "(absent)";
   if (fNetif) text(fNetif, "IOClassNameOverride", ifOverride, sizeof ifOverride);
-  note80211("identity (%s): controller class Sm8750Wifi80211 < IO80211Controller, IOClassNameOverride %s; interface class %s, "
+  note80211("identity (%s): controller class Sm8750Wifi80211 < Sm8750WifiEthernet, IOClassNameOverride %s; interface class %s, "
             "IOClassNameOverride %s, IO80211InterfaceRole %s, IOInterfaceName %s, IOInterfaceNamePrefix %s, IOInterfaceUnit %d; "
             "BSD %s", why, override, ifClass, ifOverride, role, name, prefix, unit, fIfName[0] ? fIfName : "(none yet)");
 }
@@ -1409,7 +1401,7 @@ IOReturn Sm8750Wifi80211::newUserClient(task_t owningTask, void *security, UInt3
     IOLockUnlock(fLock);
     noteUserClient("refused (no client offered: mode 0x1 is off)", owningTask, uint32_t(type), 0);
     noteUcFailure("newUserClient offer is disabled", nullptr, ~0u, 0, 0, ~0u, 0, nullptr, 0, kIOReturnUnsupported);
-    return IO80211Controller::newUserClient(owningTask, security, type, properties, handler);
+    return Sm8750WifiEthernet::newUserClient(owningTask, security, type, properties, handler);
   }
   if (!sm8750wifi::a80211::mayOpenClient(wifiCaller(owningTask, false))) {
     IOLockLock(fLock);
@@ -1911,7 +1903,7 @@ void Sm8750Wifi80211::stop(IOService *provider)
   }
   if (fRegistered) report("at the stop");
   OSSafeReleaseNULL(fWifi);
-  IO80211Controller::stop(provider);
+  Sm8750WifiEthernet::stop(provider);
 }
 
 void Sm8750Wifi80211::free()
@@ -1930,5 +1922,5 @@ void Sm8750Wifi80211::free()
   fSyncLock = nullptr;
   if (fLock) IOLockFree(fLock);
   fLock = nullptr;
-  IO80211Controller::free();
+  Sm8750WifiEthernet::free();
 }

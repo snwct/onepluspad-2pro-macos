@@ -511,7 +511,7 @@ def _driver_artifacts(output, group, persistent=False):
         'video': ['Sm8750Video'],
         'sensors': ['Sm8750Sensors'],
         'bluetooth': ['Sm8750Bluetooth'],
-        'wifi': ['Sm8750Wifi', 'Sm8750WifiEthernet'],
+        'wifi': ['Sm8750Wifi', 'Sm8750WifiEthernet', 'Sm8750AirLink'],
         'audio': ['ErhaiAdsp', 'ErhaiAudio', 'ErhaiAudioOutput'],
         'power': ['ErhaiPower', 'ErhaiPump'],
         'keyboard': ['ErhaiKeyboard'],
