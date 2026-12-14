@@ -15,6 +15,16 @@ typedef struct {
   uint32_t width, height;
 } Sm8750IspStats;
 
+// Unpack one 5-byte MIPI-packed RAW10 group into four 10-bit pixels.
+static inline void sm8750Raw10Group(const uint8_t *g, uint32_t out[4])
+{
+  const uint32_t lo = g[4];
+  out[0] = ((uint32_t)g[0] << 2) | (lo & 3u);
+  out[1] = ((uint32_t)g[1] << 2) | ((lo >> 2) & 3u);
+  out[2] = ((uint32_t)g[2] << 2) | ((lo >> 4) & 3u);
+  out[3] = ((uint32_t)g[3] << 2) | ((lo >> 6) & 3u);
+}
+
 // One 10-bit pixel of a MIPI-packed RAW10 line.
 static inline uint32_t sm8750Raw10(const uint8_t *line, uint32_t x)
 {
@@ -30,12 +40,17 @@ static inline int sm8750BayerChannel(uint32_t bayer, uint32_t y, uint32_t x)
   return order[bayer & 3u][(y & 1u) * 2 + (x & 1u)];
 }
 
+// IEC 61966-2-1 sRGB OETF on linear [0, 1] (maps NaN/negative to 0, >= 1 to 1).
+static inline float sm8750SrgbOetf(float v)
+{
+  if (!(v > 0.f)) return 0.f;  // Also maps NaN to black before any integer conversion.
+  if (v >= 1.f) return 1.f;
+  return v <= 0.0031308f ? 12.92f * v : 1.055f * powf(v, 1.f / 2.4f) - 0.055f;
+}
+
 static inline uint8_t sm8750Srgb8(float v)
 {
-  if (!(v > 0.f)) return 0;  // Also maps NaN to black before the integer conversion.
-  if (v >= 1.f) return 255;
-  const float s = v <= 0.0031308f ? 12.92f * v : 1.055f * powf(v, 1.f / 2.4f) - 0.055f;
-  return (uint8_t)(s * 255.f + 0.5f);
+  return (uint8_t)(sm8750SrgbOetf(v) * 255.f + 0.5f);
 }
 
 // IEC 61966-2-1 sRGB max slope is 12.92 * 255 = 3294.6 codes/unit on [0, 0.0031308];

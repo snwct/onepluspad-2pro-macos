@@ -66,7 +66,7 @@ uint64_t gLiveMissed, gLiveSlotFull;
 IOBufferMemoryDescriptor *gLiveMemory;
 uint64_t gLiveToken;
 bool gLiveActive, gLiveStop, gSuspended, gHardwareUnsafe;
-uint32_t gLiveSensor;
+uint32_t gLiveSensor, gLiveAntiBandingHz;
 
 void cancelLiveLocked()
 {
@@ -864,7 +864,7 @@ Work gWork;
 class Sm8750Camera : public IOService {
   OSDeclareDefaultStructors(Sm8750Camera)
   void run();
-  void serveLive(uint32_t sensor);
+  void serveLive(uint32_t sensor, uint32_t antiBandingHz);
   void serve();
   static void thread(void *self, wait_result_t);
 
@@ -923,7 +923,7 @@ void Sm8750Camera::run()
 }
 
 // One live stream (ABI 2): power the sensor, stream into the two targets, hand frames to the client ring, power down.
-void Sm8750Camera::serveLive(uint32_t sensor)
+void Sm8750Camera::serveLive(uint32_t sensor, uint32_t antiBandingHz)
 {
   IOLockLock(gSequenceLock);
   Work &k = gWork;
@@ -932,10 +932,11 @@ void Sm8750Camera::serveLive(uint32_t sensor)
   IOLockUnlock(gServeLock);
   const StreamResult *result = nullptr;
   if (!cancelled) {
-    note("abi2 worker start sensor=%u", sensor);
+    note("abi2 worker start sensor=%u antiBandingHz=%u", sensor, antiBandingHz);
     renew(k.po);
     renew(k.o);
     k.o.live = true;
+    k.o.antiBandingHz = validAntiBandingHz(antiBandingHz) ? antiBandingHz : 0u;
     k.ops.survey = &k.survey;
     const Sensor which = sensor == kSm8750CameraRear ? Sensor::rear : Sensor::front;
     Session<Ops> &session = k.session.make(k.ops, k.po);
@@ -983,8 +984,9 @@ void Sm8750Camera::serve()
     IOLockLock(gServeLock);
     while (!gLiveActive) IOLockSleep(gServeLock, &gLiveActive, THREAD_UNINT);
     const uint32_t sensor = gLiveSensor;
+    const uint32_t antiBandingHz = gLiveAntiBandingHz;
     IOLockUnlock(gServeLock);
-    serveLive(sensor);
+    serveLive(sensor, antiBandingHz);
   }
 }
 
@@ -994,6 +996,7 @@ class Sm8750CameraUserClient : public IOUserClient {
 
  public:
   bool initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) override;
+  IOReturn setProperties(OSObject *properties) override;
   IOReturn clientClose() override;
   void free() override;
 
@@ -1001,7 +1004,9 @@ class Sm8750CameraUserClient : public IOUserClient {
   IOReturn liveMethod(uint32_t selector, IOExternalMethodArguments *a);
   IOReturn startLive(const Sm8750CameraLiveStartArgs &args);
   IOBufferMemoryDescriptor *ring_ = nullptr;
+  task_t owningTask_ = nullptr;
   uint64_t token_ = 0;
+  uint32_t antiBandingHz_ = 0;
   bool admin_ = false, closed_ = false;
 
  public:
@@ -1032,8 +1037,34 @@ bool Sm8750CameraUserClient::initWithTask(task_t owningTask, void *securityToken
   if (!admin_) note("abi2 entitled role user client");
 
   const bool initialized = IOUserClient::initWithTask(owningTask, securityToken, type, properties);
-  if (!initialized) note("camera open failed step=client-init");
+  if (initialized) owningTask_ = owningTask;
+  else note("camera open failed step=client-init");
   return initialized;
+}
+
+IOReturn Sm8750CameraUserClient::setProperties(OSObject *properties)
+{
+  if (!gServeLock) return kIOReturnNotReady;
+  // is_io_registry_entry_set_properties invokes setProperties() on any IORegistryEntry port; bind mutations to owningTask_.
+  const task_t caller = current_task();
+  IOLockLock(gServeLock);
+  const bool callerOk = owningTask_ && caller == owningTask_;
+  IOLockUnlock(gServeLock);
+  if (!callerOk) return kIOReturnNotPrivileged;
+  OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+  if (!dict || dict->getCount() != 1) return kIOReturnBadArgument;
+  OSNumber *num = OSDynamicCast(OSNumber, dict->getObject("AntiBandingHz"));
+  if (!num) return kIOReturnBadArgument;
+  const uint64_t raw = num->unsigned64BitValue();
+  if (raw > 60u || !validAntiBandingHz(uint32_t(raw))) return kIOReturnBadArgument;
+  IOLockLock(gServeLock);
+  IOReturn rc = kIOReturnSuccess;
+  if (!owningTask_ || caller != owningTask_) rc = kIOReturnNotPrivileged;
+  else if (closed_) rc = kIOReturnNotOpen;
+  else if (token_) rc = kIOReturnBusy;
+  else antiBandingHz_ = uint32_t(raw);
+  IOLockUnlock(gServeLock);
+  return rc;
 }
 
 IOReturn Sm8750CameraUserClient::clientClose()
@@ -1106,6 +1137,7 @@ IOReturn Sm8750CameraUserClient::startLive(const Sm8750CameraLiveStartArgs &args
   gLiveMemory = ring;
   token_ = ++gLiveToken;
   gLiveSensor = args.sensor;
+  gLiveAntiBandingHz = antiBandingHz_;
   gLiveStatus = {};
   gLiveMissed = gLiveSlotFull = 0;
   gLiveStatus.version = kSm8750CameraLiveVersion;

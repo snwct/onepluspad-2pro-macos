@@ -1683,12 +1683,69 @@ static void testPllStandbyReopen() {
   CHECK(sr.b.camPll0ResetClears == 1 && sr.b.camPll0ConfigWrites == 7);
   verify(sr.b);
 }
+static void testAntiBanding() {
+  CHECK(validAntiBandingHz(0) && validAntiBandingHz(50) && validAntiBandingHz(60));
+  CHECK(!validAntiBandingHz(45) && !validAntiBandingHz(100) && !validAntiBandingHz(~0u));
+  // Shared CameraIsp.h primitives reused by userland camera extension.
+  {
+    const uint8_t grp[5] = {0x12, 0x34, 0x56, 0x78, 0xe4}; // lo bits: 0, 1, 2, 3
+    uint32_t out[4] = {};
+    sm8750Raw10Group(grp, out);
+    CHECK(out[0] == ((0x12u << 2) | 0u) && out[1] == ((0x34u << 2) | 1u) &&
+          out[2] == ((0x56u << 2) | 2u) && out[3] == ((0x78u << 2) | 3u));
+    CHECK(sm8750SrgbOetf(-1.f) == 0.f && sm8750SrgbOetf(0.f) == 0.f && sm8750SrgbOetf(2.f) == 1.f);
+    CHECK(sm8750SrgbOetf(0.5f) > 0.72f && sm8750SrgbOetf(0.5f) < 0.75f);
+  }
+  // Off-nominal drifted frame period (31.884 ms) vs nominal 30 fps (33.333 ms).
+  CHECK(aeBandLines(2500, 31884, 50) == 784);
+  CHECK(aeBandLines(2500, 31884, 60) == 653);
+  CHECK(aeBandLines(2500, 33333, 50) == 750);
+  CHECK(aeBandLines(2500, 33333, 60) == 625);
+  CHECK(aeBandLines(3200, 33333, 50) == 960);
+  CHECK(aeBandLines(3200, 33333, 60) == 800);
+  CHECK(aeBandLines(2500, 31884, 0) == 0);
+  CHECK(aeBandLines(2500, 31884, 55) == 0);
+
+  uint32_t e = 0, g = 0;
+  // Bright outdoor scene well below one 10 ms half-period stays continuous.
+  CHECK(aeSplit(kFrontExposure, 2352, 300ull * 1024, e, g, 784) && e == 300 && g == 1024);
+  // Just below one half-period (>= 5/6) snaps up to one full half-period at minimum gain.
+  CHECK(aeSplit(kFrontExposure, 2352, 700ull * 1024, e, g, 784) && e == 784 && g == 1024);
+  // Between 1x and 2x snaps down to 1x and compensates in analogue gain.
+  CHECK(aeSplit(kFrontExposure, 2352, 1100ull * 1024, e, g, 784) && e == 784 && g >= 1430 && g <= 1445);
+  // Between 2x and 3x snaps down to 2x and compensates in analogue gain.
+  CHECK(aeSplit(kFrontExposure, 2352, 1900ull * 1024, e, g, 784) && e == 1568 && g >= 1235 && g <= 1250);
+  // High EV stays on 3x half-period and raises gain.
+  CHECK(aeSplit(kFrontExposure, 2352, 2352ull * 4096, e, g, 784) && e == 2352 && g == 4096);
+  // Band larger than eMax falls back cleanly without aborting.
+  CHECK(aeSplit(kFrontExposure, 500, 300ull * 1024, e, g, 784) && e == 300 && g == 1024);
+
+  // Live AE latches the measured frame period (quick at >=6 frames, refined at >=30) for 50 Hz and 60 Hz.
+  for (unsigned hz : {50u, 60u}) {
+    for (bool front : {false, true}) {
+      LiveRun l(front);
+      l.opt.ae = true;
+      l.opt.antiBandingHz = hz;
+      l.opt.pollUs = 100;
+      l.r.b.scene[front ? 1 : 0] = 160;
+      l.r.ops.liveLimit = 36;
+      const auto &res = l.run();
+      dumpOnFailure(l, res, "AntiBanding");
+      const uint32_t expectedBand = front ? (hz == 50u ? 750u : 625u) : (hz == 50u ? 960u : 800u);
+      CHECK(res.ok && res.cleanOff && res.exposure >= expectedBand && (res.exposure % expectedBand) == 0);
+      if (!front) CHECK((res.exposure & 1u) == 0);
+      CHECK(l.r.ops.logIndex("abi2 live anti-banding stage=2") >= 0);
+      verify(l.r.b);
+    }
+  }
+}
 
 int main() {
   testBoard(); testSensors(); testClient(); testFailures();
   testStream(false,false); testStream(true,false); testStream(false,true); testStream(true,true); testStream(false,false,true); testStream(true,false,true);
   testPairLayout(); testLiveTargets();
   testPllStandbyReopen();
+  testAntiBanding();
   printf("camera_host: %s (%d failures)\n",failures ? "FAILED":"L1-L4, failure cleanup, full readout, UserClient leases and alternating live targets passed",failures);
   return failures ? 1:0;
 }

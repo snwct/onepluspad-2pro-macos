@@ -27,6 +27,7 @@ struct StreamOptions {
   // at most, aeSettle frames after each change before its sample (the sensors apply a new exposure a frame or two later).
   bool ae = true;
   unsigned aeTarget = 160, aeSteps = 8, aeSettle = 2;
+  unsigned antiBandingHz = 0;     // AC-mains flicker suppression for live AE (0: off, 50: 10 ms, 60: 8.33 ms)
 };
 
 // One exposure-loop sample: rows in pairs (all four Bayer positions) spread over the frame.
@@ -98,13 +99,32 @@ inline AeVerdict aeRule(const AeStep &s, const AeStep *prev, uint64_t ev, uint64
   next = n;
   return AeVerdict::none;
 }
+// Exposure lines per AC-mains flicker half-period (100 Hz for 50 Hz mains, 120 Hz for 60 Hz mains)
+// given sensor VTS and measured frame period `frameUs` in microseconds.
+inline uint32_t aeBandLines(uint32_t vts, uint32_t frameUs, unsigned mainsHz)
+{
+  if (!vts || !frameUs || (mainsHz != 50 && mainsHz != 60)) return 0;
+  const uint64_t den = uint64_t(frameUs) * mainsHz;
+  return uint32_t((uint64_t(vts) * 500000ull + den / 2) / den);
+}
 // Exposure x gain as the two controls: the exposure first (as long as the frame allows, at the lowest gain), then the gain.
-inline bool aeSplit(const ExposureFacts &f, uint32_t eMax, uint64_t ev, uint32_t &e, uint32_t &g)
+// When `bandLines` is non-zero and exposure is near or above one flicker period, exposure snaps to an integer multiple of
+// `bandLines` and analogue gain absorbs the remainder so rolling-shutter scanlines integrate equal mains cycles.
+inline bool aeSplit(const ExposureFacts &f, uint32_t eMax, uint64_t ev, uint32_t &e, uint32_t &g,
+                    uint32_t bandLines = 0)
 {
   if (!f.gMin || f.gMax < f.gMin || !f.eMin || eMax < f.eMin) return false;
   uint64_t x = ev / f.gMin;
   if (x > eMax) x = eMax;
   if (x < f.eMin) x = f.eMin;
+  if (bandLines && bandLines <= eMax) {
+    if (x >= bandLines) {
+      const uint64_t q = (x / bandLines) * bandLines;
+      if (q >= f.eMin) x = q;
+    } else if (x * 6 >= uint64_t(bandLines) * 5) {
+      x = bandLines;
+    }
+  }
   uint64_t y = ev / x + (ev % x >= (x + 1) / 2);
   if (y < f.gMin) y = f.gMin;
   if (y > f.gMax) y = f.gMax;
@@ -1125,12 +1145,20 @@ class Stream {
     AeStep current, previous;
     bool havePrevious = false;
     unsigned nextAe = 1;
+    uint64_t firstBufUs = 0;
+    uint64_t firstSeq = 0;
+    uint32_t liveBand = 0;
+    unsigned bandStage = 0;   // 0: unlatched, 1: quick latch (>=6 frames), 2: final latch (>=30 frames)
     ops.note("abi2 live %s mode %ux%u RAW10 stride %u targets=%u", f_->name, r_.width, r_.height,
              r_.frameBytes / r_.height, targets_);
     while (waitFrame(true)) {
       // BUF_DONE consumed the queued address. One target: it stays unarmed during cache synchronization, copy and AE sampling.
       // Two: waitFrame armed the other one already; this one (done_) is the CPU's until the loop comes round again.
       if (!checkLiveDma(kStepL3Stream) || ops.liveCancelled()) break;
+      if (!firstBufUs && r_.bufDone == 1) {
+        firstBufUs = last_;
+        firstSeq = sequence_;
+      }
       if (opt.liveDiagnostics && r_.bufDone <= 20) traceLiveFrame();
       if (opt.liveProbeFrames) {
         if (r_.bufDone >= opt.liveProbeFrames) break;
@@ -1149,14 +1177,37 @@ class Stream {
         current.gain = r_.gain;
         aeSample(current);
         const auto &f = xf();
+        const uint32_t vts = mode_ ? (rear_ ? mode_->b : mode_->c) : 0;
+        if (opt.antiBandingHz && firstBufUs && r_.bufDone > 1 && last_ > firstBufUs) {
+          const uint64_t spanFrames = (sequence_ > firstSeq) ? (sequence_ - firstSeq) : uint64_t(r_.bufDone - 1);
+          const unsigned wantStage = spanFrames >= 30 ? 2u : spanFrames >= 6 ? 1u : 0u;
+          if (wantStage > bandStage) {
+            const uint64_t frameUs64 = (last_ - firstBufUs) / spanFrames;
+            if (frameUs64 >= 15000 && frameUs64 <= 60000) {
+              const uint32_t frameUs = uint32_t(frameUs64);
+              liveBand = aeBandLines(vts, frameUs, opt.antiBandingHz);
+              if (rear_ && (liveBand & 1u)) liveBand = (liveBand + 1u) & ~1u;
+              bandStage = wantStage;
+              ops.note("abi2 live anti-banding stage=%u %uHz span=%llu frameUs=%u band=%u",
+                       bandStage, opt.antiBandingHz, (unsigned long long)spanFrames, frameUs, liveBand);
+            }
+          }
+        }
+        const uint32_t band = liveBand;
+        const uint32_t eCap =
+            (band && eMax() >= band && (eMax() / band) * band >= f.eMin) ? (eMax() / band) * band : eMax();
         uint64_t ev = uint64_t(current.exposure) * current.gain, next = ev;
         const uint64_t prevEv = uint64_t(previous.exposure) * previous.gain;
         r_.aeVerdict = aeRule(current, havePrevious ? &previous : nullptr, ev, prevEv, uint64_t(f.eMin) * f.gMin,
-                              uint64_t(eMax()) * f.gMax, opt.aeTarget, next);
+                              uint64_t(eCap) * f.gMax, opt.aeTarget, next);
         ++r_.aeCount;
-        if (r_.aeVerdict == AeVerdict::none) {
+        const bool needSnap = band && band <= eCap &&
+                              (current.exposure >= band || uint64_t(current.exposure) * 6 >= uint64_t(band) * 5) &&
+                              (current.exposure % band) != 0;
+        if (r_.aeVerdict == AeVerdict::none || needSnap) {
           uint32_t e, g;
-          if (!aeSplit(f, eMax(), next, e, g) || !aeApply(e, g)) {
+          if (!aeSplit(f, eCap, next, e, g, band) ||
+              ((e != current.exposure || g != current.gain) && !aeApply(e, g))) {
             fail(kStepL3Stream, StreamFailure::table, "continuous exposure control failed");
             break;
           }
