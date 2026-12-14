@@ -17,15 +17,19 @@ BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bi
             'usr/local/bin/erhai-camera', 'Applications/ErhaiCamera.app/Contents/MacOS/ErhaiCamera',
             'Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus',
             'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
-            'usr/local/libexec/erhai-osk', 'usr/local/libexec/erhai-thermald')
+            'usr/local/libexec/erhai-osk', 'usr/local/libexec/erhai-thermald',
+            'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/MacOS/ErhaiCameraExtension')
 DEV_BINARIES = ('usr/local/bin/erhai-bt-probe', 'usr/local/bin/erhai-abi-probe')
 REQUIRED = (*BINARIES, *DEV_BINARIES, 'Applications/ErhaiCamera.app/Contents/Info.plist',
             'Applications/ErhaiStatus.app/Contents/Info.plist',
             'Applications/ErhaiStatus.app/Contents/Resources/AppIcon.icns',
             'Applications/ErhaiStatus.app/Contents/Resources/en.lproj/Localizable.strings',
             'Applications/ErhaiStatus.app/Contents/Resources/zh-Hans.lproj/Localizable.strings',
+            'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/Info.plist',
+            'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/_CodeSignature/CodeResources',
             'Library/LaunchDaemons/org.erhai.sm8750-usb-shell.plist',
             'Library/LaunchDaemons/org.erhai.thermald.plist',
+            'Library/LaunchDaemons/org.erhai.camera.extension.plist',
             'Library/LaunchAgents/org.erhai.osk.plist',
             'Library/LaunchAgents/org.erhai.status.plist')
 
@@ -74,7 +78,7 @@ def version():
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
         *sorted((PROJECT / 'drivers/soc/camera').glob('*.h')),
     ]
@@ -110,6 +114,8 @@ def _container_compile():
         subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
                         'org.erhai.' + name, binary], check=True)
     subprocess.run([sys.executable, PROJECT / 'userland/camera/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/camera-extension/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/usb-shell/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
