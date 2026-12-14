@@ -217,6 +217,11 @@ paths = ["drivers/soc/wifi/Sm8750WifiEthernet.json", "tests/collection/test_wifi
 run = "python3 -m unittest discover -s tests/collection -p test_wifi_en0.py"
 
 [[test]]
+name = "wifi-airlink"
+paths = ["drivers/soc/wifi/abi/", "drivers/soc/wifi/tooling/"]
+run = "python3 drivers/soc/wifi/tooling/awdl-abi.py self-test"
+
+[[test]]
 name = "camera"
 paths = ["drivers/soc/camera/", "drivers/common/rpmh/CmdDb.h", "boards/erhai/board.toml"]
 run = '''
