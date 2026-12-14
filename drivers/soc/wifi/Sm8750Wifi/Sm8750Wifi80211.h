@@ -40,6 +40,7 @@
 #include <sys/sysctl.h>
 #include "WifiApple80211.h"
 #include "Sm8750WifiUcTransport.h"
+#include "Sm8750WifiRadio.h"
 
 // The KPI's private poster (Unsupported.exports): kev_msg_post refuses Apple's vendor code, which the apple80211 events carry.
 extern "C" int sm8750_kev_post_msg(struct kev_msg *) __asm__("_kev_post_msg");
@@ -695,6 +696,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
   uint64_t nowNs = 0;
   absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
   fState->nowNs = nowNs;
+  fState->awdlEnabled = sm8750_wifi_airlink_available() != 0;
   Answer a = handle(*fState, kIdentity, set, rq, io, fScratch, haveRegChannels ? &regChannels : nullptr);
   const uint32_t generation = fState->association.generation, result = fState->association.result;
   const bool traceJoin = !set && type == kAssociateResult && !a.error && generation &&
@@ -756,6 +758,10 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
     if (powerSetAccepted)
       note80211("Sm8750WifiPowerAckV2 SET19 %s accepted: coherent power notification", a.powerOn ? "on" : "off");
     syncAssociation(true, powerSetAccepted);
+  }
+  if (a.effects & kDoVirtualIfCreate) {
+    a.error = sm8750_wifi_airlink_request_create(a.virtualIfMac, a.virtualIfRole);
+    note80211("%s: Sm8750WifiVirtualIfCreateV1 SET94 role=%u -> %d", fIfName, unsigned(a.virtualIfRole), a.error);
   }
   IOLockLock(fLock);
   const bool first = fSeen->first(type, set, length, a.error);

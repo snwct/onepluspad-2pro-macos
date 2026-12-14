@@ -587,12 +587,16 @@ int main()
     CHECK(a.error == 0 && std::memcmp(r.at(0), "XX", 3) == 0 && r.rq.length == 3);
     r.user.mem.resize(kChannelsInfoBytes + 64, 0xa5);
     a = r.ask(false, kChannelsInfo, kChannelsInfoBytes);
-    CHECK(a.error == 0 && a.wrote == kChannelsInfoBytes && r.u32(kChannelsInfoCountAt) == 22);
-    // Default CHANNELS_INFO writes channels contiguously at unit stride without touching Indoor/DFS/Passive/40/80 arrays.
+    auto u16At = [&](uint32_t off) -> uint16_t {
+      return uint16_t(r.at(off)[0]) | uint16_t(uint16_t(r.at(off)[1]) << 8);
+    };
+    CHECK(a.error == 0 && a.wrote == kChannelsInfoBytes && r.u32(0) == 1 && u16At(kChannelsInfoCountAt) == 22);
+    CHECK(u16At(kChannelsInfoSpecAt) == 0x1001u && u16At(kChannelsInfoSpecAt + 26) == (0xd000u | 36u));
     CHECK(r.at(kChannelsInfoChannelAt)[0] == 1 && r.at(kChannelsInfoChannelAt)[1] == 2 &&
           r.at(kChannelsInfoChannelAt)[13] == 36 && r.at(kChannelsInfoChannelAt)[21] == 165);
     CHECK(r.at(kChannelsInfoIndoorAt)[0] == 0 && r.at(kChannelsInfoDfsAt)[0] == 0 &&
           r.at(kChannelsInfoPassiveAt)[0] == 0 && r.at(kChannelsInfo40At)[0] == 0 && r.at(kChannelsInfo80At)[0] == 0);
+    CHECK(r.at(kChannelsInfo40At)[13] == 1 && r.at(kChannelsInfo80At)[13] == 1 && r.at(kChannelsInfo80At)[21] == 0);
     CHECK(r.u32(kChannelsInfoBitmapAt) == (kChan20MHz | kChan2GHz | kChanActive));
     CHECK(r.u32(kChannelsInfoBitmapAt + 13 * sizeof(uint32_t)) == (kChan20MHz | kChan5GHz | kChanActive));
     // Regulatory-backed CHANNELS_INFO and GET 27/254: CN domain (indoor 36-48, DFS/passive 52-64, 80 MHz, ch 165 20 MHz).
@@ -607,7 +611,8 @@ int main()
       cn.channels[3] = {5825, 0, 20};
       r.reg = &cn;
       a = r.ask(false, kChannelsInfo, kChannelsInfoBytes);
-      CHECK(a.error == 0 && a.wrote == kChannelsInfoBytes && r.u32(kChannelsInfoCountAt) == 4);
+      CHECK(a.error == 0 && a.wrote == kChannelsInfoBytes && r.u32(0) == 1 && u16At(kChannelsInfoCountAt) == 4);
+      CHECK(u16At(kChannelsInfoSpecAt) == 0x1001u && u16At(kChannelsInfoSpecAt + 2) == (0xd000u | 36u));
       CHECK(r.at(kChannelsInfoChannelAt)[0] == 1 && r.at(kChannelsInfoChannelAt)[1] == 36 &&
             r.at(kChannelsInfoChannelAt)[2] == 52 && r.at(kChannelsInfoChannelAt)[3] == 165);
       CHECK(r.at(kChannelsInfoIndoorAt)[0] == 0 && r.at(kChannelsInfoIndoorAt)[1] == 1 &&
@@ -638,12 +643,33 @@ int main()
       us.channels[us.count++] = {5180, 0, 80};
       r.reg = &us;
       a = r.ask(false, kChannelsInfo, kChannelsInfoBytes);
-      CHECK(a.error == 0 && r.u32(kChannelsInfoCountAt) == 12);
+      CHECK(a.error == 0 && u16At(kChannelsInfoCountAt) == 12);
       CHECK(r.at(kChannelsInfoChannelAt)[10] == 11 && r.at(kChannelsInfoChannelAt)[11] == 36);
       CHECK(r.u32(kChannelsInfoBitmapAt + 10 * sizeof(uint32_t)) == (kChan20MHz | kChan2GHz | kChanActive));
       CHECK(r.u32(kChannelsInfoBitmapAt + 11 * sizeof(uint32_t)) == (kChan20MHz | kChan5GHz | kChanActive));
       r.reg = nullptr;
     }
+    // AWDL capability bit 32 and SET 94 VIRTUAL_IF_CREATE handoff are gated by State::awdlEnabled.
+    CHECK(r.ask(true, kVirtualIfCreate, kVirtualIfCreateBytes).error == kErrUnsupported);
+    r.st.awdlEnabled = true;
+    a = r.ask(false, kCardCapabilities, kCapBytes);
+    CHECK(a.error == 0 && (r.at(0)[kCapDualBand / 8] & (1u << (kCapDualBand % 8))) != 0);
+    CHECK((r.at(0)[kCapAwdl / 8] & (1u << (kCapAwdl % 8))) != 0);
+    std::memset(r.user.mem.data(), 0, kVirtualIfCreateBytes);
+    r.put32(0, 0);  // live 26C5035r wifip2pd sends version == 0
+    r.user.mem[4] = 0x02; r.user.mem[5] = 0xaa; r.user.mem[9] = 0x55;
+    r.put32(12, kVirtualIfRoleAwdl);
+    a = r.ask(true, kVirtualIfCreate, kVirtualIfCreateBytes);
+    CHECK(a.error == 0 && (a.effects & kDoVirtualIfCreate) && a.virtualIfRole == kVirtualIfRoleAwdl &&
+          a.virtualIfMac[0] == 0x02 && a.virtualIfMac[5] == 0x55);
+    r.put32(0, 1);  // version == 1 also accepted
+    CHECK(r.ask(true, kVirtualIfCreate, kVirtualIfCreateBytes).error == 0);
+    r.put32(12, 2);  // non-AWDL role rejected
+    CHECK(r.ask(true, kVirtualIfCreate, kVirtualIfCreateBytes).error == kErrInval);
+    r.put32(12, kVirtualIfRoleAwdl);
+    std::memset(r.user.mem.data() + 4, 0, 6);  // all-zero MAC rejected
+    CHECK(r.ask(true, kVirtualIfCreate, kVirtualIfCreateBytes).error == kErrInval);
+    r.st.awdlEnabled = false;
     r.st.gaps = kGapCountryCode;
     CHECK(r.ask(false, kChannelsInfo, kChannelsInfoBytes).error == kErrUnsupported);
     r.st.gaps = kGapChannelsInfo;

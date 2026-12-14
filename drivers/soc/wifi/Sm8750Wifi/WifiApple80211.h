@@ -44,7 +44,7 @@ enum : int32_t {
   kAssociate = 20, kAssociateResult = 21, kDisassociate = 22, kStatusDevName = 23, kSupportedChannels = 27, kLocale = 28,
   kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kRsnIe = 46, kCountryCode = 51, kRadioInfo = 54,
   kGuardInterval = 55, kMcs = 57, kRsnConf = 77,
-  kPmkCache = 83, kScanReqMultiple = 86, kVirtualIfRole = 96, kScanCacheClear = 90, kCurrentNetwork = 103, kLinkChangedEventData = 156, kOffloadRsn = 177, kChannelsInfo = 207,
+  kPmkCache = 83, kScanReqMultiple = 86, kScanCacheClear = 90, kVirtualIfCreate = 94, kVirtualIfRole = 96, kCurrentNetwork = 103, kLinkChangedEventData = 156, kOffloadRsn = 177, kChannelsInfo = 207,
   kHwSupportedChannels = 254, kNss = 353, kScanControl = 360, kCurPmk = 376, kRsnXe = 457, kInfraEnumerated = 512, kHeCapability = 570,
   kSuspendInterface = 606, kAggressiveEdca = 607,
 };
@@ -88,6 +88,7 @@ inline const char *requestName(int32_t type)
   case kPmkCache: return "PMK_CACHE";
   case kScanReqMultiple: return "SCAN_REQ_MULTIPLE";
   case kScanCacheClear: return "SCANCACHE_CLEAR";
+  case kVirtualIfCreate: return "VIRTUAL_IF_CREATE";
   case kVirtualIfRole: return "VIRTUAL_IF_ROLE";
   case kCurrentNetwork: return "CURRENT_NETWORK";
   case kLinkChangedEventData: return "LINK_CHANGED_EVENT_DATA";
@@ -286,8 +287,8 @@ enum : uint32_t {
 constexpr uint8_t kCapTkip = 1;  // RSN group cipher 2 (TKIP), confirmed in Associate2.
 constexpr uint8_t kCapWpa = 13;   // WPA fallback gate, inferred from handle+0x59 bit 5.
 constexpr uint8_t kCapWpa2 = 14;  // RSN/WPA2 gate, confirmed from handle+0x59 bit 6.
-constexpr uint8_t kCapNamedScan = 22, kCapScanDoneEvent = 46;
-constexpr uint8_t kCapBits[] = {kCapTkip, 2, 3, 6, 9, 10, kCapWpa, kCapWpa2, 17, 19, kCapNamedScan, kCapScanDoneEvent};
+constexpr uint8_t kCapNamedScan = 22, kCapDualBand = 29, kCapAwdl = 32, kCapScanDoneEvent = 46;
+constexpr uint8_t kCapBits[] = {kCapTkip, 2, 3, 6, 9, 10, kCapWpa, kCapWpa2, 17, 19, kCapNamedScan, kCapDualBand, kCapScanDoneEvent};
 constexpr uint32_t kCapBytes = 23;
 constexpr int kErrPowerOff = 82;      // EPWROFF on Darwin: "device power is off"
 constexpr int kErrNotAssociated = 2;  // ENOENT (sheng's answer for what needs an association)
@@ -340,11 +341,13 @@ struct ChannelList {
 };
 static_assert(sizeof(ChannelList) == 8 + 12 * kChannelsMax, "channel list");
 
-// IO80211's CHANNELS_INFO reply is an out-of-line 0x2720-byte record on 27.3.
-// The parser consumes a 16-bit count at +0x0c, six consecutive 400-byte (0x190)
-// 1-byte-per-channel arrays at unit stride, and one 32-bit bitmap array at +0x12d0.
+// IO80211's CHANNELS_INFO reply is an out-of-line 0x2720-byte SoA record on 27.3.
+// Header: u32 version=1 at +0x00, u16 count at +0x0c, u16 chanSpec[400] at +0x0e,
+// followed by six u8[400] (0x190-byte) arrays (channel, indoor, DFS, passive, 40MHz, 80MHz)
+// and u32 chanBitmap[400] at +0x12d0.
 constexpr uint32_t kChannelsInfoBytes = 0x2720;
 constexpr uint32_t kChannelsInfoCountAt = 0x0c;
+constexpr uint32_t kChannelsInfoSpecAt = 0x0e;
 constexpr uint32_t kChannelsInfoChannelAt = 0x32e;
 constexpr uint32_t kChannelsInfoIndoorAt = 0x4be;
 constexpr uint32_t kChannelsInfoDfsAt = 0x64e;
@@ -355,6 +358,9 @@ constexpr uint32_t kChannelsInfoBitmapAt = 0x12d0;
 constexpr uint32_t kChannelsInfoMax = 0x190;
 static_assert(SM8750_WIFI_REG_CHANNELS_MAX <= kChannelsMax && SM8750_WIFI_REG_CHANNELS_MAX <= kChannelsInfoMax,
               "regulatory channel snapshot fits Apple80211 channel tables");
+// VIRTUAL_IF_CREATE (IOC 94): 32 bytes {u32 version (0 or 1), u8 mac[6], u16 rsv, u32 role (6=AWDL), char name[16]}.
+constexpr uint32_t kVirtualIfCreateBytes = 32;
+constexpr uint32_t kVirtualIfRoleAwdl = 6;
 
 constexpr uint16_t kChannelFreqs[] = {2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
                                       5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825};
@@ -701,6 +707,7 @@ struct State {
   uint32_t acceptedUnknown = 0;   // requests answered only because of `accept`
   uint32_t sheng = 0;             // kSheng*: the UniXNU-sheng binding bits above (a runtime switch)
   uint64_t nowNs = 0;             // the request's time (mach_continuous_time in ns): the scan records' TIMESTAMP
+  bool awdlEnabled = false;       // true when Sm8750AirLink has registered a VIRTUAL_IF_CREATE handler
 };
 
 // A successful SET19 must notify even when it repeats the boot-on state:
@@ -750,6 +757,7 @@ enum : uint32_t {
   kDoDisassociate = 0x8,   // ask the radio worker to tear down and suppress retry
   kDoRefreshScan = 0x4,    // (asked before the handler runs for SCAN_REQ: the kext refreshes the snapshot first)
   kDoSetCountry = 0x10,    // SET 51 for another country: the kext has the firmware set Answer::country (its answer is the error)
+  kDoVirtualIfCreate = 0x20,  // SET 94 for role=6 (AWDL): hand off (virtualIfMac, virtualIfRole) to Sm8750AirLink
 };
 
 struct Answer {
@@ -770,6 +778,8 @@ struct Answer {
   bool associationHeaderValid = false;
   sm8750_wifi_profile associationProfileData = {};
   char country[3] = {};            // kDoSetCountry: the country asked for
+  uint32_t virtualIfRole = 0;      // kDoVirtualIfCreate: requested virtual interface role
+  uint8_t virtualIfMac[6] = {};    // kDoVirtualIfCreate: requested MAC address
 };
 
 // The user-space copies (copyin/copyout in the kext, memcpy in the host test); each returns 0 or an errno.
@@ -991,12 +1001,13 @@ inline uint32_t fillChannelList(ChannelList &out, const struct sm8750_wifi_reg_c
   return 8 + 12 * out.count;
 }
 
-// The 27.3 CHANNELS_INFO parser reads only the prefix selected by count, indexing each 0x190-byte attribute array at unit
-// stride. The channel bitmap carries the same 20 MHz band/active flags as GET 27/254.
+// Fill 27.3 CHANNELS_INFO SoA arrays (u16 chanSpec[400], u8 channel/indoor/DFS/passive/40MHz/80MHz[400],
+// and u32 chanBitmap[400] carrying the same 20 MHz band/active flags as GET 27/254).
 inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity, const struct sm8750_wifi_reg_channels *regulatory = nullptr)
 {
   if (!out || capacity < kChannelsInfoBytes) return 0;
   detail::zero(out, kChannelsInfoBytes);
+  out[0] = 1;  // version = 1
   const bool haveReg = regulatory && regulatory->count > 0;
   const uint32_t rawCount = haveReg ? (regulatory->count <= SM8750_WIFI_REG_CHANNELS_MAX ? regulatory->count
                                                                                         : SM8750_WIFI_REG_CHANNELS_MAX)
@@ -1008,6 +1019,10 @@ inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity, const struct s
     const uint32_t freq = haveReg ? regulatory->channels[i].frequency : kChannelFreqs[i];
     Channel ch;
     fillChannel(ch, freq, 0);
+    const bool is5g = freq >= 4900;
+    const uint16_t spec = uint16_t((is5g ? 0xd000u : 0x1000u) | (ch.channel & 0xffu));
+    out[kChannelsInfoSpecAt + i * 2u] = uint8_t(spec & 0xffu);
+    out[kChannelsInfoSpecAt + i * 2u + 1u] = uint8_t(spec >> 8);
     uint32_t bitmap = ch.flags;
     out[kChannelsInfoChannelAt + i] = uint8_t(ch.channel);
     if (haveReg) {
@@ -1020,6 +1035,10 @@ inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity, const struct s
       out[kChannelsInfo80At + i] = rc.max_bw_mhz >= 80 ? 1 : 0;
     } else {
       bitmap |= kChanActive;
+      if (is5g && ch.channel != 165) {
+        out[kChannelsInfo40At + i] = 1;
+        out[kChannelsInfo80At + i] = 1;
+      }
     }
     for (unsigned byte = 0; byte < sizeof bitmap; ++byte)
       out[kChannelsInfoBitmapAt + i * sizeof(uint32_t) + byte] = uint8_t(bitmap >> (8 * byte));
@@ -1126,6 +1145,28 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       // and report the real link through the following gets/events.
       a.error = 0;
       return a;
+    case kVirtualIfCreate: {
+      if (!s.awdlEnabled) {
+        a.error = kErrUnsupported;
+        return a;
+      }
+      uint8_t req[kVirtualIfCreateBytes] = {};
+      if (rq.length < kVirtualIfCreateBytes) { a.error = kErrInval; return a; }
+      if ((a.error = copyIn(rq, io, req, sizeof req))) return a;
+      const uint32_t ver = uint32_t(req[0]) | (uint32_t(req[1]) << 8) | (uint32_t(req[2]) << 16) | (uint32_t(req[3]) << 24);
+      const uint32_t role = uint32_t(req[12]) | (uint32_t(req[13]) << 8) | (uint32_t(req[14]) << 16) | (uint32_t(req[15]) << 24);
+      uint8_t macOr = 0;
+      for (unsigned i = 0; i < 6; ++i) macOr |= req[4 + i];
+      // Live 26C5035r wifip2pd sends version == 0 or 1 with role == 6 (AWDL).
+      if (ver > 1u || role != kVirtualIfRoleAwdl || macOr == 0u) {
+        a.error = kErrInval;
+        return a;
+      }
+      a.virtualIfRole = role;
+      for (unsigned i = 0; i < 6; ++i) a.virtualIfMac[i] = req[4 + i];
+      a.effects |= kDoVirtualIfCreate;
+      return a;
+    }
     case kInfraEnumerated:
       if (s.accept & kAcceptInfraEnumerated) {
         a.accepted = true;
@@ -1156,6 +1197,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
   }
   case kCardCapabilities: {
     for (uint8_t b : kCapBits) scratch[b / 8] |= uint8_t(1u << (b % 8));
+    if (s.awdlEnabled) scratch[kCapAwdl / 8] |= uint8_t(1u << (kCapAwdl % 8));
     a.error = bytes(rq, io, scratch, kCapBytes, a);
     return a;
   }

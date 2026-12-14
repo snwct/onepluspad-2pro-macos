@@ -87,7 +87,9 @@
 #include <sys/kern_control.h>
 #include <sys/kpi_mbuf.h>
 #include "Sm8750WifiNet.h"
+#include "Sm8750WifiRadio.h"
 #include "SmmuStream.h"
+#include "WifiAwdlBridge.h"
 #include "WifiBa.h"
 #include "WifiBringup.h"
 #include "WifiChannels.h"
@@ -4082,8 +4084,18 @@ bool baEvent(uint32_t id, const uint8_t *payload, uint32_t length)
   return true;
 }
 
+bool awdlWmiEvent(uint32_t id, const uint8_t *payload, uint32_t length, uint64_t nowMs);
+
+bool awdlOnlyHook(void *, uint32_t id, const uint8_t *payload, uint32_t length, uint64_t now)
+{
+  if (awdlWmiEvent(id, payload, length, now)) return true;
+  if (level8Event(id, payload, length)) return true;
+  return false;
+}
+
 bool staHook(void *, uint32_t id, const uint8_t *payload, uint32_t length, uint64_t now)
 {
+  if (awdlWmiEvent(id, payload, length, now)) return true;
   if (level8Event(id, payload, length)) return true;
   if (baEvent(id, payload, length)) return true;
   if (bgScanEvent(id, payload, length)) return true;
@@ -4209,6 +4221,7 @@ IOLock *gPortLock;       // the 802.1X port: its client's unit, its requests, th
 sm8750_wifi_net_client gNetClient;
 sm8750_wifi_queue_handler gQueueHandler;
 bool gTxWaiting;              // under gTxLock
+bool gAwdlWorkPending;        // under gTxLock
 uint32_t gTxBudget, gNoBuffer, gRingFull, gTxStalls, gTxResumes;
 bool gNetAttached, gNetToldUp, gNetToldAny;
 NetQueue gTxQueue;       // frames of en0 and EAPOL frames of the port, for the ladder's thread to send
@@ -4781,6 +4794,507 @@ void netRegister()
   gNetCallLock = IOLockAlloc();
   gTxLock = IOLockAlloc();
 }
+
+// ============================================================== AWDL radio bridge (Sm8750WifiRadio.h)
+// All WMI/HTT/TCL hardware operations stay on Sm8750Wifi's ladder thread. External callers (Sm8750Wifi80211
+// and Sm8750AirLink) enqueue bounded mailbox items under leaf lock gAwdlTxLock and wake gTxQueue.
+// Lock order: gAwdlCallLock (callback serialization) -> {gAwdlTxLock, gTxLock} (disjoint leaf locks).
+constexpr uint32_t kAwdlInboxDataCap = 16;
+
+struct AwdlInbox {
+  bool configPending = false;
+  sm8750_wifi_awdl_config config{};
+  bool tmplPending = false;
+  uint8_t tmpl[SM8750_WIFI_AWDL_MAX_TEMPLATE] = {};
+  uint32_t tmplLen = 0;
+  uint32_t tmplIntervalMs = kAwdlDefaultSyncIntervalMs;
+  bool mifPending = false;
+  uint8_t mif[SM8750_WIFI_AWDL_MAX_TEMPLATE] = {};
+  uint32_t mifLen = 0;
+  uint32_t mifIntervalMs = kAwdlDefaultSyncIntervalMs;
+  AwdlPeerCmd peerQ[kAwdlPeerCmdQueueCap];
+  uint32_t peerHead = 0, peerCount = 0;
+  AwdlActionItem actionQ[kAwdlActionQueueCap];
+  uint32_t actionHead = 0, actionCount = 0;
+  AwdlDataItem dataQ[kAwdlInboxDataCap];
+  uint32_t dataHead = 0, dataCount = 0;
+  uint32_t inboxDataDrop = 0;
+  bool radioReadySnap = false;
+  uint8_t staMacSnap[6] = {};
+};
+
+IOLock *gAirLinkCreateLock;
+sm8750_wifi_airlink_create_fn gAirLinkCreateFn;
+void *gAirLinkCreateCtx;
+
+IOLock *gAwdlCallLock;
+IOLock *gAwdlTxLock;
+bool gAwdlAttached;
+sm8750_wifi_awdl_ops gAwdlOps;
+void *gAwdlCtx;
+WifiAwdlBridge *gAwdlBridge;
+AwdlInbox *gAwdlInbox;
+uint64_t gAwdlLastPropMs;
+uint32_t gAwdlLastPropState = 0xffffffffu;
+
+void awdlWakeLadder()
+{
+  if (!gTxLock) return;
+  IOLockLock(gTxLock);
+  gAwdlWorkPending = true;
+  if (gTxWaiting) IOLockWakeup(gTxLock, &gTxQueue, true);
+  IOLockUnlock(gTxLock);
+}
+
+void awdlRegister()
+{
+  if (!gAirLinkCreateLock) gAirLinkCreateLock = IOLockAlloc();
+  if (!gAwdlCallLock) gAwdlCallLock = IOLockAlloc();
+  if (!gAwdlTxLock) gAwdlTxLock = IOLockAlloc();
+  if (!gAwdlBridge) {
+    void *mem = IOMallocZeroData(sizeof(WifiAwdlBridge));
+    if (mem) gAwdlBridge = ::new (mem) WifiAwdlBridge();
+  }
+  if (!gAwdlInbox) {
+    void *mem = IOMallocZeroData(sizeof(AwdlInbox));
+    if (mem) gAwdlInbox = ::new (mem) AwdlInbox();
+  }
+}
+
+void awdlOnTxComplete(uint8_t vdevId, uint16_t peerId, uint32_t source, uint32_t reason)
+{
+  if (gAwdlBridge) gAwdlBridge->onTxComplete(vdevId, peerId, source, reason);
+}
+
+int awdlIoSendWmi(void *, const uint8_t *buf, uint32_t len)
+{
+  // Never starve STA (en0) control WMI when only 1 HTC credit remains and STA has a command queued.
+  if (gSta.outLength && gLink.endpoint > 0 && gLink.endpoint < int(kHtcEndpoints) &&
+      gLink.htc.ep[gLink.endpoint].credits <= 1) {
+    return 0;
+  }
+  return linkSendWmi(gLink, buf, len);
+}
+
+void awdlIoChannelChanged(void *, uint32_t freqMhz, uint8_t ch, uint8_t bwMhz)
+{
+  if (!gAwdlCallLock) return;
+  IOLockLock(gAwdlCallLock);
+  if (gAwdlAttached && gAwdlOps.channel_changed) gAwdlOps.channel_changed(gAwdlCtx, freqMhz, ch, bwMhz);
+  IOLockUnlock(gAwdlCallLock);
+}
+
+void awdlIoPeerState(void *, const uint8_t mac[6], bool active)
+{
+  if (!gAwdlCallLock) return;
+  IOLockLock(gAwdlCallLock);
+  if (gAwdlAttached && gAwdlOps.peer_state) gAwdlOps.peer_state(gAwdlCtx, mac, active ? 1 : 0);
+  IOLockUnlock(gAwdlCallLock);
+}
+
+void awdlIoRxAction(void *, const sm8750_wifi_awdl_rx_action *meta, const uint8_t *frame, uint32_t len)
+{
+  if (!gAwdlCallLock) return;
+  IOLockLock(gAwdlCallLock);
+  if (gAwdlAttached && gAwdlOps.rx_action) gAwdlOps.rx_action(gAwdlCtx, meta, frame, len);
+  IOLockUnlock(gAwdlCallLock);
+}
+
+void awdlIoRxData(void *, const sm8750_wifi_awdl_rx_data *meta, const uint8_t *payload, uint32_t len)
+{
+  if (!gAwdlCallLock) return;
+  IOLockLock(gAwdlCallLock);
+  if (gAwdlAttached && gAwdlOps.rx_data) gAwdlOps.rx_data(gAwdlCtx, meta, payload, len);
+  IOLockUnlock(gAwdlCallLock);
+}
+
+bool awdlIoSetRxFilter(void *, uint32_t radio, bool awdlRx)
+{
+  if (!gL8.on || !gL8.selectionSent || radio >= kRxRadios) return false;
+  uint8_t m[kHttRxSelectionWords * 4];
+  const uint32_t n = httBuildRxSelection(m, sizeof m, radio, awdlRx);
+  return n && linkSendHtt(gLink, m, n) == 1;
+}
+
+AwdlBridgeIo awdlBridgeIo()
+{
+  AwdlBridgeIo io;
+  io.sendWmi = awdlIoSendWmi;
+  io.onChannelChanged = awdlIoChannelChanged;
+  io.onPeerState = awdlIoPeerState;
+  io.onRxAction = awdlIoRxAction;
+  io.onRxData = awdlIoRxData;
+  io.setRxFilter = awdlIoSetRxFilter;
+  return io;
+}
+
+__attribute__((noinline)) bool awdlWmiEvent(uint32_t id, const uint8_t *payload, uint32_t length, uint64_t now)
+{
+  if (!gAwdlBridge) return false;
+  const AwdlBridgeIo io = awdlBridgeIo();
+  return gAwdlBridge->onWmiEvent(id, payload, length, nowUs(), &io, now);
+}
+
+__attribute__((noinline)) void awdlDrainInbox()
+{
+  if (!gAwdlBridge || !gAwdlInbox || !gAwdlTxLock) return;
+  IOLockLock(gAwdlTxLock);
+  if (gAwdlInbox->configPending) {
+    gAwdlBridge->setDesiredConfig(gAwdlInbox->config);
+    gAwdlInbox->configPending = false;
+  }
+  if (gAwdlInbox->tmplPending) {
+    gAwdlBridge->setSyncTemplate(gAwdlInbox->tmpl, gAwdlInbox->tmplLen, gAwdlInbox->tmplIntervalMs);
+    gAwdlInbox->tmplPending = false;
+  }
+  if (gAwdlInbox->mifPending) {
+    gAwdlBridge->setMifTemplate(gAwdlInbox->mif, gAwdlInbox->mifLen, gAwdlInbox->mifIntervalMs);
+    gAwdlInbox->mifPending = false;
+  }
+  while (gAwdlInbox->peerCount > 0) {
+    const AwdlPeerCmd &c = gAwdlInbox->peerQ[gAwdlInbox->peerHead];
+    if (!gAwdlBridge->enqueuePeerCmd(c.add, c.mac, c.flags)) break;
+    gAwdlInbox->peerHead = (gAwdlInbox->peerHead + 1) % kAwdlPeerCmdQueueCap;
+    --gAwdlInbox->peerCount;
+  }
+  while (gAwdlInbox->actionCount > 0) {
+    const AwdlActionItem &a = gAwdlInbox->actionQ[gAwdlInbox->actionHead];
+    if (!gAwdlBridge->enqueueAction(a.frame, a.length, a.freqMhz)) break;
+    gAwdlInbox->actionHead = (gAwdlInbox->actionHead + 1) % kAwdlActionQueueCap;
+    --gAwdlInbox->actionCount;
+  }
+  while (gAwdlInbox->dataCount > 0) {
+    const AwdlDataItem &d = gAwdlInbox->dataQ[gAwdlInbox->dataHead];
+    if (!gAwdlBridge->enqueueData(d.dstMac, d.etherType, d.payload, d.length)) break;
+    gAwdlInbox->dataHead = (gAwdlInbox->dataHead + 1) % kAwdlInboxDataCap;
+    --gAwdlInbox->dataCount;
+  }
+  if (gAwdlInbox->inboxDataDrop) {
+    gAwdlBridge->stats.tx_data_drop += gAwdlInbox->inboxDataDrop;
+    gAwdlInbox->inboxDataDrop = 0;
+  }
+  IOLockUnlock(gAwdlTxLock);
+}
+
+__attribute__((noinline)) void awdlPublishProperty(IOService *owner, uint64_t now, bool force)
+{
+  if (!owner || !gAwdlBridge) return;
+  const uint32_t st = uint32_t(gAwdlBridge->state);
+  const bool stateChanged = (st != gAwdlLastPropState);
+  // Throttle periodic IORegistry telemetry updates to 2 s (state transitions always publish immediately).
+  if (!force && !stateChanged && now < gAwdlLastPropMs + 2000u) return;
+  gAwdlLastPropState = st;
+  gAwdlLastPropMs = now;
+  const sm8750_wifi_awdl_stats &s = gAwdlBridge->stats;
+  char line[416];
+  snprintf(line, sizeof line,
+           "state=%u.%u up=%u type=%u freq=%u st=%u peers=%u tsf=%u rx_act=%u tx_act=%u/%u(to=%u,st=%u) rx_data=%u(snap=%u,amsdu=%u) tx_data=%u/%u(ok=%u,er=%u,rt=%u,fw=%u,r=%#x) td=%u rxf=%#x dp=rxd:%u/reo:%u/err:%u/rxe:%u ed=%u/%u/%u(c=%u/%u,p=%u,e=%u,d=%u,l=%u,i13=%#x,fc=%#x) lr=%u/%u",
+           st, unsigned(gAwdlBridge->subStep), s.vdev_up, s.vdev_type, s.freq_mhz, s.last_start_status, s.peers_active,
+           s.hw_tsf_seen, s.rx_action, s.tx_action_ok, s.tx_action_err, s.tx_action_timeout, s.last_tx_act_status,
+           s.rx_data, s.rx_rfc1042_stripped, gAwdlBridge->rxAmsduSubframes, s.tx_data_ok, s.tx_data_drop,
+           s.tx_data_tqm_ok, s.tx_data_tqm_err, gAwdlBridge->txDataRetries, s.tx_data_fw_rel, s.last_tx_data_reason,
+           s.teardowns, unsigned(gAwdlBridge->rxFilterMask),
+           gDp.st.relBySource[kDpRelSrcRxdma], gDp.st.relBySource[kDpRelSrcReo],
+           gHttPlanned ? gHtt.errorsSeen : 0u, gDp.st.rxErrors, gDp.st.errDstDelivered, gDp.st.errDstLinks,
+           gDp.st.errDstBufRecycled, gDp.st.errDstCoalesced, gDp.st.errDstCoalesceDrop, gDp.st.lastErrDstPush,
+           gDp.st.lastErrDstCode, gDp.st.lastErrDstDecap, gDp.st.lastErrDstLen, gDp.st.lastErrDstInfo13,
+           gDp.st.lastErrDstFc, gDp.st.excLinksReturned, gDp.st.excLinkReturnFull);
+  owner->setProperty("sm8750-awdl", line);
+  if (stateChanged) note("level 8: AWDL %s", line);
+}
+
+__attribute__((noinline)) void awdlTurn(IOService *owner, uint64_t now)
+{
+  if (!gAwdlBridge || !gAwdlInbox || !gAwdlTxLock) return;
+  awdlDrainInbox();
+  const AwdlBridgeIo io = awdlBridgeIo();
+  gAwdlBridge->step(io, now, nowUs(), gHttPlanned ? &gHtt : nullptr);
+  awdlPublishProperty(owner, now, false);
+}
+
+__attribute__((noinline)) void awdlRadioUp(IOService *owner, uint32_t chains)
+{
+  if (!gAwdlBridge || !gAwdlInbox || !gAwdlCallLock || !gAwdlTxLock) return;
+  if (!gAwdlBridge->dmaReady && !gAwdlBridge->initDma(gArena)) {
+    note("level 8: AWDL DMA allocation failed (arena %u/%u)", gArena.used, gArena.bytes);
+    return;
+  }
+  gAwdlBridge->setRadioReady(true, chains, kWmiPdevIdSoc);
+  IOLockLock(gAwdlCallLock);
+  IOLockLock(gAwdlTxLock);
+  gAwdlInbox->radioReadySnap = true;
+  for (unsigned i = 0; i < 6; ++i) gAwdlInbox->staMacSnap[i] = gLink.vdevMac[i];
+  const uint8_t mac[6] = {gLink.vdevMac[0], gLink.vdevMac[1], gLink.vdevMac[2],
+                          gLink.vdevMac[3], gLink.vdevMac[4], gLink.vdevMac[5]};
+  IOLockUnlock(gAwdlTxLock);
+  if (gAwdlAttached && gAwdlOps.radio_state) gAwdlOps.radio_state(gAwdlCtx, 1, mac);
+  IOLockUnlock(gAwdlCallLock);
+  awdlPublishProperty(owner, nowMs(), true);
+}
+
+__attribute__((noinline)) void awdlShutdownBounded(IOService *owner, uint32_t maxMs,
+                                                    uint32_t stepTimeoutMs = kAwdlStepTimeoutMs)
+{
+  if (!gAwdlBridge || !gAwdlInbox || !gAwdlCallLock || !gAwdlTxLock) return;
+  if (gAwdlBridge->state != AwdlState::Off) {
+    // Keep AWDL WMI event delivery active across bounded teardown without touching finished STA state.
+    gLink.hook = awdlOnlyHook;
+    const uint64_t deadline = nowMs() + maxMs;
+    gAwdlBridge->beginShutdown(nowMs(), stepTimeoutMs);
+    while (gAwdlBridge->state != AwdlState::Off && nowMs() < deadline) {
+      if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) break;
+      const uint64_t now = nowMs();
+      linkRun(gLink, now);
+      if (gDpPlanned && gDp.programmed) {
+        dpPollEx(
+            gDp, gChipIo, [](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) {}, awdlOnTxComplete, false);
+      }
+      awdlTurn(owner, now);
+      if (gAwdlBridge->state == AwdlState::Off) break;
+      // Match Sm8750Wifi ladder's 2 ms WBM/WMI poll cadence from Wi-Fi pin 3365412e Sm8750Wifi.cpp.
+      IOSleep(2);
+    }
+  }
+  gAwdlBridge->setRadioReady(false, 0, 0);
+  IOLockLock(gAwdlCallLock);
+  IOLockLock(gAwdlTxLock);
+  gAwdlInbox->radioReadySnap = false;
+  IOLockUnlock(gAwdlTxLock);
+  static const uint8_t kZeroMac[6] = {};
+  if (gAwdlAttached && gAwdlOps.radio_state) gAwdlOps.radio_state(gAwdlCtx, 0, kZeroMac);
+  IOLockUnlock(gAwdlCallLock);
+  awdlPublishProperty(owner, nowMs(), true);
+}
+
+bool awdlNeedsFastWake()
+{
+  if (!gAwdlBridge) return false;
+  if (gAwdlBridge->needsFastWake()) return true;
+  if (gAwdlInbox && gAwdlTxLock) {
+    IOLockLock(gAwdlTxLock);
+    const bool pending = gAwdlInbox->configPending || gAwdlInbox->tmplPending || gAwdlInbox->mifPending ||
+                         gAwdlInbox->peerCount > 0 || gAwdlInbox->actionCount > 0 || gAwdlInbox->dataCount > 0;
+    IOLockUnlock(gAwdlTxLock);
+    if (pending) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+extern "C" int sm8750_wifi_airlink_register_create(sm8750_wifi_airlink_create_fn fn, void *ctx)
+{
+  if (!gAirLinkCreateLock || !fn) return EINVAL;
+  IOLockLock(gAirLinkCreateLock);
+  if (gAirLinkCreateFn) {
+    IOLockUnlock(gAirLinkCreateLock);
+    return EBUSY;
+  }
+  gAirLinkCreateFn = fn;
+  gAirLinkCreateCtx = ctx;
+  IOLockUnlock(gAirLinkCreateLock);
+  return 0;
+}
+
+extern "C" void sm8750_wifi_airlink_unregister_create(void *ctx)
+{
+  if (!gAirLinkCreateLock) return;
+  IOLockLock(gAirLinkCreateLock);
+  if (gAirLinkCreateCtx == ctx) {
+    gAirLinkCreateFn = nullptr;
+    gAirLinkCreateCtx = nullptr;
+  }
+  IOLockUnlock(gAirLinkCreateLock);
+}
+
+extern "C" int sm8750_wifi_airlink_available(void)
+{
+  if (!gAirLinkCreateLock) return 0;
+  IOLockLock(gAirLinkCreateLock);
+  const int avail = gAirLinkCreateFn != nullptr ? 1 : 0;
+  IOLockUnlock(gAirLinkCreateLock);
+  return avail;
+}
+
+extern "C" int sm8750_wifi_airlink_request_create(const uint8_t mac[6], uint32_t role)
+{
+  if (!gAirLinkCreateLock || !mac) return ENODEV;
+  IOLockLock(gAirLinkCreateLock);
+  const int rc = gAirLinkCreateFn ? gAirLinkCreateFn(gAirLinkCreateCtx, mac, role) : ENODEV;
+  IOLockUnlock(gAirLinkCreateLock);
+  return rc;
+}
+
+extern "C" int sm8750_wifi_awdl_attach(const struct sm8750_wifi_awdl_ops *ops, void *ctx)
+{
+  if (!gAwdlCallLock || !gAwdlTxLock || !gAwdlInbox || !ops || ops->version != SM8750_WIFI_AWDL_VERSION) return EINVAL;
+  IOLockLock(gAwdlCallLock);
+  if (gAwdlAttached) {
+    IOLockUnlock(gAwdlCallLock);
+    return EBUSY;
+  }
+  gAwdlOps = *ops;
+  gAwdlCtx = ctx;
+  gAwdlAttached = true;
+  IOLockLock(gAwdlTxLock);
+  const bool ready = gAwdlInbox->radioReadySnap;
+  uint8_t mac[6];
+  for (unsigned i = 0; i < 6; ++i) mac[i] = gAwdlInbox->staMacSnap[i];
+  IOLockUnlock(gAwdlTxLock);
+  if (gAwdlOps.radio_state) gAwdlOps.radio_state(gAwdlCtx, ready ? 1 : 0, mac);
+  IOLockUnlock(gAwdlCallLock);
+  return 0;
+}
+
+extern "C" void sm8750_wifi_awdl_detach(void *ctx)
+{
+  if (!gAwdlCallLock) return;
+  IOLockLock(gAwdlCallLock);
+  const bool owned = gAwdlAttached && gAwdlCtx == ctx;
+  if (owned) {
+    gAwdlAttached = false;
+    bzero(&gAwdlOps, sizeof gAwdlOps);
+    gAwdlCtx = nullptr;
+  }
+  IOLockUnlock(gAwdlCallLock);
+  if (!owned) return;
+  if (gAwdlTxLock && gAwdlInbox) {
+    IOLockLock(gAwdlTxLock);
+    bzero(&gAwdlInbox->config, sizeof gAwdlInbox->config);
+    gAwdlInbox->config.enabled = 0;
+    gAwdlInbox->configPending = true;
+    IOLockUnlock(gAwdlTxLock);
+    awdlWakeLadder();
+  }
+}
+
+extern "C" int sm8750_wifi_awdl_configure(const struct sm8750_wifi_awdl_config *cfg)
+{
+  if (!gAwdlTxLock || !gAwdlInbox || !cfg) return EINVAL;
+  IOLockLock(gAwdlTxLock);
+  gAwdlInbox->config = *cfg;
+  gAwdlInbox->configPending = true;
+  IOLockUnlock(gAwdlTxLock);
+  awdlWakeLadder();
+  return 0;
+}
+
+extern "C" int sm8750_wifi_awdl_set_sync_template(const uint8_t *frame, uint32_t length, uint32_t interval_ms)
+{
+  if (!gAwdlTxLock || !gAwdlInbox) return ENODEV;
+  if (length && (!frame || length > SM8750_WIFI_AWDL_MAX_TEMPLATE)) return EINVAL;
+  IOLockLock(gAwdlTxLock);
+  if (length) __builtin_memcpy(gAwdlInbox->tmpl, frame, length);
+  gAwdlInbox->tmplLen = length;
+  gAwdlInbox->tmplIntervalMs = interval_ms;
+  gAwdlInbox->tmplPending = true;
+  IOLockUnlock(gAwdlTxLock);
+  awdlWakeLadder();
+  return 0;
+}
+
+extern "C" int sm8750_wifi_awdl_set_mif_template(const uint8_t *frame, uint32_t length, uint32_t interval_ms)
+{
+  if (!gAwdlTxLock || !gAwdlInbox) return ENODEV;
+  if (length && (!frame || length > SM8750_WIFI_AWDL_MAX_TEMPLATE)) return EINVAL;
+  IOLockLock(gAwdlTxLock);
+  if (length) __builtin_memcpy(gAwdlInbox->mif, frame, length);
+  gAwdlInbox->mifLen = length;
+  gAwdlInbox->mifIntervalMs = interval_ms;
+  gAwdlInbox->mifPending = true;
+  IOLockUnlock(gAwdlTxLock);
+  awdlWakeLadder();
+  return 0;
+}
+
+extern "C" int sm8750_wifi_awdl_add_peer(const uint8_t mac[6], uint32_t flags)
+{
+  if (!gAwdlTxLock || !gAwdlInbox || !mac) return EINVAL;
+  IOLockLock(gAwdlTxLock);
+  if (gAwdlInbox->peerCount >= kAwdlPeerCmdQueueCap) {
+    IOLockUnlock(gAwdlTxLock);
+    return ENOBUFS;
+  }
+  AwdlPeerCmd &c = gAwdlInbox->peerQ[(gAwdlInbox->peerHead + gAwdlInbox->peerCount) % kAwdlPeerCmdQueueCap];
+  c.add = true;
+  for (unsigned i = 0; i < 6; ++i) c.mac[i] = mac[i];
+  c.flags = flags;
+  ++gAwdlInbox->peerCount;
+  IOLockUnlock(gAwdlTxLock);
+  awdlWakeLadder();
+  return 0;
+}
+
+extern "C" int sm8750_wifi_awdl_send_action(const uint8_t *frame, uint32_t length, uint32_t freq_mhz)
+{
+  if (!gAwdlTxLock || !gAwdlInbox || !frame || length < 24 || length > SM8750_WIFI_AWDL_MAX_ACTION) return EINVAL;
+  IOLockLock(gAwdlTxLock);
+  if (gAwdlInbox->actionCount >= kAwdlActionQueueCap) {
+    IOLockUnlock(gAwdlTxLock);
+    return ENOBUFS;
+  }
+  AwdlActionItem &a = gAwdlInbox->actionQ[(gAwdlInbox->actionHead + gAwdlInbox->actionCount) % kAwdlActionQueueCap];
+  a.freqMhz = freq_mhz;
+  a.length = uint16_t(length);
+  __builtin_memcpy(a.frame, frame, length);
+  ++gAwdlInbox->actionCount;
+  IOLockUnlock(gAwdlTxLock);
+  awdlWakeLadder();
+  return 0;
+}
+
+extern "C" int sm8750_wifi_awdl_send_data(const uint8_t dst_mac[6], uint16_t ether_type, const uint8_t *payload, uint32_t length)
+{
+  if (!gAwdlTxLock || !gAwdlInbox || !dst_mac || length > SM8750_WIFI_AWDL_MAX_PAYLOAD || (length && !payload)) return EINVAL;
+  IOLockLock(gAwdlTxLock);
+  if (gAwdlInbox->dataCount >= kAwdlInboxDataCap) {
+    ++gAwdlInbox->inboxDataDrop;
+    IOLockUnlock(gAwdlTxLock);
+    return ENOBUFS;
+  }
+  AwdlDataItem &d = gAwdlInbox->dataQ[(gAwdlInbox->dataHead + gAwdlInbox->dataCount) % kAwdlInboxDataCap];
+  for (unsigned i = 0; i < 6; ++i) d.dstMac[i] = dst_mac[i];
+  d.etherType = ether_type;
+  d.length = uint16_t(length);
+  if (length) __builtin_memcpy(d.payload, payload, length);
+  ++gAwdlInbox->dataCount;
+  IOLockUnlock(gAwdlTxLock);
+  awdlWakeLadder();
+  return 0;
+}
+
+extern "C" void sm8750_wifi_awdl_get_country(char cc[4])
+{
+  if (!cc) return;
+  char alpha2[3] = {};
+  if (sm8750_wifi_country(alpha2, nullptr) == 0 && alpha2[0] && alpha2[1]) {
+    cc[0] = alpha2[0];
+    cc[1] = alpha2[1];
+    cc[2] = '\0';
+    cc[3] = '\0';
+    return;
+  }
+  cc[0] = 'X';
+  cc[1] = '0';
+  cc[2] = '\0';
+  cc[3] = '\0';
+}
+
+extern "C" int sm8750_wifi_awdl_get_sta_state(struct sm8750_wifi_sta_state *out)
+{
+  if (!out) return EINVAL;
+  bzero(out, sizeof *out);
+  struct sm8750_wifi_assoc_snapshot snap{};
+  if (sm8750_wifi_assoc_snapshot(&snap) != 0 || !snap.associated) return 0;
+  out->associated = 1u;
+  out->channel = uint8_t(snap.channel <= 255u ? snap.channel : 0u);
+  out->bw_mhz = uint8_t(snap.bandwidth_mhz <= 255u ? snap.bandwidth_mhz : 20u);
+  out->ht40_above = snap.ht40_above ? 1u : 0u;
+  __builtin_memcpy(out->bssid, snap.bssid, sizeof out->bssid);
+  return 0;
+}
+
+namespace {
 
 // ---- the ladder's side ----
 // The LINK message of the moment.
@@ -5423,7 +5937,8 @@ bool level8Transmit()
       else if (!gDp.txReady || (!f->eapol && !gSta.authorized)) netQueuePop(gTxQueue, false);
       else {
         const uint32_t noBuffer = gDp.st.txNoBuffer, ringFull = gDp.st.txRingFull;
-        if (dpSend(gDp, gChipIo, f->bytes, f->length)) netQueuePop(gTxQueue, true);
+        if (gDp.freeTx == kDpTxBuffers) dpReapTxEx(gDp, gChipIo, awdlOnTxComplete);
+        if (dpSend(gDp, gChipIo, f->bytes, f->length, awdlOnTxComplete)) netQueuePop(gTxQueue, true);
         else {
           gNoBuffer += gDp.st.txNoBuffer - noBuffer;
           gRingFull += gDp.st.txRingFull - ringFull;
@@ -5446,8 +5961,21 @@ bool level8Transmit()
 void waitForTx(bool blocked)
 {
   IOLockLock(gTxLock);
+  if (gAwdlWorkPending) {
+    gAwdlWorkPending = false;
+    IOLockUnlock(gTxLock);
+    return;
+  }
   if (netShouldWait(gTxQueue, blocked)) {
-    if (dpTrafficPending(gDp)) {
+    bool awdlReady = false;
+    if (gAwdlBridge && gAwdlBridge->hasReadyTx()) {
+      const int32_t cr = (gLink.endpoint > 0 && gLink.endpoint < int(kHtcEndpoints))
+                             ? gLink.htc.ep[gLink.endpoint].credits
+                             : 0;
+      const int32_t minCr = gSta.outLength ? 2 : 1;  // Match awdlIoSendWmi() STA credit reserve
+      awdlReady = cr >= minCr;
+    }
+    if (dpTrafficPending(gDp) || awdlReady) {
       IOLockUnlock(gTxLock);
       return;
     }
@@ -5461,6 +5989,8 @@ void waitForTx(bool blocked)
   IOLockUnlock(gTxLock);
 }
 
+IOService *gLevel7Owner;
+
 // One turn of level 8 on the ladder's thread.
 bool level8Turn(uint64_t now)
 {
@@ -5468,9 +5998,20 @@ bool level8Turn(uint64_t now)
   stackMark();
   level8Selection();
   level8Follow(now);   // the association's answer of this turn first: message 1 may be in the same turn's frames
-  dpPoll(gDp, gChipIo, [&](uint32_t kind, const uint8_t *frame, uint32_t length) { level8Deliver(kind, frame, length, now); });
+  const bool awdlRx = gAwdlBridge && gAwdlBridge->rxActive();
+  const bool strictEn0 = awdlRx || (gAwdlBridge && gAwdlBridge->rxFilterDirty());
+  const AwdlBridgeIo aio = awdlBridgeIo();
+  dpPollEx(
+      gDp, gChipIo,
+      [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t length) {
+        if (gAwdlBridge && gAwdlBridge->onRxData(aio, meta, frame, length)) return;
+        if (dpAllowEn0Frame(kind, meta, gL8.live, gSta.rsn, gSta.bssid, gLink.vdevMac, strictEn0 || meta.fromErrDst))
+          level8Deliver(kind, frame, length, now);
+      },
+      awdlOnTxComplete, awdlRx);
   level8Follow(now);
   level8Requests(now);
+  awdlTurn(gLevel7Owner, now);
   const bool blocked = level8Transmit();
   if (gL8.live && gL8.nextPointers && now >= gL8.nextPointers) {
     level8Pointers(now, "after the association");
@@ -6015,6 +6556,7 @@ __attribute__((noinline)) void ladderReset()
   gStaPlanned = false;
   gL7EndedOnRequest = false;
   renew(gL8);
+  if (gAwdlBridge) gAwdlBridge->resetRadioPass();
   renew(gRates);
   renew(gVdevCounters);
   gSyncAfterLevel5 = 0;   // levels 4 and 5 hold their lines again (sm8750-wifi-defer=3), as at the boot
@@ -6024,13 +6566,18 @@ __attribute__((noinline)) void ladderReset()
 // link stops or the chip dies. Not inlined into level7, whose frame stays small (the ladder's 16 KiB stack).
 void countryTurn(IOService *owner, uint64_t now, bool joining);
 
-__attribute__((noinline)) const char *rejoinWait(IOService *owner, uint32_t waitMs, bool &stoppedOnRequest)
+__attribute__((noinline)) const char *rejoinWait(IOService *owner, uint32_t waitMs, bool &stoppedOnRequest,
+                                                 uint64_t &stopRequestedAt)
 {
   const uint64_t until = nowMs() + waitMs;
   while (nowMs() < until) {
     const uint64_t now = nowMs();
-    if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) || gUserControl.radioStop()) {
       stoppedOnRequest = true;
+      if (!stopRequestedAt) stopRequestedAt = now;
+      if (gArgs.level >= 8 && gAwdlBridge && gAwdlBridge->state != AwdlState::Off) {
+        gAwdlBridge->beginShutdown(now, 200u);
+      }
       return nullptr;
     }
     if (!gUserControl.allowed(gUserControl.read())) return nullptr;
@@ -6043,7 +6590,9 @@ __attribute__((noinline)) const char *rejoinWait(IOService *owner, uint32_t wait
       gChipDead = true;
       return "the chip died";
     }
-    IOSleep(20);
+    // Preserve the 20 ms between-join idle cadence from Wi-Fi pin 3365412e Sm8750Wifi.cpp.
+    if (gL8.on && awdlNeedsFastWake()) waitForTx(false);
+    else IOSleep(20);
   }
   return nullptr;
 }
@@ -6224,7 +6773,11 @@ int level7(IOService *owner)
     gCountryServing = 0;
   }
   const uint64_t started = nowMs();
-  if (gArgs.level >= 8) level8Begin(started);
+  gLevel7Owner = owner;
+  if (gArgs.level >= 8) {
+    level8Begin(started);
+    awdlRadioUp(owner, o.chains);
+  }
   // The rejoin (level 8, sm8750-wifi-rejoin): one join per pass of this loop; after an association ends, the next pass waits
   // its back-off and joins again from the profile. The reorder queues alternate between two blocks of the window, so a new
   // peer's queues never reuse the memory of the one just deleted.
@@ -6234,6 +6787,7 @@ int level7(IOService *owner)
   // (a restart's pass begins after the wake that began it: that wake is not one this pass slept through)
   uint32_t joins = 0, rejoinStep = 0, wakesSeen = gWakes, sleepsSeen = gSleeps;
   bool stoppedOnRequest = false;
+  uint64_t stopRequestedAt = 0;
   uint64_t firstOpenAt = 0;
   const char *why = nullptr;
   uint32_t sendWaits = 0;
@@ -6257,7 +6811,12 @@ int level7(IOService *owner)
   for (;;) {
     const uint32_t user = gUserControl.read();
     if (gUserControl.radioStop() || __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {
+      const uint64_t now = nowMs();
       stoppedOnRequest = true;
+      if (!stopRequestedAt) stopRequestedAt = now;
+      if (gArgs.level >= 8 && gAwdlBridge && gAwdlBridge->state != AwdlState::Off) {
+        gAwdlBridge->beginShutdown(now, 200u);
+      }
       break;
     }
     const uint64_t now = nowMs();
@@ -6276,7 +6835,9 @@ int level7(IOService *owner)
     if ((request.nativeOwner && gArgs.bgScanS) || gLive.bgRide) bgScanTurn(owner, now, 0, false, true);
     liveScanTurn(owner, now, true);
     if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) { why = "the idle firmware stopped"; break; }
-    IOSleep(20);
+    // Preserve the 20 ms between-join idle cadence from Wi-Fi pin 3365412e Sm8750Wifi.cpp.
+    if (gL8.on && awdlNeedsFastWake()) waitForTx(false);
+    else IOSleep(20);
   }
   if (stoppedOnRequest || why) break;
   ++joins;
@@ -6389,20 +6950,45 @@ int level7(IOService *owner)
            gArgs.dropTest);
       if (!simulateNotOurs) staStop(gSta, now);   // the teardown sends our deauthentication: the access point drops us as it would on its own
     }
-    if (!stopping && (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) || levelLate())) {
-      const bool requested = __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) != 0;
-      if (requested) stoppedOnRequest = true;
-      note("level 7: %s during %s: the join is taken down",
-           requested ? (gStopWhy[0] == 's' && gStopWhy[1] == 'h' ? "a shutdown or restart asked the radio to stop"
-                                                                 : "a suspend asked the radio to stop")
-                     : "the level's hard deadline passed",
-           staStepName(gSta.step));
-      // a suspend's power hook waits 2.5 s for this thread: each answer of the teardown is then waited for 300 ms at most
-      staStop(gSta, now, requested ? 300u : 0u);
+    const bool sysStopRequested = __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) != 0;
+    const bool wantRadioStop = sysStopRequested || gUserControl.radioStop();
+    if (wantRadioStop) {
+      if (gUserControl.radioStop() && !userStopped) {
+        userStop = user;
+        userStopped = true;
+        userStopScans();
+      }
+      if (!stoppedOnRequest) {
+        stoppedOnRequest = true;
+        if (!stopRequestedAt) stopRequestedAt = now;
+        // Begin AWDL teardown concurrently under the same power-hook budget even if STA is already stopping.
+        if (gArgs.level >= 8 && gAwdlBridge && gAwdlBridge->state != AwdlState::Off) {
+          gAwdlBridge->beginShutdown(now, 200u);
+        }
+      }
+      if (!stopping) {
+        note("level 7: %s during %s: the join is taken down",
+             sysStopRequested
+                 ? (gStopWhy[0] == 's' && gStopWhy[1] == 'h' ? "a shutdown or restart asked the radio to stop"
+                                                              : "a suspend asked the radio to stop")
+                 : "user radio stop asked the radio to stop",
+             staStepName(gSta.step));
+        // a suspend's power hook waits 2.5 s for this thread: each answer of the teardown is then waited for 300 ms at most
+        staStop(gSta, now, 300u);
+        stopping = true;
+        stopAt = now;
+      }
+    } else if (!stopping && levelLate()) {
+      note("level 7: the level's hard deadline passed during %s: the join is taken down", staStepName(gSta.step));
+      staStop(gSta, now, 0u);
+      if (gArgs.level >= 8 && gAwdlBridge && gAwdlBridge->state != AwdlState::Off) {
+        gAwdlBridge->beginShutdown(now, kAwdlStepTimeoutMs);
+      }
       stopping = true;
       stopAt = now;
     }
-    if (stopping && now > stopAt + (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) ? 1500u : 8000u)) {
+    const uint64_t stopCapBase = (stoppedOnRequest && stopRequestedAt) ? stopRequestedAt : stopAt;
+    if (stopping && now > stopCapBase + (stoppedOnRequest ? 1500u : 8000u)) {
       why = "the teardown did not finish in time";
       break;
     }
@@ -6455,7 +7041,7 @@ int level7(IOService *owner)
       break;
     }
     // Preserve the level 7 association/profile cadence from Wi-Fi pin 3365412e Sm8750Wifi.cpp.
-    if (gL8.on && gSta.step != kStaProfileWait) waitForTx(txBlocked);
+    if (gL8.on && (gSta.step != kStaProfileWait || awdlNeedsFastWake())) waitForTx(txBlocked);
     else IOSleep(gSta.step == kStaProfileWait ? 20 : 2);
   }
   // the next pass may be a rejoin whose own scans need the radio, or the loop's end
@@ -6496,7 +7082,8 @@ int level7(IOService *owner)
       continue;
     }
   }
-  gLink.hook = nullptr;
+  // Keep AWDL WMI event delivery active across rejoinWait() and awdlShutdownBounded() without touching finished gSta.
+  gLink.hook = gArgs.level >= 8 ? awdlOnlyHook : nullptr;
   if (!why && !stoppedOnRequest && joinRequest().nativeOwner) {
     bool rearmed = false;
     if (notOurs && gArgs.level >= 8 && gArgs.rejoin && rejoinStep < 3 && gProfileLock) {
@@ -6533,7 +7120,7 @@ int level7(IOService *owner)
                                                     : wasUp ? "the station left (a stop or the 802.1X client's LEAVE)"
                                                             : staErrorName(gSta.error),
          waitMs / 1000);
-    why = rejoinWait(owner, waitMs, stoppedOnRequest);
+    why = rejoinWait(owner, waitMs, stoppedOnRequest, stopRequestedAt);
     if (!why && !stoppedOnRequest) continue;
   }
   break;
@@ -6560,7 +7147,27 @@ int level7(IOService *owner)
          "buffer rings filled to %u and %u; status buffers given back %u, error entries %u",
          gHtt.peerMaps, gHtt.peerUnmaps, gHtt.t2hMessages, gHtt.refillTaken, gHtt.macBufFilled[0], gHtt.macBufFilled[1],
          gHtt.statusRecycled, gHtt.errorsSeen);
-  if (gArgs.level >= 8) level8End(owner, nowMs());
+  if (gArgs.level >= 8) {
+    const bool radioStopRequested =
+        stoppedOnRequest || __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) != 0 || gUserControl.radioStop();
+    if (radioStopRequested) {
+      stoppedOnRequest = true;
+      if (!stopRequestedAt) stopRequestedAt = nowMs();
+    }
+    // Keep STA + AWDL + linkTeardown (<= 1000 ms) inside stopRadio()'s 2500 ms power-hook window:
+    // AWDL teardown starts in parallel at gStopRequested, so cap any residual wait at min(400 ms, 1500 ms - elapsed).
+    uint32_t awdlCapMs = kAwdlStepTimeoutMs;
+    if (stoppedOnRequest) {
+      const uint64_t now = nowMs();
+      const uint64_t elapsed = (stopRequestedAt && now >= stopRequestedAt) ? (now - stopRequestedAt) : 0ull;
+      const uint64_t rem = elapsed < 1500ull ? (1500ull - elapsed) : 0ull;
+      awdlCapMs = rem < 400ull ? uint32_t(rem) : 400u;
+    }
+    awdlShutdownBounded(owner, awdlCapMs, stoppedOnRequest ? 200u : kAwdlStepTimeoutMs);
+    level8End(owner, nowMs());
+  }
+  gLink.hook = nullptr;
+  gLevel7Owner = nullptr;
   char state[200];
   snprintf(state, sizeof state, "step %d %s%s%s; aid %u, status %u/%u, %s", at, staStepName(at), done ? "" : ": ",
            done ? "" : staErrorName(gSta.error), gSta.aid, gSta.authStatus, gSta.assocStatus, staDisconnectName(gSta.disconnect));
@@ -6735,7 +7342,8 @@ bool Sm8750Wifi::start(IOService *provider)
   setProperty("sm8750-wifi", gArgs.level, 32);
   // Level 7's join profile has a way in from level 6 on (the scan's list is what a join picks from); nothing reads it below.
   if (gArgs.level >= 6) registerJoinSysctl();
-  // en0's way in (Sm8750WifiNet.h) exists whenever Sm8750WifiEthernet may attach; the 802.1X port only with level 8.
+  // en0's way in (Sm8750WifiNet.h) and Sm8750AirLink's AWDL bridge exist before Sm8750Wifi registers.
+  awdlRegister();
   if (gArgs.level >= 6) netRegister();
   if (gArgs.level >= 8) portRegister();
   if (gArgs.level >= 8) registerPsSysctl();
