@@ -163,6 +163,7 @@ class NativeAdrenoUserClient final {
     uint32_t queue_base_=0;
     uint32_t context_=0;   /* this client's GPU context for NativeAdrenoRing::useContext */
     uint32_t source_=NativeAdrenoRingSourceExternal;   /* whose jobs the queue meter counts them as (setRenderServer) */
+    uint32_t client_flags_=0;   /* per-connection role flags ORed into deviceInfo() reply */
     /* A client owns a queue range once setScope() gave it one or it has submitted into the default one (a single client that never scopes
      * owns range 0). Before either, queue_base_ is only the default 0, which a scoped client may own, so a check of "this client's own
      * range" would test someone else's jobs. */
@@ -209,6 +210,9 @@ public:
      * else changes). Only while open; open() starts every connection as external. */
     void setRenderServer(bool render_server)
     {if(open_)source_=render_server?NativeAdrenoRingSourceRender:NativeAdrenoRingSourceExternal;}
+    void setClientFlags(uint32_t flags)
+    {if(open_)client_flags_=flags&(NativeAdrenoDeviceRenderServer|NativeAdrenoDeviceLargeClient);}
+    uint32_t clientFlags() const {return client_flags_;}
     uint32_t source() const {return source_;}
     /* Highest end address (exclusive) any mapping of this client has reached, 0 before the first. */
     uint64_t windowPeak() const {return window_peak_;}

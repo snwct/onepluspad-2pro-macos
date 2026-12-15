@@ -1139,10 +1139,14 @@ int main()
         CHECK(got.chip_id==0x44050001u && got.gmem_bytes==12u<<20 && got.gmem_base==0x4000000 && got.va_start==0x20000000ull &&
             got.va_size==0xE0000000ull && got.highest_bank_bit==16 && got.ubwc_swizzle==6 && got.macrotile_mode==1 && got.ubwc_version==5);
         CHECK(p.client.setScope(0,Base,0x4000)==kIOReturnSuccess && p.client.deviceInfo(&got)==kIOReturnSuccess &&
-            got.va_start==Base && got.va_size==0x4000);
+            got.va_start==Base && got.va_size==0x4000 && got.flags==NativeAdrenoDeviceClientIova);
+        p.client.setClientFlags(NativeAdrenoDeviceRenderServer|0xF000u);
+        CHECK(p.client.deviceInfo(&got)==kIOReturnSuccess && got.flags==(NativeAdrenoDeviceClientIova|NativeAdrenoDeviceRenderServer));
+        p.client.setClientFlags(NativeAdrenoDeviceLargeClient);
+        CHECK(p.client.deviceInfo(&got)==kIOReturnSuccess && got.flags==(NativeAdrenoDeviceClientIova|NativeAdrenoDeviceLargeClient));
         CHECK(p.client.dispatch(NativeAdrenoMethodGetDeviceInfo,nullptr,0,&got,sizeof(got)-1,&ringclock)==kIOReturnBadArgument);
         CHECK(p.client.close()==kIOReturnSuccess);
-        CHECK(p.client.deviceInfo(&got)==kIOReturnNotReady);
+        CHECK(p.client.clientFlags()==0 && p.client.deviceInfo(&got)==kIOReturnNotReady);
         ++blocks;
     }
     /* Two clients on one VM, submit object and ring (one per process): each maps only inside its own window and reports it as its VA,

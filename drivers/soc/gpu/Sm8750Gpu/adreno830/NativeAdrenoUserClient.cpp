@@ -272,7 +272,7 @@ IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
         {__atomic_store_n(&size_count_[i],uint64_t(0),__ATOMIC_RELAXED);__atomic_store_n(&size_bytes_[i],uint64_t(0),__ATOMIC_RELAXED);}
 #endif
     vm_=vm;submit_=submit;ring_=ring;input_bits_=input_bits;output_bits_=output_bits;
-    next_handle_=1;open_=true;retry_fence_=0;scanout_={};source_=NativeAdrenoRingSourceExternal;
+    next_handle_=1;open_=true;retry_fence_=0;scanout_={};source_=NativeAdrenoRingSourceExternal;client_flags_=0;
     queues_[0]={0,true};
     /* Each client is a new GPU context for the CP (the ring's context entry when the submitting client changes). */
     static uint32_t contexts;
@@ -320,7 +320,7 @@ IOReturn NativeAdrenoUserClient::close()
     NativeAdrenoDeleteMeta(entries_,Entry,entry_count_);NativeAdrenoDeleteMeta(fifo_,uint32_t,entry_count_);entry_count_=0;index_.release();
     fifo_head_=fifo_count_=fresh_=0;
     queue_base_=0;scoped_=used_=false;window_start_=window_bytes_=window_peak_=0;object_limit_=0;scanout_={};retry_fence_=0;
-    keep_objects_=keep_spans_=keep_pool_=0;source_=NativeAdrenoRingSourceExternal;
+    keep_objects_=keep_spans_=keep_pool_=0;source_=NativeAdrenoRingSourceExternal;client_flags_=0;
     open_=false;for(auto &queue:queues_)queue=Queue{};vm_=nullptr;submit_=nullptr;ring_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
     return kIOReturnSuccess;
 }
@@ -801,6 +801,7 @@ IOReturn NativeAdrenoUserClient::deviceInfo(NativeAdrenoAbiDeviceInfo *reply)
     if(!info_)return kIOReturnUnsupported;
     *reply=*info_;
     if(window_bytes_){reply->va_start=window_start_;reply->va_size=window_bytes_;}
+    reply->flags|=client_flags_;
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoUserClient::attachStatus(const NativeAdrenoStatus *status)

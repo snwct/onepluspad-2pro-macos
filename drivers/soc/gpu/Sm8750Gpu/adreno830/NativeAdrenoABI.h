@@ -129,8 +129,10 @@ struct NativeAdrenoAbiStatus {
 /* Fixed facts of the mounted GPU that the Vulkan driver needs and cannot derive: all come from the board code, which takes
  * them from the pinned sources (a6xx catalog, UBWC config, the programmed UCHE ranges), never from a guess. */
 enum {
-    NativeAdrenoDeviceClientIova = 1,     /* flags: the client chooses BO addresses (BoMap iova) */
-    NativeAdrenoDeviceCachedCoherent = 2  /* flags: unused until IO-coherent BO memory exists */
+    NativeAdrenoDeviceClientIova = 1,      /* flags: the client chooses BO addresses (BoMap iova) */
+    NativeAdrenoDeviceCachedCoherent = 2,  /* flags: unused until IO-coherent BO memory exists */
+    NativeAdrenoDeviceRenderServer = 4,    /* flags: this connection belongs to the render server */
+    NativeAdrenoDeviceLargeClient = 8      /* flags: this connection holds a large or decoder client slot */
 };
 struct NativeAdrenoAbiDeviceInfo {
     uint32_t chip_id;             /* ADRENO_CHIPID, e.g. 0x43050a01 */

@@ -705,6 +705,7 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,const char *&why)
         box->core.setAllocationCancel(&closing_);
         /* The queue meter's attribution (ARCHITECTURE 4.13.5): the render server's jobs, in whatever slot it got, against everyone's. */
         box->core.setRenderServer(render_server);
+        box->core.setClientFlags(NativeAdrenoClientRoleFlags(kernel || render_server,decoder,g.windows,slot));
         if(terms.reserve)
             (void)box->core.setReserve(NativeAdrenoVmRenderReserveObjects,NativeAdrenoVmRenderReserveSpans,
                 NativeAdrenoMemory::poolBytes()/NativeAdrenoPoolRenderShare);

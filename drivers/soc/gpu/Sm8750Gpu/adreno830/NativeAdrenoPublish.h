@@ -4,6 +4,7 @@
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "NativeAdrenoABI.h"
 #include "NativeAdrenoStatus.h"
 
 /* The C entry points of the ABI shell (NativeAdrenoPublish.cpp, NativeAdrenoAccelerator.cpp), ARCHITECTURE 2.2, 3.3, 6. The
@@ -426,6 +427,24 @@ static inline NativeAdrenoClientTerms NativeAdrenoClientTermsFor(bool kernel,boo
 {
     const bool own=kernel || render_server;
     return {NativeAdrenoClientObjectsFor(own,slot>=1 && slot<=NativeAdrenoLargeSlots),!own,!kernel && render_server && slot==0};
+}
+/* Client role bits added to NativeAdrenoAbiDeviceInfo::flags for this connection (NativeAdrenoUserClient::deviceInfo):
+ * - Render server (in whatever slot, including a restart outside slot 0) or kernel client: NativeAdrenoDeviceRenderServer.
+ * - VideoToolbox decoder (by role or dedicated decoder slot): NativeAdrenoDeviceLargeClient.
+ * - Slots 1..NativeAdrenoLargeSlots only when that aperture table sizes them strictly larger than an ordinary slot
+ *   (4G 352 vs 124 MiB, 16G 768 vs 320 MiB, 64G slot 1 2 GiB vs 1 GiB; not 256G where ordinary slots 4..62 are 4 GiB
+ *   and slots 1..3 are smaller overflow windows): NativeAdrenoDeviceLargeClient.
+ * - Everyone else (ordinary apps, including 256G 4 GiB ordinary slots and 2/1/1 GiB overflow slots): 0. */
+static inline uint32_t NativeAdrenoClientRoleFlags(bool render_server,bool decoder,
+    const NativeAdrenoClientWindow *windows,unsigned slot)
+{
+    if(render_server)return NativeAdrenoDeviceRenderServer;
+    if(decoder || (windows && NativeAdrenoIsDecoderSlot(windows,slot)))return NativeAdrenoDeviceLargeClient;
+    if(windows && slot>=1 && slot<=NativeAdrenoLargeSlots) {
+        const uint64_t ord=windows[NativeAdrenoLargeSlots+1].bytes;
+        if(ord && windows[slot].bytes>ord)return NativeAdrenoDeviceLargeClient;
+    }
+    return 0u;
 }
 /* Called under the registry lock. With zero recoveries this matches existing mount order:
  * wait out an active close/reset, check admission, then sweep once and refuse a pinned slot 0.

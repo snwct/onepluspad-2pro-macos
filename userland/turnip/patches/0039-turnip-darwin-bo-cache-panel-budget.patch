@@ -1,7 +1,8 @@
 SPDX-License-Identifier: MIT
 Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
 
-The BO cache budgets in full-screen surfaces of the board's panel (TU_DARWIN_SURFACE_BYTES from the build) instead of fixed MiB.
+The BO cache budgets in full-screen surfaces of the board's panel (TU_DARWIN_SURFACE_BYTES from the build) instead of fixed MiB,
+keyed on the connection role flags reported by NativeAdrenoAbiDeviceInfo::flags rather than inferring role from va_size.
 
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
@@ -12,12 +13,11 @@ The BO cache budgets in full-screen surfaces of the board's panel (TU_DARWIN_SUR
 -/* 0009: the defaults follow the connection's GPU window (piano's kernel gives the render server 3.5 GiB, a large client 768 MiB, a
 - * small one 320 MiB): the render server (2 GiB or more, or a VM's virtio GPU) keeps 96 MiB and 16 MiB of small BOs as before, a large
 - * client 32 and 8, a small one 16 and 4. Nineteen GPU processes at 112 MiB each could have held 2 GiB of wired memory cached. */
-+/* 0009: the defaults follow the connection's GPU window (the render server's is 2 GiB or more, a large client's 512 MiB or more):
-+ * the render server keeps six full-screen surfaces and 16 MiB of small BOs, a large client three and 8, a small one two and 4. The
-+ * surface is the board's panel at 4 bytes a pixel (TU_DARWIN_SURFACE_BYTES, given by the build from the board description): on a
-+ * 3392x2400 panel 31 MiB, so 186, 93 and 62 MiB, where the 96, 32 and 16 MiB sized for a smaller panel kept about three surfaces for
-+ * the render server and none for a small client (a BO past its budget is released, 0019). The age (TU_DARWIN_BO_CACHE_AGE_MS) gives
-+ * back whatever an idle process cached, so a budget costs wired memory only while its client allocates. */
++/* 0009: the defaults follow NativeAdrenoAbiDeviceInfo::flags (NativeAdrenoDeviceRenderServer, NativeAdrenoDeviceLargeClient; an
++ * unrestricted VM window uses the render-server tier): render server keeps 6 surfaces + 16 MiB small, large/decoder 3 + 8, ordinary
++ * 2 + 4. The surface is the board's panel at 4 bytes/pixel (TU_DARWIN_SURFACE_BYTES): on 3392x2400, 32 MiB rounded up -> 192+16
++ * (208), 96+8 (104), and 64+4 (68) MiB. TU_DARWIN_BO_CACHE_AGE_MS reclaims idle caches so budgets only cost wired memory while
++ * active. */
 +#ifndef TU_DARWIN_SURFACE_BYTES
 +#define TU_DARWIN_SURFACE_BYTES (2048ull * 2732 * 4)
 +#endif
@@ -25,13 +25,16 @@ The BO cache budgets in full-screen surfaces of the board's panel (TU_DARWIN_SUR
  darwin_cache_default_mb(bool small)
  {
 -   const uint64_t window = dw.info.va_size;
-+   const uint64_t window = dw.info.va_size, surface_mb = ((uint64_t)TU_DARWIN_SURFACE_BYTES + (1u << 20) - 1) >> 20;
-    if (!window || window >= ((uint64_t)2 << 30))
+-   if (!window || window >= ((uint64_t)2 << 30))
 -      return small ? 16 : 96;
-+      return small ? 16 : 6 * surface_mb;
-    if (window >= ((uint64_t)512 << 20))
+-   if (window >= ((uint64_t)512 << 20))
 -      return small ? 8 : 32;
 -   return small ? 4 : 16;
++   const uint64_t window = dw.info.va_size, surface_mb = ((uint64_t)TU_DARWIN_SURFACE_BYTES + (1u << 20) - 1) >> 20;
++   const uint32_t role = dw.info.flags & (NativeAdrenoDeviceRenderServer | NativeAdrenoDeviceLargeClient);
++   if (!window || (role & NativeAdrenoDeviceRenderServer))
++      return small ? 16 : 6 * surface_mb;
++   if (role & NativeAdrenoDeviceLargeClient)
 +      return small ? 8 : 3 * surface_mb;
 +   return small ? 4 : 2 * surface_mb;
  }
