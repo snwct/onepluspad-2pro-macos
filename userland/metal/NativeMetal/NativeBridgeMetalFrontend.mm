@@ -6595,6 +6595,12 @@ static id nbTargetDeviceArchitecture() {
  if(told.fetch_add(1)<1)NBLOG(@"native-metal: target device architecture: cpuType %x subType %x",0x01000013,0x130);
  return arch;
 }
+static uint64_t nbRecommendedMaxWorkingSetSize(uint64_t heapBytes,uint64_t physicalBytes) {
+ if(heapBytes && physicalBytes)return std::min<uint64_t>(heapBytes,physicalBytes);
+ if(heapBytes)return heapBytes;
+ if(physicalBytes)return std::min<uint64_t>(physicalBytes/4,2ull<<30);
+ return 256ull<<20;
+}
 @interface NBDeviceMethods : NSObject
 @end
 static void fillBaseLimits(id device);
@@ -6606,10 +6612,10 @@ static void fillBaseLimits(id device);
 // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
 // shader processors count as eight cores, which only sizes MPS's kernel choices.
 - (NSUInteger)gpuCoreCount {return 8;}
-// SPI device properties queried by Blender/frameworks: amplification 8 (MAX_VERTEX_AMPLIFICATION), threadgroup memory 32768
-// (Turnip maxComputeSharedMemorySize, freedreno a830 cs_shared_mem_size 32 KiB), large MRT yes (MAX_RTS 8).
-- (NSUInteger)maxVertexAmplificationCount {return 8;}
-- (NSUInteger)maxComputeThreadgroupMemory {return 32768;}
+// SPI device properties queried by Blender/frameworks: vertex amplification is not wired in NBRenderEncoder/renderDescriptor
+// (report 1; supportsVertexAmplification stays NO), large MRT yes (MAX_RTS 8); maxComputeThreadgroupMemory and tessellation
+// capabilities are queried dynamically from metal2vulkan-runtime via installAnswers.
+- (NSUInteger)maxVertexAmplificationCount {return 1;}
 - (BOOL)isLargeMRTSupported {return YES;}
 - (BOOL)supportsComputeCompressedTextureWrite {return NO;}
 - (BOOL)supportsConditionalLoadStore {return NO;}
@@ -6688,10 +6694,9 @@ static void fillBaseLimits(id device);
 }
 - (NSUInteger)currentAllocatedSize {return nmb_device_current_allocated_size(gDevice);}
 - (NSUInteger)recommendedMaxWorkingSetSize {
- // A process's cache budget is a quarter of the RAM exposed by the selected board.
  uint64_t bytes=0;size_t size=sizeof bytes;
- if(sysctlbyname("hw.memsize",&bytes,&size,nullptr,0))return 256ull<<20;
- return (NSUInteger)std::min<uint64_t>(bytes/4,2ull<<30);
+ if(sysctlbyname("hw.memsize",&bytes,&size,nullptr,0))bytes=0;
+ return (NSUInteger)nbRecommendedMaxWorkingSetSize(nmb_device_working_set_bytes(gDevice),bytes);
 }
 - (id<MTLCommandQueue>)newCommandQueue {
  NmbQueue *handle=nmb_queue_new(gDevice);if(!handle){NBLOG(@"native-metal: command queue refused: %@",lastError());return nil;}
@@ -6931,15 +6936,6 @@ static void reportUnreadableLibrary(NSString *path) {
  journalLibrary(handle,(std::string("file:")+path.UTF8String).c_str(),nullptr,loaded);
  NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=bytes;libraryAirBytes(library,load,loaded);
  if(error)*error=nil;return (id<MTLLibrary>)library;
-}
-// _MTLDevice's limits (private, iPadOS 27): a pointer to the device's limits struct, whose layout is not published. IconRendering reads
-// the 2D texture size limits from it at +0x84 and +0x88 (its only use, by disassembly) and refused every icon texture as too large
-// ("Attempting to create too large MTLTexture (max: 0x0)") with the selector unanswered: Settings' and Spotlight's icons were blank.
-// Those two words hold the device's 2D size limit (Adreno's 16384); every other word is zero, as the unanswered selector gave.
-- (const void *)limits {
- static uint32_t words[1024];static dispatch_once_t once;
- dispatch_once(&once,^{words[0x84/4]=16384;words[0x88/4]=16384;});
- return words;
 }
 - (BOOL)supportsDynamicLibraries {return YES;}
 - (BOOL)supportsRenderDynamicLibraries {return YES;}
@@ -7414,57 +7410,122 @@ static NSString *familyBlockers(id,SEL,NSInteger family) {
  nmb_device_family_blockers(gDevice,family,text.data(),text.size());
  return [NSString stringWithUTF8String:text.c_str()];
 }
+// Locate a named scalar field inside _MTLDevice's _limits struct via its ObjC type encoding (used when _MTLDevice has no
+// getter for a field stored in _limits, such as maxBufferLength).
+static bool fillLimitByIvarField(const char *typeEnc,uint8_t *limits,size_t size,const char *fieldName,uint64_t value) {
+ if(!typeEnc || typeEnc[0]!='{')return false;
+ const char *p=strchr(typeEnc,'=');
+ if(!p)return false;
+ ++p;
+ const size_t targetLen=strlen(fieldName);
+ size_t off=0;
+ while(*p && *p!='}') {
+  const char *nameStart=nullptr;size_t nameLen=0;
+  if(*p=='"') {
+   nameStart=++p;
+   while(*p && *p!='"')++p;
+   nameLen=(size_t)(p-nameStart);
+   if(*p=='"')++p;
+  }
+  if(!*p || *p=='}')break;
+  NSUInteger fieldSize=0,fieldAlign=0;
+  const char *next=NSGetSizeAndAlignment(p,&fieldSize,&fieldAlign);
+  if(!next || next==p || !fieldAlign || !fieldSize || (fieldAlign&(fieldAlign-1)))break;
+  off=(off+fieldAlign-1)&~(size_t)(fieldAlign-1);
+  if(off+fieldSize>size)break;
+  if(nameStart && nameLen==targetLen && !memcmp(nameStart,fieldName,targetLen)) {
+   if(fieldSize==8){memcpy(limits+off,&value,8);return true;}
+   if(fieldSize==4){const uint32_t narrow=value>UINT32_MAX?UINT32_MAX:(uint32_t)value;memcpy(limits+off,&narrow,4);return true;}
+   return false;
+  }
+  off+=fieldSize;
+  p=next;
+ }
+ return false;
+}
 // _MTLDevice's getters read a limits structure inside the device, and IconRendering reads the 2D texture bounds from it directly (0 x 0 makes
 // every icon texture too large). Each field a base getter reads gets this device's answer; the field is found by writing a marker and calling
-// the getter, so no OS's layout is assumed.
+// the getter, so no OS's layout is assumed. Guarded strictly once per device so -initLimits re-entry cannot re-probe or skip >= 2^32 fields.
 static void fillBaseLimits(id device) {
+ if(!device)return;
+ static std::mutex lock;
+ static char filledKey;
+ std::lock_guard<std::mutex> guard(lock);
+ if(objc_getAssociatedObject(device,&filledKey))return;
  Class base=objc_getClass("_MTLDevice");
  SEL limitsSel=sel_registerName("limits");
- if(!base || !device || ![device isKindOfClass:base] || !class_getInstanceMethod(base,limitsSel))return;
- uint8_t *limits=((uint8_t *(*)(id,SEL))objc_msgSend)(device,limitsSel);
+ Method limitsMethod=base?class_getInstanceMethod(base,limitsSel):nullptr;
+ if(!base || ![device isKindOfClass:base] || !limitsMethod)return;
+ uint8_t *limits=((uint8_t *(*)(id,SEL))method_getImplementation(limitsMethod))(device,limitsSel);
  const ptrdiff_t at=limits-(uint8_t *)(__bridge void *)device;
  const ptrdiff_t instance=(ptrdiff_t)class_getInstanceSize(base);
  if(!limits || at<=0 || at>=instance)return;
  // The structure ends where the next instance variable of the base class begins.
- ptrdiff_t end=instance;bool found=false;
+ ptrdiff_t end=instance;Ivar limitsIvar=nullptr;
  unsigned count=0;Ivar *ivars=class_copyIvarList(base,&count);
  for(unsigned i=0;i<count;i++) {
   const ptrdiff_t offset=ivar_getOffset(ivars[i]);
-  if(offset==at)found=true;
+  if(offset==at)limitsIvar=ivars[i];
   else if(offset>at && offset<end)end=offset;
  }
  free(ivars);
- if(!found || end-at<8)return;
+ if(!limitsIvar || end-at<8)return;
  const size_t size=(size_t)(end-at);
- unsigned filled=0;
- for(const auto &answer:gAnswers) {
-  const char *name=sel_getName(answer.first);
-  if(strncmp(name,"max",3) && strncmp(name,"min",3))continue;
-  Method own=class_getInstanceMethod(object_getClass(device),answer.first),original=class_getInstanceMethod(base,answer.first);
-  if(!own || !original || method_getTypeEncoding(own)[0]!='Q' || method_getNumberOfArguments(original)!=2)continue;
-  NSUInteger (*getter)(id,SEL)=(NSUInteger (*)(id,SEL))method_getImplementation(original);
+ const char *limitsType=ivar_getTypeEncoding(limitsIvar);
+ auto fillByGetter=[&](SEL sel,uint64_t value) -> bool {
+  Method original=class_getInstanceMethod(base,sel);
+  if(!original || method_getNumberOfArguments(original)!=2)return false;
+  const char ret=method_getTypeEncoding(original)[0];
+  if(ret!='Q' && ret!='I' && ret!='L')return false;
+  IMP imp=method_getImplementation(original);
+  const bool is32=(ret=='I' || ret=='L');
+  auto readGetter=[&]() -> uint64_t {
+   if(is32)return ((uint32_t (*)(id,SEL))imp)(device,sel);
+   return ((NSUInteger (*)(id,SEL))imp)(device,sel);
+  };
   for(size_t offset=0;offset+4<=size;offset+=4) {
    uint32_t saved;memcpy(&saved,limits+offset,4);
    const uint32_t marker=0x5a17c000u|(uint32_t)(offset&0xfff);
    memcpy(limits+offset,&marker,4);
-   const NSUInteger seen=getter(device,answer.first);
+   const uint64_t seen=readGetter();
    memcpy(limits+offset,&saved,4);
    if((uint32_t)seen!=marker || (seen>>32)!=0)continue;
    // A 64-bit field also reads the next four bytes.
    bool wide=false;
-   if(offset+8<=size) {
+   if(ret=='Q' && offset+8<=size) {
     uint32_t next,one=1;memcpy(&next,limits+offset+4,4);
     memcpy(limits+offset,&marker,4);memcpy(limits+offset+4,&one,4);
-    wide=(getter(device,answer.first)>>32)==1;
+    wide=(readGetter()>>32)==1;
     memcpy(limits+offset,&saved,4);memcpy(limits+offset+4,&next,4);
    }
-   const uint64_t value=answer.second;
    if(wide)memcpy(limits+offset,&value,8);
    else {const uint32_t narrow=value>UINT32_MAX?UINT32_MAX:(uint32_t)value;memcpy(limits+offset,&narrow,4);}
-   ++filled;
-   break;
+   return true;
   }
+  return false;
+ };
+ unsigned filled=0;
+ for(const auto &answer:gAnswers) {
+  const char *name=sel_getName(answer.first);
+  if(strncmp(name,"max",3) && strncmp(name,"min",3) && !strstr(name,"Alignment"))continue;
+  Method own=class_getInstanceMethod(object_getClass(device),answer.first);
+  if(!own || method_getTypeEncoding(own)[0]!='Q')continue;
+  if(fillByGetter(answer.first,answer.second) || fillLimitByIvarField(limitsType,limits,size,name,answer.second))++filled;
  }
+ static const char *const kDeviceLimitSelectors[]={
+  "maxVertexAmplificationCount",
+  "iosurfaceReadOnlyTextureAlignmentBytes",
+  "maxBufferLength",
+ };
+ for(const char *selName:kDeviceLimitSelectors) {
+  SEL sel=sel_registerName(selName);
+  if(gAnswers.count(sel))continue;
+  Method own=class_getInstanceMethod(object_getClass(device),sel);
+  if(!own || method_getTypeEncoding(own)[0]!='Q' || method_getNumberOfArguments(own)!=2)continue;
+  const uint64_t value=((NSUInteger (*)(id,SEL))method_getImplementation(own))(device,sel);
+  if(fillByGetter(sel,value) || fillLimitByIvarField(limitsType,limits,size,selName,value))++filled;
+ }
+ objc_setAssociatedObject(device,&filledKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  // A log line, not a problem: as a problem it stood in every client's one problem row in place of the client's own refusal.
  GLOG(@"native-metal: base limits: %u fields of %zu bytes filled from the device's answers",filled,size);
 }
@@ -7689,6 +7750,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}
  objc_registerClassPair(cls);
  gDeviceObject=[cls new];
+ fillBaseLimits(gDeviceObject);
  if(gDeviceObject && iconMetalTrace()) {
   char text[88];
   snprintf(text,sizeof(text),"metal-device %s reg=%llx %.42s",class_getName(cls),(unsigned long long)registryID,name);

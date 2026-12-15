@@ -2425,3 +2425,33 @@ needs = ["METAL_SDK"]
 run = '''
 PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_frontend_fastpaths.py "$OUT" "$METAL_SDK"
 '''
+
+[[test]]
+name = "metal-device-limits-and-features-source"
+paths = [
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs",
+  "userland/metal/macOS-DroidVM/overlay/metal/NativeAdrenoMetalPlugin.mm",
+  "tests/metal/test_device_limits_and_features.py",
+  "tests/metal/test_device_limits_bridge.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_device_limits_and_features.py --verify-frontend
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_device_limits_and_features.py --bridge-rust "$OUT"
+'''
+
+[[test]]
+name = "metal-device-limits-and-features"
+paths = [
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs",
+  "userland/metal/macOS-DroidVM/overlay/metal/NativeAdrenoMetalPlugin.mm",
+  "tests/metal/test_device_limits_and_features.py",
+  "tests/metal/test_device_limits_bridge.rs",
+]
+needs = ["METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_device_limits_and_features.py "$OUT" "$METAL_SDK"
+'''

@@ -48,6 +48,8 @@ NmbDevice *nmb_device_open_with_worker_start(const char *loader, const char *cac
 void nmb_device_release(NmbDevice *);
 size_t nmb_device_name(const NmbDevice *, char *out, size_t size);
 uint64_t nmb_device_max_buffer_length(const NmbDevice *);
+/* Largest DEVICE_LOCAL Vulkan memory heap size in bytes (bounded by system RAM and client VA window on Turnip), or 0. */
+uint64_t nmb_device_working_set_bytes(const NmbDevice *);
 // Pipeline makings (count, total us, longest us, waited us, failed), sink messages (info, warning+), shader cache hits/misses/writes.
 bool nmb_device_work_stats(const NmbDevice *, uint64_t out[10]);
 /* The shader cache's full counts in 24 words: hits, misses, function hits and misses, driver data found and unchanged, render pipeline hits and misses,

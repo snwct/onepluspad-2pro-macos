@@ -542,7 +542,13 @@ pub unsafe extern "C" fn nmb_function_constant_air(length: *mut usize) -> *const
 
 // ---- device ----
 
-pub struct NmbDevice(Device, std::sync::OnceLock<PrivateProperties>, std::sync::Mutex<NoCopyPages>, std::sync::Arc<Purge>);
+pub struct NmbDevice(
+    Device,
+    std::sync::OnceLock<PrivateProperties>,
+    std::sync::Mutex<NoCopyPages>,
+    std::sync::Arc<Purge>,
+    std::sync::Mutex<()>,
+);
 
 impl NmbDevice {
     /// The runtime judges the private properties by the family rows once.
@@ -726,7 +732,7 @@ pub unsafe extern "C" fn nmb_device_open_with_worker_start(
             device.warm(records.take_earlier(), u64::MAX);
         }
         let purge = Purge::new(&device);
-        Ok(boxed(NmbDevice(device, std::sync::OnceLock::new(), std::sync::Mutex::default(), purge)))
+        Ok(boxed(NmbDevice(device, std::sync::OnceLock::new(), std::sync::Mutex::default(), purge, std::sync::Mutex::new(()))))
     })
 }
 
@@ -1407,6 +1413,42 @@ pub extern "C" fn nmb_device_max_buffer_length(device: *const NmbDevice) -> u64 
     guard(0, || Ok(get(device)?.0.properties().max_buffer_length))
 }
 
+const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: u32 = 1;
+
+fn max_device_local_heap_bytes(heaps: impl IntoIterator<Item = (u32, u64)>) -> u64 {
+    heaps
+        .into_iter()
+        .filter(|(flags, _)| flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT != 0)
+        .map(|(_, size)| size)
+        .max()
+        .unwrap_or(0)
+}
+
+fn tessellation_max_factor(has_shader: bool, max_generation_level: u32) -> u64 {
+    if has_shader { u64::from(max_generation_level).min(64) } else { 0 }
+}
+
+/// Largest `DEVICE_LOCAL` Vulkan memory heap size in bytes (`VkPhysicalDeviceMemoryProperties::memoryHeaps`),
+/// which Turnip Darwin bounds by both physical memory and the client's GPU VA window (`va_size`); 0 if unavailable.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_working_set_bytes(device: *const NmbDevice) -> u64 {
+    guard(0, || {
+        let dev = get(device)?;
+        // Serialize root `Device::raw()` (`Line::lend`) so concurrent callers cannot race across GPU recovery.
+        let _raw_guard = dev.4.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `dev.0` is a live `Device`; `_raw_guard` serializes `raw()` so no prior `Line::lend`
+        // handle is concurrently dropped while reading `vkGetPhysicalDeviceMemoryProperties`.
+        let memory = unsafe {
+            let raw = dev.0.raw();
+            raw.instance.get_physical_device_memory_properties(raw.physical_device)
+        };
+        let count = (memory.memory_heap_count as usize).min(memory.memory_heaps.len());
+        Ok(max_device_local_heap_bytes(
+            memory.memory_heaps[..count].iter().map(|heap| (heap.flags.as_raw(), heap.size)),
+        ))
+    })
+}
+
 /// `maxThreadsPerThreadgroup` into the caller's three words.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_max_threads_per_threadgroup(device: *const NmbDevice, out: *mut u64) -> bool {
@@ -1430,6 +1472,7 @@ const PUBLIC_ANSWERS: &[(&str, u32)] = &[
     ("maxColorAttachments", 0),
     ("minConstantBufferAlignmentBytes", 0),
     ("maxArgumentBufferSamplerCount", 0),
+    ("maxTessellationFactor", 0),
     ("deviceLinearReadOnlyTextureAlignmentBytes", 0),
     ("areRasterOrderGroupsSupported", 1),
     ("supportsRasterOrderGroups", 1),
@@ -1443,6 +1486,8 @@ const PUBLIC_ANSWERS: &[(&str, u32)] = &[
     ("supportsSIMDGroup", 1),
     ("supportsShaderBarycentricCoordinates", 1),
     ("areBarycentricCoordsSupported", 1),
+    ("supportsTessellation", 1),
+    ("supportsIndirectTessellation", 1),
     ("minimumLinearTextureAlignmentForPixelFormat:", 2),
     ("supportsTextureSampleCount:", 3),
     ("supportsVertexAmplificationCount:", 3),
@@ -1564,7 +1609,10 @@ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, St
     let p = d.properties();
     let none = || format!("the device has no answer for {selector}");
     if let Some(c) = PrivateCount::ALL.into_iter().find(|c| c.selector() == selector) {
-        return device.private().count(c).value().ok_or_else(none);
+        return match c {
+            PrivateCount::MaxComputeThreadgroupMemory => Ok(p.max_threadgroup_memory_length),
+            _ => device.private().count(c).value().ok_or_else(none),
+        };
     }
     if let Some(f) = PrivateFlag::ALL.into_iter().find(|f| f.selector() == selector) {
         return device.private().flag(f).value().map(u64::from).ok_or_else(none);
@@ -1591,6 +1639,14 @@ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, St
                 .min(l.max_descriptor_set_update_after_bind_samplers as u64)
                 .min(l.max_per_stage_descriptor_update_after_bind_samplers as u64)
         }
+        "maxTessellationFactor" => tessellation_max_factor(
+            d.enabled().features.contains(&metal2vulkan::device::VkFeature::TessellationShader),
+            p.description.limits.max_tessellation_generation_level,
+        ),
+        "supportsTessellation" | "supportsIndirectTessellation" => (tessellation_max_factor(
+            d.enabled().features.contains(&metal2vulkan::device::VkFeature::TessellationShader),
+            p.description.limits.max_tessellation_generation_level,
+        ) >= 16) as u64,
         "deviceLinearReadOnlyTextureAlignmentBytes" => {
             device.private().count(PrivateCount::DeviceLinearTextureAlignmentBytes).value().ok_or_else(none)?
         }
