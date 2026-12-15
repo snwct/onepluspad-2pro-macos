@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snwct <108687061+snwct@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 05:30:12 +0800
+Subject: [PATCH] arm64: enable FEAT_TLBIRANGE and FEAT_SB on BCM2837
+
+Define __ARM_RANGE_TLBI__ and __ARM_SB_AVAILABLE__ in BCM2837.h (both
+ARMv8.4 FEAT_TLBIRANGE and ARMv8.5 FEAT_SB are mandatory in the
+-march=armv8.5a+crypto target and implemented by SM8750 Oryon). This
+enables ranged TLBI (rvae1is/rvale1is/rvaae1is) and bulk refmod range
+clearing on 4 KiB pages (TG=0b01), and replaces eret; isb; 6x nop in
+ERET_NO_STRAIGHT_LINE_SPECULATION with eret; sb.
+
+Route generate_rtlbi_param() in osfmk/arm64/tlb.h through
+arm64_rtlbi_encode_param() in osfmk/arm64/arm64_tlbi_ctr_policy.h,
+removing the duplicate rtlbi_* helper macros, and export
+arm64_tlbi_ctr_policy.h in osfmk/arm64/Makefile alongside tlb.h so
+EXPORT_HDRS and Kernel.framework private headers stay self-contained.
+
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index 60f4224..220e5b1 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -36,6 +36,7 @@ INSTALL_KF_MD_LCL_LIST = \
+ 	machine_remote_time.h \
+ 	monotonic.h \
+ 	proc_reg.h \
++	arm64_tlbi_ctr_policy.h \
+ 	tlb.h \
+ 	x86_64_compat.h \
+ 	$(ARM_HEADER_FILES)
+@@ -56,6 +57,7 @@ EXPORT_MD_LIST = \
+ 	asm.h \
+ 	speculation.h \
+ 	static_if.h \
++	arm64_tlbi_ctr_policy.h \
+ 	tlb.h \
+ 	pal_hibernate.h \
+ 	mte.h \
+diff --git a/osfmk/arm64/tlb.h b/osfmk/arm64/tlb.h
+index c0154ab..3f44881 100644
+--- a/osfmk/arm64/tlb.h
++++ b/osfmk/arm64/tlb.h
+@@ -29,6 +29,7 @@
+ #pragma once
+ 
+ #include <arm64/proc_reg.h>
++#include <arm64/arm64_tlbi_ctr_policy.h>
+ #include <machine/atomic.h>
+ 
+ #define tlbi_addr(x) ((((x) >> 12) & TLBI_ADDR_MASK) << TLBI_ADDR_SHIFT)
+@@ -361,9 +362,6 @@ flush_core_tlb_asid(uint64_t val)
+ 
+ #define ARM64_TLB_RANGE_MIN_PAGES 2
+ #define ARM64_TLB_RANGE_MAX_PAGES (1ULL << 21)
+-#define rtlbi_addr(x, shift) (((x) >> (shift)) & RTLBI_ADDR_MASK)
+-#define rtlbi_scale(x) ((uint64_t)(x) << RTLBI_SCALE_SHIFT)
+-#define rtlbi_num(x) ((uint64_t)(x) << RTLBI_NUM_SHIFT)
+ 
+ /**
+  * Given the number of pages to invalidate, generate the correct parameter to
+@@ -373,15 +371,7 @@ static inline uint64_t
+ generate_rtlbi_param(ppnum_t npages, uint32_t asid, vm_offset_t va, uint64_t pmap_page_shift)
+ {
+ 	assert(npages > 1);
+-	/**
+-	 * Per the armv8.4 RTLBI extension spec, the range encoded in the rtlbi register operand is defined by:
+-	 * BaseADDR <= VA < BaseADDR+((NUM+1)*2^(5*SCALE+1) * Translation_Granule_Size)
+-	 */
+-	unsigned order = (unsigned)(sizeof(npages) * 8) - (unsigned)__builtin_clz(npages - 1) - 1;
+-	unsigned scale = ((order ? order : 1) - 1) / 5;
+-	unsigned granule = 1 << ((5 * scale) + 1);
+-	unsigned num = (((npages + granule - 1) & ~(granule - 1)) / granule) - 1;
+-	return tlbi_asid(asid) | RTLBI_TG(pmap_page_shift) | rtlbi_scale(scale) | rtlbi_num(num) | rtlbi_addr(va, pmap_page_shift);
++	return arm64_rtlbi_encode_param(npages, asid, (uint64_t)va, pmap_page_shift);
+ }
+ 
+ // flush_mmu_tlb_range: flush TLB entries that map a VA range using a single instruction
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 342d285..69a870e 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -34,6 +34,9 @@
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
++/* ARMv8.4 FEAT_TLBIRANGE and ARMv8.5 FEAT_SB (both mandatory in -march=armv8.5a+crypto). */
++#define __ARM_RANGE_TLBI__        1
++#define __ARM_SB_AVAILABLE__      1
+ /*
+  * k27 0075: per-pmap page-table attributes (osfmk/arm/pmap): every user pmap takes the 4 KiB, level-0-rooted, 47-bit geometry
+  * (pmap_pt_attr_4k_u47, T0SZ_HW 17) while the kernel pmap keeps the native 39-bit level-1 one; sm8750-uva47=0 gives users the native

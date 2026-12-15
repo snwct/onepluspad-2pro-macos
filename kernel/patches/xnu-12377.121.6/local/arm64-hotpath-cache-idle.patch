@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 21:35:00 +0800
-Subject: [PATCH] arm64: trim cpuidle TLB, non-cacheable DMA flush, and I-cache invalidation overhead
+Subject: [PATCH] arm64: trim cpuidle TLB, non-cacheable DMA flush, and I-cache
+ invalidation overhead
 
 - Use local flush_core_tlb() instead of broadcast flush_mmu_tlb() on
   non-retention cpuidle wakeup in arm_init_idle_cpu().
@@ -13,13 +14,18 @@ Subject: [PATCH] arm64: trim cpuidle TLB, non-cacheable DMA flush, and I-cache i
 - Use inner-shareable barriers (dsb/dmb ish) for PoU cache maintenance and
   per-line ic ivau in InvalidatePoU_IcacheRegion() when all online CPUs
   report PIPT L1 I-cache via CTR_EL0.
+- Dynamically gate PoU D-cache clean and I-cache invalidation on runtime
+  CTR_EL0.IDC (bit 28) and CTR_EL0.DIC (bit 29) tri-state latches via
+  osfmk/arm64/arm64_tlbi_ctr_policy.h; on any 1 -> -1 downgrade, clean
+  D-cache to PoU (for IDC) and broadcast InvalidatePoU_Icache().
 
 Origin: https://github.com/sqlsec/Snapdragon-Hackintosh/blob/7ad4c767de76f00c24f1a2bb7c5a42847626f017/patches/xnu-x1e/0025-x1e-arm64-hotpath-cache-idle.patch
 
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 621d189..ce0332e 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
-@@ -716,6 +716,9 @@
+@@ -775,6 +775,9 @@ arm_init_cpu(
  
  	os_atomic_andnot(&cpu_data_ptr->cpu_flags, SleepState, relaxed);
  
@@ -29,7 +35,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
  
-@@ -854,7 +857,7 @@
+@@ -912,7 +915,7 @@ arm_init_idle_cpu(
  #if __arm64__
  	wfe_timeout_init();
  	pmap_clear_user_ttb();
@@ -38,43 +44,60 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  #endif
  
  #ifdef  APPLETYPHOON
-diff --git a/osfmk/arm/caches_internal.h b/osfmk/arm/caches_internal.h
---- a/osfmk/arm/caches_internal.h
-+++ b/osfmk/arm/caches_internal.h
-@@ -83,6 +83,10 @@
- 
- extern void InvalidatePoU_Icache(void);
- extern void InvalidatePoU_IcacheRegion(vm_offset_t va, size_t length);
-+#if defined(__arm64__)
-+extern int32_t arm64_icache_pipt_state;
-+extern void arm64_icache_check_cpu_ctr(void);
-+#endif
- 
- extern void cache_sync_page(ppnum_t pp);
- 
 diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+index b5b3ba9..88a8aa9 100644
 --- a/osfmk/arm/caches.c
 +++ b/osfmk/arm/caches.c
-@@ -46,6 +46,26 @@
+@@ -46,6 +46,56 @@
  #include <vm/pmap.h>
  
  #include <arm/misc_protos.h>
 +#if defined(__arm64__)
 +#include <arm64/proc_reg.h>
++#include <arm64/arm64_tlbi_ctr_policy.h>
 +#include <os/atomic_private.h>
 +
-+/* 0 = unprobed, 1 = all probed CPUs PIPT with IminLine >= (1<<MMU_I_CLINE), -1 = non-PIPT sticky. */
++/* 0 = unprobed, 1 = all probed CPUs support feature, -1 = sticky disabled. */
 +int32_t arm64_icache_pipt_state = 0;
++int32_t arm64_dcache_idc_state = 0;
++int32_t arm64_icache_dic_state = 0;
++
++static bool
++arm64_ctr_update_latch(int32_t *state, bool supported)
++{
++	int32_t cur = os_atomic_load(state, acquire);
++	for (;;) {
++		int32_t next = arm64_ctr_latch_next(cur, supported);
++		if (next == cur) {
++			return false;
++		}
++		if (os_atomic_cmpxchgv(state, cur, next, &cur, acq_rel)) {
++			return (cur == 1 && next == -1);
++		}
++	}
++}
 +
 +void
 +arm64_icache_check_cpu_ctr(void)
 +{
 +	uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
-+	uint32_t iminline = 4u << (ctr & 0xFu);
-+	if ((ctr & CTR_EL0_L1Ip_MASK) == CTR_EL0_L1Ip_PIPT && iminline >= (1u << MMU_I_CLINE)) {
-+		(void)os_atomic_cmpxchg(&arm64_icache_pipt_state, 0, 1, release);
-+	} else {
-+		os_atomic_store(&arm64_icache_pipt_state, -1, release);
++	arm64_ctr_flags_t flags = arm64_ctr_classify(ctr, MMU_I_CLINE);
++	bool need_inval = false;
++
++	if (arm64_ctr_update_latch(&arm64_icache_pipt_state, flags.pipt_ok) || !flags.pipt_ok) {
++		need_inval = true;
++	}
++
++	if (arm64_ctr_update_latch(&arm64_dcache_idc_state, flags.idc)) {
++		CleanPoU_Dcache();
++		need_inval = true;
++	}
++
++	if (arm64_ctr_update_latch(&arm64_icache_dic_state, flags.dic)) {
++		need_inval = true;
++	}
++
++	if (need_inval) {
 +		InvalidatePoU_Icache();
 +	}
 +}
@@ -82,7 +105,7 @@ diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
  
  /*
   * dcache_incoherent_io_flush64() dcache_incoherent_io_store64() result info
-@@ -148,8 +168,43 @@
+@@ -148,8 +198,43 @@ dcache_incoherent_io_flush64(
  	unsigned int remaining,
  	unsigned int *res)
  {
@@ -126,7 +149,7 @@ diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
  	if ((cache_info()->c_bulksize_op != 0) && (remaining >= (cache_info()->c_bulksize_op))) {
  		FlushPoC_Dcache();
  		if (cpu_data_ptr->cpu_cache_dispatch != NULL) {
-@@ -158,7 +213,6 @@
+@@ -158,7 +243,6 @@ dcache_incoherent_io_flush64(
  		*res = BWOpDone;
  	} else {
  		vm_offset_t     vaddr;
@@ -134,30 +157,52 @@ diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
  		vm_size_t       count;
  		unsigned int    wimg_bits, index;
  
+diff --git a/osfmk/arm/caches_internal.h b/osfmk/arm/caches_internal.h
+index 96167cc..661240d 100644
+--- a/osfmk/arm/caches_internal.h
++++ b/osfmk/arm/caches_internal.h
+@@ -83,6 +83,12 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ 
+ extern void InvalidatePoU_Icache(void);
+ extern void InvalidatePoU_IcacheRegion(vm_offset_t va, size_t length);
++#if defined(__arm64__)
++extern int32_t arm64_icache_pipt_state;
++extern int32_t arm64_dcache_idc_state;
++extern int32_t arm64_icache_dic_state;
++extern void arm64_icache_check_cpu_ctr(void);
++#endif
+ 
+ extern void cache_sync_page(ppnum_t pp);
+ 
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index de3c961..7350df0 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
-@@ -2248,6 +2248,16 @@
- 	lck_grp_init(&pmap_lck_grp, "pmap", LCK_GRP_ATTR_NULL);
+@@ -2301,6 +2301,19 @@ pmap_bootstrap(
  	lck_attr_setdefault(&pmap_lck_rw_attr);
  	pmap_lck_rw_attr.lck_attr_val |= LCK_ATTR_RW_NO_SLEEP;
-+
+ 
 +#if defined(__arm64__)
 +	arm64_icache_check_cpu_ctr();
 +	{
 +		uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
-+		kprintf("pmap_bootstrap: CTR_EL0=0x%llx L1Ip=%llu IminLine=%u icache_pipt_state=%d\n",
++		kprintf("pmap_bootstrap: CTR_EL0=0x%llx L1Ip=%llu IminLine=%u IDC=%u DIC=%u pipt=%d idc=%d dic=%d\n",
 +		    ctr, (ctr & CTR_EL0_L1Ip_MASK) >> CTR_EL0_L1Ip_OFFSET,
-+		    4u << (ctr & 0xFu), arm64_icache_pipt_state);
++		    4u << (ctr & 0xFu),
++		    (unsigned)((ctr & CTR_EL0_IDC_MASK) != 0),
++		    (unsigned)((ctr & CTR_EL0_DIC_MASK) != 0),
++		    arm64_icache_pipt_state, arm64_dcache_idc_state, arm64_icache_dic_state);
 +	}
 +#endif
- 
++
  #if XNU_MONITOR
  #if (DEVELOPMENT || DEBUG) || CONFIG_CSR_FROM_DT
+ 	pmap_ppl_disable = ml_unsafe_kernel_text();
 diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+index a17a07d..92b1700 100644
 --- a/osfmk/arm/rtclock.c
 +++ b/osfmk/arm/rtclock.c
-@@ -424,6 +424,10 @@
+@@ -436,6 +436,10 @@ SetIdlePop(void)
  		return FALSE;
  	}
  
@@ -168,7 +213,7 @@ diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
  	time = cdp->rtcPop - cdp->cpu_idle_latency;
  
  	delay_time = deadline_to_decrementer(time, current_time);
-@@ -443,6 +447,9 @@
+@@ -455,6 +459,9 @@ ClearIdlePop(
  	cpu_data_t * cdp;
  
  	cdp = getCpuDatap();
@@ -178,7 +223,95 @@ diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
  	cdp->cpu_idle_pop = 0x0ULL;
  
  	/*
+diff --git a/osfmk/arm64/arm64_tlbi_ctr_policy.h b/osfmk/arm64/arm64_tlbi_ctr_policy.h
+new file mode 100644
+index 0000000..bb3e766
+--- /dev/null
++++ b/osfmk/arm64/arm64_tlbi_ctr_policy.h
+@@ -0,0 +1,81 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * ARMv8.4 FEAT_TLBIRANGE operand encoding and CTR_EL0 IDC/DIC/L1Ip gating
++ * policy shared by osfmk/arm64/tlb.h, osfmk/arm/caches.c, and host unit tests.
++ */
++#ifndef _ARM64_ARM64_TLBI_CTR_POLICY_H_
++#define _ARM64_ARM64_TLBI_CTR_POLICY_H_
++
++#ifndef __ASSEMBLER__
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define ARM64_RTLBI_ADDR_MASK   ((1ULL << 37) - 1ULL)
++#define ARM64_RTLBI_NUM_SHIFT   39u
++#define ARM64_RTLBI_SCALE_SHIFT 44u
++#define ARM64_RTLBI_TG_SHIFT    46u
++#define ARM64_RTLBI_ASID_SHIFT  48u
++#define ARM64_RTLBI_ASID_MASK   0xffffULL
++
++#define ARM64_CTR_L1IP_SHIFT    14u
++#define ARM64_CTR_L1IP_MASK     3ULL
++#define ARM64_CTR_L1IP_PIPT     3ULL
++#define ARM64_CTR_IDC_BIT       (1ULL << 28)
++#define ARM64_CTR_DIC_BIT       (1ULL << 29)
++
++/*
++ * Encode the 64-bit register operand for ARMv8.4 TLBI RVA{L,A,AL}E1{,IS}
++ * per ARM DDI 0487:
++ *   BaseADDR <= VA < BaseADDR + ((NUM + 1) * 2^(5 * SCALE + 1) * 2^page_shift)
++ *   [63:48] ASID, [47:46] TG (1=4KiB, 2=16KiB, 3=64KiB), [45:44] SCALE,
++ *   [43:39] NUM, [38:37] TTL=0, [36:0] VA >> page_shift.
++ * Caller guarantees 2 <= npages <= (1 << 21) and page_shift in {12, 14, 16}.
++ */
++static inline uint64_t
++arm64_rtlbi_encode_param(uint32_t npages, uint32_t asid, uint64_t va, uint64_t page_shift)
++{
++	unsigned order = (unsigned)(sizeof(npages) * 8) - (unsigned)__builtin_clz(npages - 1u) - 1u;
++	unsigned scale = ((order ? order : 1u) - 1u) / 5u;
++	unsigned granule = 1u << ((5u * scale) + 1u);
++	unsigned num = (((npages + granule - 1u) & ~(granule - 1u)) / granule) - 1u;
++	uint64_t tg = (((page_shift - 12ULL) >> 1) + 1ULL) << ARM64_RTLBI_TG_SHIFT;
++	uint64_t asid_field = ((uint64_t)asid & ARM64_RTLBI_ASID_MASK) << ARM64_RTLBI_ASID_SHIFT;
++	uint64_t addr_field = (va >> page_shift) & ARM64_RTLBI_ADDR_MASK;
++	return asid_field | tg | ((uint64_t)scale << ARM64_RTLBI_SCALE_SHIFT) |
++	       ((uint64_t)num << ARM64_RTLBI_NUM_SHIFT) | addr_field;
++}
++
++typedef struct {
++	bool pipt_ok;
++	bool idc;
++	bool dic;
++} arm64_ctr_flags_t;
++
++static inline arm64_ctr_flags_t
++arm64_ctr_classify(uint64_t ctr, uint32_t icline_shift)
++{
++	uint32_t iminline = 4u << (ctr & 0xFu);
++	arm64_ctr_flags_t f;
++	f.pipt_ok = (((ctr >> ARM64_CTR_L1IP_SHIFT) & ARM64_CTR_L1IP_MASK) == ARM64_CTR_L1IP_PIPT) &&
++	    (iminline >= (1u << icline_shift));
++	f.idc = (ctr & ARM64_CTR_IDC_BIT) != 0ULL;
++	f.dic = (ctr & ARM64_CTR_DIC_BIT) != 0ULL;
++	return f;
++}
++
++/*
++ * Tri-state CPU feature latch (0 = unprobed, 1 = all probed CPUs support,
++ * -1 = sticky disabled once any CPU lacks support).
++ */
++static inline int32_t
++arm64_ctr_latch_next(int32_t current, bool supported)
++{
++	if (supported) {
++		return (current == 0) ? 1 : current;
++	}
++	return -1;
++}
++
++#endif /* !__ASSEMBLER__ */
++#endif /* _ARM64_ARM64_TLBI_CTR_POLICY_H_ */
 diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+index 1c4d34e..b9530ab 100644
 --- a/osfmk/arm64/caches_asm.s
 +++ b/osfmk/arm64/caches_asm.s
 @@ -44,9 +44,9 @@
@@ -193,13 +326,17 @@ diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
  	isb		sy
  	ret
  
-@@ -61,8 +61,14 @@
+@@ -61,8 +61,18 @@ LEXT(invalidate_mmu_icache)
  LEXT(InvalidatePoU_IcacheRegion)
  	ARM64_STACK_PROLOG
  	PUSH_FRAME
 +	cbz		x1, L_ipui_done
  	bl		EXT(CleanPoU_DcacheRegion)
 -#if __ARM_IC_NOALIAS_ICACHE__
++	adrp	x9, EXT(arm64_icache_dic_state)@page
++	ldr		w9, [x9, EXT(arm64_icache_dic_state)@pageoff]
++	cmp		w9, #1
++	b.eq	L_ipui_dic_isb
 +#if !__ARM_IC_NOALIAS_ICACHE__
 +	adrp	x9, EXT(arm64_icache_pipt_state)@page
 +	ldr		w9, [x9, EXT(arm64_icache_pipt_state)@pageoff]
@@ -209,12 +346,13 @@ diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
  	mov		x9, #((1<<MMU_I_CLINE)-1) 
  	and		x2, x0, x9
  	bic		x0, x0, x9							// Cached aligned
-@@ -74,11 +80,16 @@
+@@ -74,11 +84,17 @@ L_ipui_loop:
  	add		x0, x0, #1<<MMU_I_CLINE				// Get next cache aligned addr
  	subs	x1, x1, #1							// Decrementer cache line counter
  	b.pl	L_ipui_loop							// Loop in counter not null
 -	dsb		sy
 +	dsb		ish
++L_ipui_dic_isb:
 +	isb		sy
 +#if !__ARM_IC_NOALIAS_ICACHE__
 +	b		L_ipui_done
@@ -229,13 +367,17 @@ diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
  	POP_FRAME
  	ARM64_STACK_EPILOG EXT(InvalidatePoU_IcacheRegion)
  
-@@ -256,21 +267,24 @@
+@@ -255,21 +271,28 @@ LEXT(CleanPoU_DcacheRegion)
  	ARM64_PROLOG
  #if defined(APPLE_ARM64_ARCH_FAMILY)
  	/* "Fully Coherent." */
 +	dsb		sy
  #else /* !defined(APPLE_ARM64_ARCH_FAMILY) */
 +	cbz		x1, L_cpudr_done
++	adrp	x9, EXT(arm64_dcache_idc_state)@page
++	ldr		w9, [x9, EXT(arm64_dcache_idc_state)@pageoff]
++	cmp		w9, #1
++	b.eq	L_cpudr_done
  	mov		x9, #((1<<MMU_CLINE)-1)
  	and		x2, x0, x9
  	bic		x3, x0, x9							// Cached aligned
@@ -256,3 +398,18 @@ diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
  	ret
  
  .macro CLEANPOC_DCACHEREGION
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 8492d15..9671b94 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -3536,6 +3536,10 @@ typedef enum {
+ #define CTR_EL0_L1Ip_VIPT (2ULL << CTR_EL0_L1Ip_OFFSET)
+ #define CTR_EL0_L1Ip_PIPT (3ULL << CTR_EL0_L1Ip_OFFSET)
+ #define CTR_EL0_L1Ip_MASK (3ULL << CTR_EL0_L1Ip_OFFSET)
++#define CTR_EL0_IDC_OFFSET 28
++#define CTR_EL0_IDC_MASK (1ULL << CTR_EL0_IDC_OFFSET)
++#define CTR_EL0_DIC_OFFSET 29
++#define CTR_EL0_DIC_MASK (1ULL << CTR_EL0_DIC_OFFSET)
+ 
+ 
+ #define ACNTHV_CTL_EL2                          S3_1_C15_C7_4

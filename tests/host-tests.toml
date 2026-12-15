@@ -2446,3 +2446,27 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
   -I"$OUT/xnu/osfmk/arm" tests/kernel/test_ccidx_cache_geometry.c -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "kernel-tlbirange-and-ctr"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/arm64-hotpath-cache-idle.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-tlbirange-and-sb.patch",
+  "tests/kernel/test_tlbirange_and_ctr.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/arm64_tlbi_ctr_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-hotpath-cache-idle.patch"
+grep -q '__ARM_RANGE_TLBI__' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-tlbirange-and-sb.patch"
+grep -q '__ARM_SB_AVAILABLE__' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-tlbirange-and-sb.patch"
+test "$(grep -c '^+[[:space:]]*arm64_tlbi_ctr_policy\.h \\$' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-tlbirange-and-sb.patch")" -eq 2
+grep -q 'arm64_dcache_idc_state' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-hotpath-cache-idle.patch"
+grep -q 'arm64_icache_dic_state' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-hotpath-cache-idle.patch"
+grep -q 'CleanPoU_Dcache();' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-hotpath-cache-idle.patch"
+grep -q 'arm64_ctr_latch_next(' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-hotpath-cache-idle.patch"
+printf '#include "arm64_tlbi_ctr_policy.h"\n' | c++ -std=c++20 -Wall -Wextra -Werror -I"$OUT/xnu/osfmk/arm64" -fsyntax-only -x c++ -
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_tlbirange_and_ctr.c -o "$OUT/t"
+"$OUT/t"
+'''
