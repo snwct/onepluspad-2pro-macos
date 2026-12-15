@@ -4343,6 +4343,8 @@ uint16_t gPortLeaveReason;
 SaePortAuthQueue gSaePortAuth;
 uint32_t gSaeAuthPending;
 uint32_t gSaeRelayDrained;
+NetEnterprisePmk gEntPmk;
+uint32_t gEntPmkPending;
 NetKeys gKeys;
 struct PortResult {
   uint32_t seq, request, detail, generation;
@@ -4588,15 +4590,19 @@ struct RateWindow {
 };
 RateWindow gRates;
 
-void portEnqueue(const uint8_t *message, uint32_t length)
+bool portEnqueue(const uint8_t *message, uint32_t length)
 {
   IOLockLock(gPortLock);
   const uint32_t unit = gCtlUnit;
   IOLockUnlock(gPortLock);
-  if (!unit || !gCtlRegistered) return;
+  if (!unit || !gCtlRegistered) return false;
   // outside the lock: the socket's own lock is taken inside, and a disconnect may be waiting for ours
-  if (ctl_enqueuedata(gCtlRef, unit, const_cast<uint8_t *>(message), length, CTL_DATA_EOR) == 0) ++gL8.portOut;
-  else ++gL8.portOutFailed;
+  if (ctl_enqueuedata(gCtlRef, unit, const_cast<uint8_t *>(message), length, CTL_DATA_EOR) == 0) {
+    ++gL8.portOut;
+    return true;
+  }
+  ++gL8.portOutFailed;
+  return false;
 }
 
 void portResult(uint32_t seq, uint32_t request, int status, uint32_t detail, uint32_t generation)
@@ -4622,6 +4628,14 @@ errno_t portConnect(kern_ctl_ref, struct sockaddr_ctl *sac, void **unitinfo)
   gCtlUnit = sac ? sac->sc_unit : 0;
   ++gCtlConnects;
   gPortLinkWanted = true;
+  if (gEntPmk.pending) {
+    __atomic_store_n(&gEntPmkPending, 1u, __ATOMIC_RELEASE);
+    if (gTxLock) {
+      IOLockLock(gTxLock);
+      if (gTxWaiting) IOLockWakeup(gTxLock, &gTxQueue, true);
+      IOLockUnlock(gTxLock);
+    }
+  }
   IOLockUnlock(gPortLock);
   if (unitinfo) *unitinfo = nullptr;
   return 0;
@@ -4636,6 +4650,7 @@ errno_t portDisconnect(kern_ctl_ref, u_int32_t unit, void *)
     netKeysClientDisconnect(gKeys);
     netSaeAuthReset(gSaePortAuth);
     __atomic_store_n(&gSaeAuthPending, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gEntPmkPending, 0u, __ATOMIC_RELEASE);
     gPortAuthorizeWanted = gPortLeaveWanted = false;
     gPortResultHead = gPortResultTail = 0;
   }
@@ -4888,6 +4903,73 @@ extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t leng
   return offerFrame(ctx, header, headerBytes, length, can_retry != 0, csum_flags, [&](NetFrame &f) {
     return mbuf_copydata(packet, 0, length, f.bytes) == 0;
   });
+}
+
+extern "C" void sm8750_wifi_enterprise_observe(uint32_t link_generation, uint64_t owner_id)
+{
+  if (!gPortLock || !link_generation || !owner_id) return;
+  IOLockLock(gPortLock);
+  if (netEnterprisePmkObserve(gEntPmk, link_generation, owner_id) && !gEntPmk.pending)
+    __atomic_store_n(&gEntPmkPending, 0u, __ATOMIC_RELEASE);
+  IOLockUnlock(gPortLock);
+}
+
+extern "C" int sm8750_wifi_enterprise_set_pmk(uint32_t link_generation, uint64_t owner_id,
+                                              const uint8_t *pmk, uint32_t pmk_len)
+{
+  if (!gPortLock || !gNetLock || !gTxLock) return ENODEV;
+  if (!owner_id || (pmk && pmk_len != SM8750_WIFI_8021X_PMK_BYTES) || (!pmk && pmk_len != 0)) return EINVAL;
+  uint32_t armJoinGen = 0;
+  bool wake = false;
+  int err = 0;
+  IOLockLock(gPortLock);
+  IOLockLock(gNetLock);
+  const NetLink link = gNetLink;
+  IOLockUnlock(gNetLock);
+  const bool live = gUserControl.allowed(gUserControl.read()) &&
+                    link.state != SM8750_WIFI_8021X_STATE_IDLE && link.enterprise;
+  if (!pmk) {
+    if (!live) {
+      if (gEntPmk.generation && gEntPmk.boundOwner == owner_id) {
+        netdetail::wipe(reinterpret_cast<volatile uint8_t *>(gEntPmk.pmk), sizeof gEntPmk.pmk);
+        gEntPmk.pending = false;
+        ++gEntPmk.rev;
+        __atomic_store_n(&gEntPmkPending, 0u, __ATOMIC_RELEASE);
+      }
+      err = 0;
+    } else {
+      const NetPmkResult r = netEnterprisePmkClear(gEntPmk, link_generation, owner_id);
+      if (r == NetPmkResult::ok) __atomic_store_n(&gEntPmkPending, 0u, __ATOMIC_RELEASE);
+      err = r == NetPmkResult::ok ? 0 : r == NetPmkResult::stale ? ESTALE : EINVAL;
+    }
+  } else if (!live) {
+    err = ENOTCONN;
+  } else if (gKeys.completionUncertain) {
+    err = EIO;
+  } else {
+    const NetPmkResult r = netEnterprisePmkSet(gEntPmk, link_generation, owner_id, pmk, pmk_len);
+    if (r == NetPmkResult::ok) {
+      if (gCtlUnit != 0) {
+        __atomic_store_n(&gEntPmkPending, 1u, __ATOMIC_RELEASE);
+        wake = true;
+      }
+      if (link.state == SM8750_WIFI_8021X_STATE_ASSOCIATED) armJoinGen = link.joinGeneration;
+    } else {
+      err = r == NetPmkResult::notConnected ? ENOTCONN : r == NetPmkResult::stale ? ESTALE : EINVAL;
+    }
+  }
+  if (wake) {
+    IOLockLock(gTxLock);
+    if (gTxWaiting) IOLockWakeup(gTxLock, &gTxQueue, true);
+    IOLockUnlock(gTxLock);
+  }
+  IOLockUnlock(gPortLock);
+  if (armJoinGen && gProfileLock) {
+    IOLockLock(gProfileLock);
+    gJoinRequest.armFourWay(armJoinGen, nowMs());
+    IOLockUnlock(gProfileLock);
+  }
+  return err;
 }
 
 namespace {
@@ -5916,6 +5998,8 @@ void level8Follow(uint64_t now)
     netKeysReset(gKeys);
     netSaeAuthReset(gSaePortAuth);
     __atomic_store_n(&gSaeAuthPending, 0u, __ATOMIC_RELEASE);
+    netEnterprisePmkReset(gEntPmk, enterprise ? generation : 0u);
+    __atomic_store_n(&gEntPmkPending, 0u, __ATOMIC_RELEASE);
     gPortAuthorizeWanted = gPortLeaveWanted = false;
     IOLockUnlock(gPortLock);
     netLinkSnapshot(SM8750_WIFI_8021X_STATE_ASSOCIATED, true, false);
@@ -6011,6 +6095,8 @@ void level8Follow(uint64_t now)
     netKeysReset(gKeys);
     netSaeAuthReset(gSaePortAuth);
     __atomic_store_n(&gSaeAuthPending, 0u, __ATOMIC_RELEASE);
+    netEnterprisePmkReset(gEntPmk, 0u);
+    __atomic_store_n(&gEntPmkPending, 0u, __ATOMIC_RELEASE);
     gPortAuthorizeWanted = gPortLeaveWanted = false;
     IOLockUnlock(gPortLock);
     gL8.lastState = SM8750_WIFI_8021X_STATE_IDLE;
@@ -6032,6 +6118,65 @@ void level8Follow(uint64_t now)
     gL8.lastState = SM8750_WIFI_8021X_STATE_IDLE;
     portSendLink(SM8750_WIFI_8021X_STATE_IDLE);
   }
+}
+
+// Push any pending native 802.1X PMK over the privileged control socket before dpPoll()
+// delivers EAPOL-Key M1 on the same turn. Always flushes a pending LINK first so the
+// supplicant observes LINK(ASSOCIATED) before PMK.
+void level8PushEnterprisePmk()
+{
+  if (!gPortLock || !gNetLock) return;
+  if (!gL8.live || !staEnterpriseActive(gSta)) {
+    if (__atomic_load_n(&gEntPmkPending, __ATOMIC_ACQUIRE))
+      __atomic_store_n(&gEntPmkPending, 0u, __ATOMIC_RELEASE);
+    return;
+  }
+  IOLockLock(gPortLock);
+  const bool connected = gCtlUnit != 0;
+  const bool pending = gEntPmk.pending;
+  const bool linkWanted = connected && pending && gPortLinkWanted;
+  if (linkWanted) gPortLinkWanted = false;
+  if (!connected || !pending) __atomic_store_n(&gEntPmkPending, 0u, __ATOMIC_RELEASE);
+  IOLockUnlock(gPortLock);
+  if (!connected || !pending) return;
+  if (linkWanted) portSendLink(gL8.lastState);
+  IOLockLock(gNetLock);
+  const uint32_t generation = gNetLink.generation;
+  IOLockUnlock(gNetLock);
+  uint8_t pmk[SM8750_WIFI_8021X_PMK_BYTES] = {};
+  uint32_t rev = 0;
+  bool taken = false;
+  IOLockLock(gPortLock);
+  if (gCtlUnit != 0 && !gPortLinkWanted) {
+    taken = netEnterprisePmkTake(gEntPmk, generation, pmk);
+    rev = gEntPmk.rev;
+  }
+  __atomic_store_n(&gEntPmkPending, (gCtlUnit != 0 && gEntPmk.pending) ? 1u : 0u, __ATOMIC_RELEASE);
+  IOLockUnlock(gPortLock);
+  if (!taken) {
+    netdetail::wipe(pmk, sizeof pmk);
+    return;
+  }
+  uint8_t m[kNetHdrBytes + sizeof(sm8750_wifi_8021x_pmk)];
+  const uint32_t n = netBuildPmk(m, sizeof m, ++gL8.portSeq, generation, pmk);
+  const bool sent = n && portEnqueue(m, n);
+  netdetail::wipe(m, sizeof m);
+  if (sent) {
+    netdetail::wipe(pmk, sizeof pmk);
+    note("level 8: enterprise PMK handed to 802.1X port (generation %u, rev %u)", generation, rev);
+    return;
+  }
+  IOLockLock(gPortLock);
+  if (gL8.live && gEntPmk.generation == generation && gEntPmk.rev == rev && !gEntPmk.pending) {
+    netdetail::copy(gEntPmk.pmk, pmk, SM8750_WIFI_8021X_PMK_BYTES);
+    gEntPmk.pending = true;
+    gEntPmk.delivered = false;
+  }
+  // Retry on the next 2 ms ladder turn (or immediately on portConnect) without busy-spinning.
+  __atomic_store_n(&gEntPmkPending, 0u, __ATOMIC_RELEASE);
+  IOLockUnlock(gPortLock);
+  netdetail::wipe(pmk, sizeof pmk);
+  note("level 8: enterprise PMK enqueue deferred (generation %u, rev %u)", generation, rev);
 }
 
 // The port's requests: a key (one at a time, the pairwise one first), the authorization, the leave; and its answers out.
@@ -6304,7 +6449,8 @@ void waitForTx(bool blocked)
       const int32_t minCr = gSta.outLength ? 2 : 1;  // Match awdlIoSendWmi() STA credit reserve
       awdlReady = cr >= minCr;
     }
-    if (dpTrafficPending(gDp) || __atomic_load_n(&gSaeAuthPending, __ATOMIC_ACQUIRE) || awdlReady) {
+    if (dpTrafficPending(gDp) || __atomic_load_n(&gSaeAuthPending, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gEntPmkPending, __ATOMIC_ACQUIRE) || awdlReady) {
       IOLockUnlock(gTxLock);
       return;
     }
@@ -6312,7 +6458,8 @@ void waitForTx(bool blocked)
     // WBM/RX still use the 2 ms hardware poll from Wi-Fi pin 3365412e Sm8750Wifi.cpp.
     clock_interval_to_deadline(2, kMillisecondScale, &deadline);
     gTxWaiting = !blocked;
-    if (!__atomic_load_n(&gSaeAuthPending, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&gSaeAuthPending, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&gEntPmkPending, __ATOMIC_ACQUIRE))
       IOLockSleepDeadline(gTxLock, &gTxQueue, deadline, THREAD_UNINT);
     gTxWaiting = false;
   }
@@ -6326,6 +6473,7 @@ bool level8Turn(uint64_t now)
   stackMark();
   level8Selection();
   level8Follow(now);   // the association's answer of this turn first: message 1 may be in the same turn's frames
+  level8PushEnterprisePmk();   // flush pending native 802.1X PMK before dpPoll() delivers EAPOL-Key M1
   {
     bool attached = false;
     sm8750_wifi_net_client client = {};
@@ -6425,6 +6573,8 @@ void level8End(IOService *owner, uint64_t now)
   netKeysReset(gKeys);
   netSaeAuthReset(gSaePortAuth);
   __atomic_store_n(&gSaeAuthPending, 0u, __ATOMIC_RELEASE);
+  netEnterprisePmkReset(gEntPmk, 0u);
+  __atomic_store_n(&gEntPmkPending, 0u, __ATOMIC_RELEASE);
   IOLockUnlock(gPortLock);
   level8Pointers(now, "at its end");
   level8Status(now, "at its end");
@@ -6957,6 +7107,8 @@ __attribute__((noinline)) void ladderReset()
   if (gPortLock) {
     IOLockLock(gPortLock);
     netKeysRadioReset(gKeys);
+    netEnterprisePmkReset(gEntPmk, 0u);
+    __atomic_store_n(&gEntPmkPending, 0u, __ATOMIC_RELEASE);
     IOLockUnlock(gPortLock);
   }
   if (gAwdlBridge) gAwdlBridge->resetRadioPass();

@@ -46,6 +46,7 @@ static_assert(sizeof(sm8750_wifi_8021x_request) == 8, "the request's size is par
 static_assert(sizeof(sm8750_wifi_8021x_result) == 12, "the result's size is part of the boundary");
 static_assert(sizeof(sm8750_wifi_8021x_profile) == 108, "the profile message's size is part of the boundary");
 static_assert(sizeof(sm8750_wifi_8021x_auth) == 126, "the authentication message's size is part of the boundary");
+static_assert(sizeof(sm8750_wifi_8021x_pmk) == 40, "the PMK message's size is part of the boundary");
 
 // ---------------------------------------------------------------------------------------------- the client's requests
 enum NetRequestKind : uint32_t {
@@ -231,6 +232,21 @@ inline uint32_t netBuildAuthRx(uint8_t *m, uint32_t capacity, uint32_t seq, uint
   netHeader(m, SM8750_WIFI_8021X_AUTH_RX, length, seq);
   netdetail::copy(m + kNetHdrBytes, reinterpret_cast<const uint8_t *>(&a), sizeof a);
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&a), sizeof a);
+  return length;
+}
+
+inline uint32_t netBuildPmk(uint8_t *m, uint32_t capacity, uint32_t seq, uint32_t generation,
+                            const uint8_t pmk[SM8750_WIFI_8021X_PMK_BYTES])
+{
+  const uint32_t length = kNetHdrBytes + sizeof(sm8750_wifi_8021x_pmk);
+  if (!m || !pmk || !generation || capacity < length) return 0;
+  sm8750_wifi_8021x_pmk body = {};
+  body.version = SM8750_WIFI_8021X_PMK_VERSION;
+  body.generation = generation;
+  netdetail::copy(body.pmk, pmk, SM8750_WIFI_8021X_PMK_BYTES);
+  netHeader(m, SM8750_WIFI_8021X_PMK, length, seq);
+  netdetail::copy(m + kNetHdrBytes, reinterpret_cast<const uint8_t *>(&body), sizeof body);
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&body), sizeof body);
   return length;
 }
 
@@ -775,6 +791,81 @@ inline bool netSaeAuthTake(SaePortAuthQueue &q, sm8750_wifi_8021x_auth &outAuth,
   slot.seq = 0;
   q.head = (q.head + 1) % kSaePortAuthSlots;
   --q.count;
+  return true;
+}
+
+// Per-association native Enterprise PMK handoff state (guarded by gPortLock in the kext).
+// Tracks the authenticated com.apple.eapolclient process unique ID that observed the active link generation:
+// - Allows process reuse across reconnects/roams/switches once that process queries the new generation
+//   (GET BSSID / GET SSID / GET AUTH_TYPE), while rejecting stale SET 3 calls from prior rounds.
+// - Allows in-session EAP re-authentication from the bound process (or a restarted eapolclient that
+//   re-observes the generation) on the same generation.
+// - SET 3(clear) never binds an unbound caller, preventing stale teardown cleanup from claiming a new round.
+enum class NetPmkResult : uint8_t { ok, notConnected, stale, invalid };
+
+struct NetEnterprisePmk {
+  uint32_t generation = 0;
+  uint64_t boundOwner = 0;
+  bool pending = false;
+  bool delivered = false;
+  uint32_t rev = 0;
+  uint8_t pmk[SM8750_WIFI_8021X_PMK_BYTES] = {};
+};
+
+inline void netEnterprisePmkReset(NetEnterprisePmk &p, uint32_t generation = 0)
+{
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(p.pmk), sizeof p.pmk);
+  p.generation = generation;
+  p.boundOwner = 0;
+  p.pending = false;
+  p.delivered = false;
+  p.rev = 0;
+}
+
+inline bool netEnterprisePmkObserve(NetEnterprisePmk &p, uint32_t linkGeneration, uint64_t owner)
+{
+  if (!p.generation || linkGeneration != p.generation || !owner) return false;
+  if (p.boundOwner != owner) {
+    netdetail::wipe(reinterpret_cast<volatile uint8_t *>(p.pmk), sizeof p.pmk);
+    p.pending = false;
+    p.boundOwner = owner;
+    ++p.rev;
+  }
+  return true;
+}
+
+inline NetPmkResult netEnterprisePmkClear(NetEnterprisePmk &p, uint32_t linkGeneration, uint64_t owner)
+{
+  if (!owner) return NetPmkResult::invalid;
+  if (!p.generation) return NetPmkResult::ok;
+  if (!linkGeneration || linkGeneration != p.generation) return NetPmkResult::stale;
+  if (p.boundOwner != 0 && p.boundOwner != owner) return NetPmkResult::stale;
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(p.pmk), sizeof p.pmk);
+  p.pending = false;
+  ++p.rev;
+  return NetPmkResult::ok;
+}
+
+inline NetPmkResult netEnterprisePmkSet(NetEnterprisePmk &p, uint32_t linkGeneration, uint64_t owner,
+                                        const uint8_t *pmk, uint32_t pmkLen)
+{
+  if (!pmk || pmkLen != SM8750_WIFI_8021X_PMK_BYTES || !owner) return NetPmkResult::invalid;
+  if (!p.generation) return NetPmkResult::notConnected;
+  if (!linkGeneration || linkGeneration != p.generation || p.boundOwner != owner) return NetPmkResult::stale;
+  netdetail::copy(p.pmk, pmk, SM8750_WIFI_8021X_PMK_BYTES);
+  p.pending = true;
+  ++p.rev;
+  return NetPmkResult::ok;
+}
+
+inline bool netEnterprisePmkTake(NetEnterprisePmk &p, uint32_t linkGeneration,
+                                 uint8_t outPmk[SM8750_WIFI_8021X_PMK_BYTES])
+{
+  if (!outPmk || !p.pending || !p.generation || p.generation != linkGeneration) return false;
+  netdetail::copy(outPmk, p.pmk, SM8750_WIFI_8021X_PMK_BYTES);
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(p.pmk), sizeof p.pmk);
+  p.pending = false;
+  p.delivered = true;
   return true;
 }
 

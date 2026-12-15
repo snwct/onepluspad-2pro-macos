@@ -772,7 +772,24 @@ enum : uint32_t {
   kDoRefreshScan = 0x4,    // (asked before the handler runs for SCAN_REQ: the kext refreshes the snapshot first)
   kDoSetCountry = 0x10,    // SET 51 for another country: the kext has the firmware set Answer::country (its answer is the error)
   kDoVirtualIfCreate = 0x20,  // SET 94 for role=6 (AWDL): hand off (virtualIfMac, virtualIfRole) to Sm8750AirLink
+  kDoCipherKey = 0x40,        // SET 3 (148 B native MSK record): verify eapolclient and pass PMK/clear to Sm8750Wifi
 };
+
+// macOS 27.3 eapolclient submits the 64-byte EAP MSK through SET CIPHER_KEY (IOC 3) using a 148-byte
+// record: {u32 version=1, u32 keyLength (0=clear, 64=MSK), u32 cipher (9=primary MSK, 7=preauth),
+// u32 index=0, u8 key[64] at +0x10, ...}. IEEE 802.11 PMK is key[0..31] (RFC 5247 §1.2).
+struct NativeMskHeader {
+  uint32_t version;
+  uint32_t keyLength;
+  uint32_t cipher;
+  uint32_t index;
+};
+static_assert(sizeof(NativeMskHeader) == 16);
+constexpr uint32_t kNativeMskRecordBytes = 148;
+constexpr uint32_t kNativeMskPrimary = 9;
+constexpr uint32_t kNativeMskPreauth = 7;
+constexpr uint32_t kNativeMskBytes = 64;
+constexpr uint32_t kNativePmkBytes = 32;
 
 struct Answer {
   int error = 0;           // the ioctl's result (0 or an errno)
@@ -780,6 +797,8 @@ struct Answer {
   uint32_t wrote = 0;      // bytes copied out (the log line's "wrote")
   bool accepted = false;   // answered by an accept mode, not by a handler of ours
   bool associationProfile = false;  // SET 20 parsed into associationProfileData below
+  bool cipherKeyClear = false;      // kDoCipherKey: keyLength == 0 (invalidate pending PMK)
+  bool cipherKeyHasPmk = false;     // kDoCipherKey: keyLength == 64 (PMK at rq.data + sizeof(NativeMskHeader))
   bool powerOn = false;            // requested SET19 state, published only by the owner
   uint32_t associationProblem = kAssociateProblemNone;
   uint32_t associationLayout = 0;
@@ -791,6 +810,7 @@ struct Answer {
   uint32_t associationCredentialCipher = 0;
   bool associationHeaderValid = false;
   sm8750_wifi_profile associationProfileData = {};
+  uint32_t cipherKeyLinkGeneration = 0;
   char country[3] = {};            // kDoSetCountry: the country asked for
   uint32_t virtualIfRole = 0;      // kDoVirtualIfCreate: requested virtual interface role
   uint8_t virtualIfMac[6] = {};    // kDoVirtualIfCreate: requested MAC address
@@ -1165,7 +1185,49 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       }
       a.effects |= kDoDisassociate;
       return a;
-    case kCipherKey:
+    case kCipherKey: {
+      // Validate only the 16-byte header of the 148-byte macOS 27.3 eapolclient MSK record
+      // (cipher 9 primary, cipher 7 preauth). Caller identity verification and reading the
+      // 32-byte IEEE 802.11 PMK prefix (never the trailing EMSK) run outside fLock in
+      // Sm8750Wifi80211::apple80211().
+      const bool enterprise = s.association.associated &&
+                              sm8750_wifi_auth_type_is_enterprise(s.association.authType) != 0;
+      if (rq.length == kNativeMskRecordBytes && rq.data) {
+        uint8_t rawHdr[sizeof(NativeMskHeader)] = {};
+        const int copyErr = copyIn(rq, io, rawHdr, sizeof rawHdr);
+        if (copyErr) {
+          a.error = copyErr;
+          return a;
+        }
+        auto le32 = [&](uint32_t off) {
+          return uint32_t(rawHdr[off]) | (uint32_t(rawHdr[off + 1]) << 8) | (uint32_t(rawHdr[off + 2]) << 16) |
+                 (uint32_t(rawHdr[off + 3]) << 24);
+        };
+        const NativeMskHeader hdr = {le32(0), le32(4), le32(8), le32(12)};
+        if (hdr.version == 1 && hdr.cipher == kNativeMskPreauth) {
+          a.error = kErrUnsupported;
+          return a;
+        }
+        if (hdr.version == 1 && hdr.cipher == kNativeMskPrimary && hdr.index == 0 &&
+            (hdr.keyLength == 0 || hdr.keyLength == kNativeMskBytes)) {
+          a.effects |= kDoCipherKey;
+          a.cipherKeyClear = hdr.keyLength == 0;
+          a.cipherKeyHasPmk = hdr.keyLength == kNativeMskBytes;
+          a.cipherKeyLinkGeneration = enterprise ? s.association.linkGeneration : 0u;
+          a.error = 0;
+          return a;
+        }
+        a.error = enterprise ? kErrInval : 0;
+        return a;
+      }
+      if (enterprise) {
+        a.error = kErrInval;
+        return a;
+      }
+      // Legacy non-enterprise bind command from airportd: accept idempotently.
+      a.error = 0;
+      return a;
+    }
     case kAuthType:
     case kRsnIe:
       // The native supplicant owns the join.  airportd may still issue these

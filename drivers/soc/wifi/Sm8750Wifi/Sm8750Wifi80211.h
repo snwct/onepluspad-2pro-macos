@@ -32,13 +32,17 @@
 #include <net/if_media.h>     // IFM_IEEE80211 / IFM_AUTO: the SIOCGIFMEDIA answer of sheng bit 0x20
 #include <net/kpi_interfacefilter.h>
 #include <IOKit/IOUserClient.h>
+#include <sys/codesign.h>
 #include <sys/kern_event.h>
-#include <sys/proc.h>     // proc_selfname, proc_selfpid: who asked for a scan
+#include <sys/proc.h>     // proc_selfname, proc_selfpid, proc_selfcsflags, proc_uniqueid
 #include <sys/sockio.h>   // SIOCGIFMEDIA
 #include <sys/sysctl.h>
+#include <sys/ubc.h>      // cs_identity_get
 #include "WifiApple80211.h"
 #include "Sm8750WifiUcTransport.h"
 #include "Sm8750WifiRadio.h"
+
+extern "C" uint64_t proc_uniqueid(proc_t);
 
 // The KPI's private poster (Unsupported.exports): kev_msg_post refuses Apple's vendor code, which the apple80211 events carry.
 extern "C" int sm8750_kev_post_msg(struct kev_msg *) __asm__("_kev_post_msg");
@@ -211,6 +215,20 @@ static sm8750wifi::a80211::Caller wifiCaller(task_t task, bool ioctl)
   OSSafeReleaseNULL(entitlement);
   c.administrator = IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
   return c;
+}
+
+// Verify the calling process is platform-signed com.apple.eapolclient holding com.apple.wlan.authentication,
+// returning its monotonic XNU process unique ID (0 if not). Checked outside fLock.
+static uint64_t nativeEapolClientId()
+{
+  proc_t process = current_proc();
+  if (!process || !(proc_selfcsflags() & CS_VALID) || !csproc_get_platform_binary(process)) return 0;
+  const char *identity = cs_identity_get(process);
+  if (!identity || strcmp(identity, "com.apple.eapolclient") != 0) return 0;
+  OSObject *entitlement = IOUserClient::copyClientEntitlement(current_task(), sm8750wifi::a80211::kWlanEntitlement);
+  const bool entitled = entitlement == kOSBooleanTrue;
+  OSSafeReleaseNULL(entitlement);
+  return entitled ? proc_uniqueid(process) : 0;
 }
 
 #include "Sm8750Wifi80211Uc.h"
@@ -691,6 +709,9 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
   fState->awdlEnabled = sm8750_wifi_airlink_available() != 0;
   Answer a = handle(*fState, kIdentity, set, rq, io, fScratch, haveRegChannels ? &regChannels : nullptr);
   const uint32_t generation = fState->association.generation, result = fState->association.result;
+  const bool assocEnterprise = fState->association.associated &&
+                               sm8750_wifi_auth_type_is_enterprise(fState->association.authType) != 0;
+  const uint32_t assocLinkGeneration = fState->association.linkGeneration;
   const bool traceJoin = !set && type == kAssociateResult && !a.error && generation &&
                          (generation != fPolledGeneration || result != fPolledResult);
   if (traceJoin) {
@@ -702,6 +723,30 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
   IOLockUnlock(fLock);
   const uint32_t asked = ask.nameCount, askedType = ask.scanType;
   scanAskWipe(ask);   // (the names stay in `probe` until the radio has them)
+  if (!set && !a.error && assocEnterprise && assocLinkGeneration &&
+      (type == kBssid || type == kSsid || type == kAuthType)) {
+    if (const uint64_t owner = nativeEapolClientId()) sm8750_wifi_enterprise_observe(assocLinkGeneration, owner);
+  }
+  if (a.effects & kDoCipherKey) {
+    const uint64_t owner = nativeEapolClientId();
+    if (!owner) {
+      a.error = EACCES;
+    } else if (a.cipherKeyClear) {
+      a.error = sm8750_wifi_enterprise_set_pmk(a.cipherKeyLinkGeneration, owner, nullptr, 0);
+    } else if (a.cipherKeyHasPmk) {
+      constexpr uint32_t kPmkOffset = sizeof(NativeMskHeader);
+      uint8_t pmk[kNativePmkBytes] = {};
+      if (!rq.data || rq.data > UINT64_MAX - kPmkOffset ||
+          io.copyIn(io.ctx, rq.data + kPmkOffset, pmk, sizeof pmk) != 0) {
+        a.error = EFAULT;
+      } else {
+        a.error = sm8750_wifi_enterprise_set_pmk(a.cipherKeyLinkGeneration, owner, pmk, sizeof pmk);
+      }
+      sm8750wifi::a80211::detail::wipe(reinterpret_cast<volatile uint8_t *>(pmk), sizeof pmk);
+    }
+    note80211("%s: Sm8750WifiEnterprisePmkV1 SET3 %s gen %u -> %d", fIfName,
+              a.cipherKeyClear ? "clear" : "pmk", unsigned(a.cipherKeyLinkGeneration), a.error);
+  }
   if (traceJoin) note80211("Sm8750WifiAppleJoinV1 GET21 generation %u result %u", generation, result);
   if (set && type == kAssociate) {
     if (a.associationProfile) {

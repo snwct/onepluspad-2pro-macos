@@ -686,6 +686,58 @@ int main()
     CHECK(r.associate().error == 0);
     CHECK(r.ask(true, kCipherKey, 148).error == 0);
     CHECK(r.ask(false, 9999, 16).error == kErrUnsupported);
+    // SET 3 (CIPHER_KEY): 148-byte native eapolclient MSK record (cipher 9 primary, cipher 7 preauth)
+    {
+      Rig e;
+      e.st.association.associated = true;
+      e.st.association.authType = SM8750_WIFI_AUTH_WPA2_ENTERPRISE;
+      e.st.association.linkGeneration = 42;
+      std::memset(e.user.mem.data(), 0, kNativeMskRecordBytes);
+      e.put32(0, 1);
+      e.put32(4, kNativeMskBytes);
+      e.put32(8, kNativeMskPrimary);
+      e.put32(12, 0);
+      Answer k = e.ask(true, kCipherKey, kNativeMskRecordBytes);
+      CHECK(k.error == 0 && (k.effects & kDoCipherKey) && k.cipherKeyHasPmk && !k.cipherKeyClear &&
+            k.cipherKeyLinkGeneration == 42);
+      // WPA2-Enterprise-SHA256 / WPA3-Enterprise 128-bit uses the same primary MSK handoff.
+      e.st.association.authType = SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256;
+      k = e.ask(true, kCipherKey, kNativeMskRecordBytes);
+      CHECK(k.error == 0 && (k.effects & kDoCipherKey) && k.cipherKeyHasPmk && k.cipherKeyLinkGeneration == 42);
+      // Zero keyLength clears the pending PMK.
+      e.put32(4, 0);
+      k = e.ask(true, kCipherKey, kNativeMskRecordBytes);
+      CHECK(k.error == 0 && (k.effects & kDoCipherKey) && k.cipherKeyClear && !k.cipherKeyHasPmk &&
+            k.cipherKeyLinkGeneration == 42);
+      // Preauthentication record (cipher 7) returns EOPNOTSUPP.
+      e.put32(8, kNativeMskPreauth);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrUnsupported);
+      // Malformed header fields or non-148 B length during Enterprise are refused with EINVAL.
+      e.put32(8, kNativeMskPrimary);
+      e.put32(4, 32);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrInval);
+      e.put32(4, kNativeMskBytes);
+      e.put32(12, 1);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrInval);
+      e.put32(12, 0);
+      e.put32(0, 2);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrInval);
+      e.put32(0, 1);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes - 1).error == kErrInval);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes + 1).error == kErrInval);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes, false).error == kErrInval);
+      // Non-enterprise / disconnected: primary MSK still routes to kDoCipherKey (gen 0) so caller verification
+      // and late teardown clear stay consistent; legacy non-MSK records remain idempotent.
+      e.st.association.authType = SM8750_WIFI_AUTH_WPA2_PSK;
+      e.put32(4, 0);
+      k = e.ask(true, kCipherKey, kNativeMskRecordBytes);
+      CHECK(k.error == 0 && (k.effects & kDoCipherKey) && k.cipherKeyClear && k.cipherKeyLinkGeneration == 0);
+      e.put32(8, 5);   // legacy CCMP cipher record on PSK
+      k = e.ask(true, kCipherKey, kNativeMskRecordBytes);
+      CHECK(k.error == 0 && !(k.effects & kDoCipherKey));
+      k = e.ask(true, kCipherKey, 64);
+      CHECK(k.error == 0 && !(k.effects & kDoCipherKey));
+    }
     // Country SET has a version word. The country already set is done; another is the firmware's to set: the kext is asked
     // (kDoSetCountry) and the state keeps the old country until the firmware's domain changes.
     std::memset(r.user.mem.data(), 0, 8);

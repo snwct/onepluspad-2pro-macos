@@ -346,6 +346,74 @@ int main()
     netKeysIgtkDone(k, false);
     CHECK(!k.igtkDone && k.keyFailed && !netKeysReady(k, true) && !netKeysReady(k, false));
   }
+  {
+    // Native 802.1X Enterprise PMK wire message and per-generation owner binding.
+    uint8_t pmk1[SM8750_WIFI_8021X_PMK_BYTES] = {}, pmk2[SM8750_WIFI_8021X_PMK_BYTES] = {}, out[SM8750_WIFI_8021X_PMK_BYTES] = {};
+    for (uint32_t i = 0; i < SM8750_WIFI_8021X_PMK_BYTES; ++i) {
+      pmk1[i] = uint8_t(0x10 + i);
+      pmk2[i] = uint8_t(0x80 + i);
+    }
+    uint8_t wire[kNetHdrBytes + sizeof(sm8750_wifi_8021x_pmk)] = {};
+    CHECK(netBuildPmk(wire, sizeof wire - 1, 1, 7, pmk1) == 0);
+    CHECK(netBuildPmk(wire, sizeof wire, 1, 0, pmk1) == 0);
+    CHECK(netBuildPmk(wire, sizeof wire, 9, 7, pmk1) == sizeof wire);
+    sm8750_wifi_8021x_hdr hdr = {};
+    sm8750_wifi_8021x_pmk body = {};
+    std::memcpy(&hdr, wire, sizeof hdr);
+    std::memcpy(&body, wire + sizeof hdr, sizeof body);
+    CHECK(hdr.type == SM8750_WIFI_8021X_PMK && hdr.length == sizeof wire && hdr.seq == 9);
+    CHECK(body.version == SM8750_WIFI_8021X_PMK_VERSION && body.generation == 7 &&
+          std::memcmp(body.pmk, pmk1, sizeof pmk1) == 0);
+
+    NetEnterprisePmk ep;
+    netEnterprisePmkReset(ep, 7);
+    CHECK(ep.generation == 7 && ep.boundOwner == 0 && !ep.pending);
+    // Unbound SET is stale; unbound CLEAR is an idempotent no-op that never binds the caller.
+    CHECK(netEnterprisePmkSet(ep, 7, 1001, pmk1, sizeof pmk1) == NetPmkResult::stale);
+    CHECK(netEnterprisePmkClear(ep, 7, 1001) == NetPmkResult::ok && ep.boundOwner == 0);
+    CHECK(netEnterprisePmkSet(ep, 7, 1001, pmk1, sizeof pmk1) == NetPmkResult::stale);
+    // Observing generation 7 binds owner 1001; another owner cannot hijack or clear its PMK.
+    const uint32_t revBeforeBind = ep.rev;
+    CHECK(!netEnterprisePmkObserve(ep, 6, 1001));
+    CHECK(netEnterprisePmkObserve(ep, 7, 1001) && ep.boundOwner == 1001 && ep.rev == revBeforeBind + 1);
+    const uint32_t revAfterBind = ep.rev;
+    CHECK(netEnterprisePmkSet(ep, 7, 1001, pmk1, sizeof pmk1) == NetPmkResult::ok && ep.pending && ep.rev == revAfterBind + 1);
+    CHECK(netEnterprisePmkSet(ep, 7, 2002, pmk2, sizeof pmk2) == NetPmkResult::stale);
+    CHECK(netEnterprisePmkClear(ep, 7, 2002) == NetPmkResult::stale && ep.pending);
+    CHECK(netEnterprisePmkSet(ep, 6, 1001, pmk2, sizeof pmk2) == NetPmkResult::stale);
+    CHECK(netEnterprisePmkClear(ep, 6, 1001) == NetPmkResult::stale && ep.pending);
+    // Taking the PMK hands it out once and wipes the kernel slot immediately.
+    CHECK(!netEnterprisePmkTake(ep, 6, out));
+    CHECK(netEnterprisePmkTake(ep, 7, out) && !ep.pending && ep.delivered);
+    CHECK(std::memcmp(out, pmk1, sizeof pmk1) == 0);
+    for (uint8_t b : ep.pmk) CHECK(b == 0);
+    CHECK(!netEnterprisePmkTake(ep, 7, out));
+    // In-session EAP re-authentication and clear/owner-takeover each advance rev so a concurrent
+    // failed-enqueue restore cannot resurrect a cleared or superseded PMK.
+    const uint32_t revBeforeReauth = ep.rev;
+    CHECK(netEnterprisePmkSet(ep, 7, 1001, pmk2, sizeof pmk2) == NetPmkResult::ok && ep.pending && ep.rev == revBeforeReauth + 1);
+    const uint32_t revBeforeClear = ep.rev;
+    CHECK(netEnterprisePmkClear(ep, 7, 1001) == NetPmkResult::ok && !ep.pending && ep.rev == revBeforeClear + 1);
+    for (uint8_t b : ep.pmk) CHECK(b == 0);
+    const uint32_t revBeforeSecond = ep.rev;
+    CHECK(netEnterprisePmkSet(ep, 7, 1001, pmk2, sizeof pmk2) == NetPmkResult::ok && ep.pending && ep.rev == revBeforeSecond + 1);
+    // A restarted eapolclient observing generation 7 wipes any unconsumed PMK from the prior owner, bumps rev, and takes over.
+    const uint32_t revBeforeTakeover = ep.rev;
+    CHECK(netEnterprisePmkObserve(ep, 7, 2002) && ep.boundOwner == 2002 && !ep.pending && ep.rev == revBeforeTakeover + 1);
+    for (uint8_t b : ep.pmk) CHECK(b == 0);
+    CHECK(netEnterprisePmkSet(ep, 7, 2002, pmk2, sizeof pmk2) == NetPmkResult::ok && ep.pending);
+    CHECK(netEnterprisePmkTake(ep, 7, out) && std::memcmp(out, pmk2, sizeof pmk2) == 0);
+    // Reconnect resets boundOwner so a reused eapolclient process must observe the new generation before SET.
+    netEnterprisePmkReset(ep, 8);
+    CHECK(ep.generation == 8 && ep.boundOwner == 0 && !ep.pending && !ep.delivered);
+    CHECK(netEnterprisePmkSet(ep, 8, 2002, pmk1, sizeof pmk1) == NetPmkResult::stale);
+    CHECK(netEnterprisePmkObserve(ep, 8, 2002));
+    CHECK(netEnterprisePmkSet(ep, 8, 2002, pmk1, sizeof pmk1) == NetPmkResult::ok);
+    // Disconnect rejects PMK SET with notConnected and accepts teardown CLEAR idempotently.
+    netEnterprisePmkReset(ep, 0);
+    CHECK(netEnterprisePmkSet(ep, 0, 2002, pmk1, sizeof pmk1) == NetPmkResult::notConnected);
+    CHECK(netEnterprisePmkClear(ep, 0, 2002) == NetPmkResult::ok);
+  }
   if (failures) {
     std::printf("net_host: %d failure(s)\n", failures);
     return 1;

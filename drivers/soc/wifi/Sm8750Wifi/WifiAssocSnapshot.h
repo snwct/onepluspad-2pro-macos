@@ -115,6 +115,13 @@ int sm8750_wifi_scan(const uint8_t (*names)[32], const uint8_t *lengths, uint32_
 // one, whichever scan published it: the scan cache changed).
 uint32_t sm8750_wifi_scan_done(int *result, uint32_t *published);
 
+// Native 802.1X Enterprise PMK binding between Sm8750Wifi80211 and Sm8750Wifi.
+// The front end verifies platform-signed com.apple.eapolclient with
+// com.apple.wlan.authentication before calling either entry point.
+void sm8750_wifi_enterprise_observe(uint32_t link_generation, uint64_t owner_id);
+int sm8750_wifi_enterprise_set_pmk(uint32_t link_generation, uint64_t owner_id,
+                                   const uint8_t *pmk, uint32_t pmk_len);
+
 #ifdef __cplusplus
 }
 #endif

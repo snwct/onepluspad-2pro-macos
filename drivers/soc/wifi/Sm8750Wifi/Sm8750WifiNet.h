@@ -128,6 +128,7 @@ enum {
   SM8750_WIFI_8021X_RESULT = 3,      /* struct sm8750_wifi_8021x_result */
   SM8750_WIFI_8021X_PROFILE = 4,     /* struct sm8750_wifi_8021x_profile; ephemeral menu credential */
   SM8750_WIFI_8021X_AUTH_RX = 5,     /* struct sm8750_wifi_8021x_auth: AP SAE auth frame payload */
+  SM8750_WIFI_8021X_PMK = 6,         /* struct sm8750_wifi_8021x_pmk: native enterprise PMK from SET 3 */
   /* client -> kext */
   SM8750_WIFI_8021X_EAPOL_TX = 16,   /* struct sm8750_wifi_8021x_eapol (src ignored), then the PDU */
   SM8750_WIFI_8021X_KEY = 17,        /* struct sm8750_wifi_8021x_key */
@@ -175,6 +176,19 @@ struct sm8750_wifi_8021x_profile {
   uint8_t psk[64];
 } __attribute__((packed));
 static const uint32_t SM8750_WIFI_8021X_PROFILE_VERSION = 1u;
+
+#define SM8750_WIFI_8021X_PMK_VERSION 1u
+#define SM8750_WIFI_8021X_PMK_BYTES 32u
+
+/* Native macOS eapolclient delivers the 64-byte EAP MSK through Apple80211 SET 3;
+ * Sm8750Wifi pushes its first 32 bytes (IEEE 802.11 PMK, RFC 5247 section 1.2)
+ * over the privileged control socket for the active enterprise generation and
+ * wipes its kernel copy immediately. */
+struct sm8750_wifi_8021x_pmk {
+  uint32_t version;                  /* SM8750_WIFI_8021X_PMK_VERSION */
+  uint32_t generation;               /* LINK generation this PMK belongs to */
+  uint8_t pmk[SM8750_WIFI_8021X_PMK_BYTES];
+} __attribute__((packed));
 
 enum {
   SM8750_WIFI_8021X_STATE_IDLE = 0,        /* no association (yet, or any more) */

@@ -38,6 +38,7 @@
 #include <unistd.h>
 
 #include "../../../drivers/soc/wifi/Sm8750Wifi/Sm8750WifiNet.h"
+#include "EnterpriseState.h"
 #include "SaeCrypto.h"
 
 #define DEFAULT_PROFILE "/private/var/db/sm8750-wifi/profile"
@@ -217,14 +218,12 @@ static const struct sae_ops gSaeOps = { .hmac_sha256 = cc_hmac_sha256, .rand_byt
 
 static uint16_t key_desc_version(uint8_t akm)
 {
-  if (akm == 8) return 0;   // IEEE 802.11-2020 Table 12-11: AKM 00-0F-AC:8 (SAE, AKM-defined)
-  if (akm == 6) return 3;   // IEEE 802.11-2020 Table 12-11: AKM 00-0F-AC:6 (PSK-SHA256)
-  return 2;                 // AKM 00-0F-AC:2 (PSK, HMAC-SHA1-128 + AES key wrap)
+  return ent_key_desc_version(akm);
 }
 
 static bool akm_uses_sha256(uint8_t akm)
 {
-  return akm == 6 || akm == 8;
+  return ent_akm_uses_sha256(akm);
 }
 
 static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
@@ -349,7 +348,9 @@ struct handshake {
   int state;                        // 0 waiting for message 1, 1 message 2 sent, 2 done (keys handed over)
   uint8_t aa[6], spa[6], anonce[32], snonce[32], replay[8];
   bool replay_seen;
-  uint8_t ptk[48];                  // KCK 16, KEK 16, TK 16 (CCMP-128)
+  uint8_t ptk[48];                  // active PTK: KCK 16, KEK 16, TK 16 (CCMP-128)
+  uint8_t next_ptk[48];             // candidate PTK derived on M1, committed to ptk only after M3 verifies
+  bool have_next_ptk;
   uint8_t ap_rsn[64], own_rsn[64];
   size_t ap_rsn_len, own_rsn_len;
   uint8_t pairwise, group, akm;
@@ -394,7 +395,7 @@ static int send_auth(send_fn send, void *ctx, uint32_t generation, uint16_t tx, 
   return rc;
 }
 
-static void derive_ptk(const uint8_t pmk[32], struct handshake *h)
+static void derive_ptk_into(const uint8_t pmk[32], const struct handshake *h, uint8_t out_ptk[48])
 {
   uint8_t data[76];
   bool aa_first = memcmp(h->aa, h->spa, 6) < 0;
@@ -404,10 +405,32 @@ static void derive_ptk(const uint8_t pmk[32], struct handshake *h)
   memcpy(data + 12, an_first ? h->anonce : h->snonce, 32);
   memcpy(data + 44, an_first ? h->snonce : h->anonce, 32);
   if (akm_uses_sha256(h->akm))
-    kdf_sha256(pmk, 32, "Pairwise key expansion", data, sizeof data, h->ptk, 48);
+    kdf_sha256(pmk, 32, "Pairwise key expansion", data, sizeof data, out_ptk, 48);
   else
-    prf_sha1(pmk, 32, "Pairwise key expansion", data, sizeof data, h->ptk, 48);
+    prf_sha1(pmk, 32, "Pairwise key expansion", data, sizeof data, out_ptk, 48);
   wipe(data, sizeof data);
+}
+
+static void derive_ptk(const uint8_t pmk[32], struct handshake *h)
+{
+  derive_ptk_into(pmk, h, h->ptk);
+}
+
+// IEEE 802.11-2020 §12.7.1.3 PMKID = Truncate-128(HMAC-Hash(PMK, "PMK Name" || AA || SPA)).
+static void pmkid_of(uint8_t akm, const uint8_t pmk[32], const uint8_t aa[6], const uint8_t spa[6], uint8_t out[16])
+{
+  uint8_t input[8 + 6 + 6];
+  memcpy(input, "PMK Name", 8);
+  memcpy(input + 8, aa, 6);
+  memcpy(input + 14, spa, 6);
+  uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+  if (akm_uses_sha256(akm))
+    CCHmac(kCCHmacAlgSHA256, pmk, 32, input, sizeof input, digest);
+  else
+    CCHmac(kCCHmacAlgSHA1, pmk, 32, input, sizeof input, digest);
+  memcpy(out, digest, 16);
+  wipe(digest, sizeof digest);
+  wipe(input, sizeof input);
 }
 
 static uint64_t le64_of(const uint8_t *p)
@@ -428,35 +451,38 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
     return 0;
   }
   if (h->replay_seen && memcmp(f + K_REPLAY, h->replay, 8) <= 0 && (info & KI_MIC)) { say("a key frame with an old replay counter: ignored"); return 0; }
-  uint8_t *kck = h->ptk, *kek = h->ptk + 16, *tk = h->ptk + 32;
   uint8_t out[SM8750_WIFI_8021X_EAPOL_MAX];
   if ((info & KI_PAIRWISE) && (info & KI_ACK) && !(info & KI_MIC)) {                       // message 1
     gEapolVersion = (f[0] == 1 || f[0] == 2) ? f[0] : 2;
     memcpy(h->anonce, f + K_NONCE, 32);
-    memcpy(h->replay, f + K_REPLAY, 8);
-    h->replay_seen = true;
     arc4random_buf(h->snonce, 32);
-    derive_ptk(pmk, h);
-    size_t n = build_key(h->akm, out, (uint16_t)(ver | KI_PAIRWISE | KI_MIC), h->replay, h->snonce, h->own_rsn,
-                         (uint16_t)h->own_rsn_len, kck);
+    derive_ptk_into(pmk, h, h->next_ptk);
+    h->have_next_ptk = true;
+    // Never advance or rewind h->replay from an unauthenticated M1; echo f + K_REPLAY in M2
+    // and update h->replay only on MIC-verified M3 and Group M1 frames.
+    size_t n = build_key(h->akm, out, (uint16_t)(ver | KI_PAIRWISE | KI_MIC), f + K_REPLAY, h->snonce, h->own_rsn,
+                         (uint16_t)h->own_rsn_len, h->next_ptk);
     int rc = send_eapol(send, ctx, h, out, n);
     say("four-way message 1 (%zu bytes) answered with message 2 (%zu bytes): %d", len, n, rc);
-    h->state = 1;
+    if (h->state == 0) h->state = 1;
     return 0;
   }
   if ((info & KI_PAIRWISE) && (info & KI_ACK) && (info & KI_MIC) && (info & KI_INSTALL)) {  // message 3
-    if (h->state < 1) { say("four-way message 3 before message 1: ignored"); return 0; }
+    if (!h->have_next_ptk && h->state != 1) { say("four-way message 3 before message 1: ignored"); return 0; }
+    const uint8_t *cand = h->have_next_ptk ? h->next_ptk : h->ptk;
+    const uint8_t *cand_kck = cand, *cand_kek = cand + 16, *cand_tk = cand + 32;
     uint8_t mic[16];
-    mic_of(h->akm, kck, f, len, mic);
+    mic_of(h->akm, cand_kck, f, len, mic);
     if (!ct_memeq(mic, f + K_MIC, 16)) {
       say("four-way message 3: the MIC does not match (a wrong passphrase?): ignored");
       return ++h->bad_mic >= 3 ? -1 : 0;
     }
     memcpy(h->replay, f + K_REPLAY, 8);
+    h->replay_seen = true;
     uint8_t plain[256];
     size_t plain_len = sizeof plain;
     struct parsed_keys pk;
-    if (!(info & KI_ENCRYPTED) || aes_unwrap(kek, 16, f + K_DATA, data_len, plain, &plain_len) != 0) {
+    if (!(info & KI_ENCRYPTED) || aes_unwrap(cand_kek, 16, f + K_DATA, data_len, plain, &plain_len) != 0) {
       say("four-way message 3: its key data does not unwrap");
       return -1;
     }
@@ -469,10 +495,10 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
       say("four-way message 3: PMF AKM %u missing required IGTK KDE: leaving", h->akm);
       return -1;
     }
-    size_t n = build_key(h->akm, out, (uint16_t)(ver | KI_PAIRWISE | KI_MIC | KI_SECURE), h->replay, NULL, NULL, 0, kck);
+    size_t n = build_key(h->akm, out, (uint16_t)(ver | KI_PAIRWISE | KI_MIC | KI_SECURE), h->replay, NULL, NULL, 0, cand_kck);
     int rc = send_eapol(send, ctx, h, out, n);
     say("four-way message 3 (%zu bytes) checked, answered with message 4 (%zu bytes): %d", len, n, rc);
-    int r1 = send_key(send, ctx, h, 0, 0, h->pairwise ? h->pairwise : 4, tk, 16, 0);
+    int r1 = send_key(send, ctx, h, 0, 0, h->pairwise ? h->pairwise : 4, cand_tk, 16, 0);
     int r2 = send_key(send, ctx, h, 1, pk.gtk_index, h->group ? h->group : 4, pk.gtk, (uint8_t)pk.gtk_len, le64_of(f + K_RSC));
     int r3 = 0;
     if (pk.have_igtk) r3 = send_key(send, ctx, h, 1, pk.igtk_index, 7, pk.igtk, 16, pk.igtk_ipn);
@@ -482,14 +508,21 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
     else
       say("keys handed over: pairwise %d, group (index %u, %zu bytes) %d", r1, pk.gtk_index, pk.gtk_len, r2);
     wipe(&pk, sizeof pk);
+    if (h->have_next_ptk) {
+      memcpy(h->ptk, h->next_ptk, sizeof h->ptk);
+      wipe(h->next_ptk, sizeof h->next_ptk);
+      h->have_next_ptk = false;
+    }
     h->state = 2;
     return (r1 == 0 && r2 == 0 && r3 == 0) ? 1 : -1;
   }
+  uint8_t *kck = h->ptk, *kek = h->ptk + 16;
   if (!(info & KI_PAIRWISE) && (info & KI_ACK) && (info & KI_MIC)) {                      // group message 1 (a rekey)
     uint8_t mic[16];
     mic_of(h->akm, kck, f, len, mic);
     if (h->state < 2 || !ct_memeq(mic, f + K_MIC, 16)) { say("group message 1: not after the four-way or a wrong MIC: ignored"); return 0; }
     memcpy(h->replay, f + K_REPLAY, 8);
+    h->replay_seen = true;
     uint8_t plain[256];
     size_t plain_len = sizeof plain;
     struct parsed_keys pk;
@@ -794,6 +827,7 @@ static int run(const char *profile_path, bool once)
   sock_send(NULL, SM8750_WIFI_8021X_LINK_QUERY, &(struct sm8750_wifi_8021x_request){0}, sizeof(struct sm8750_wifi_8021x_request), NULL, 0);
   struct handshake h = {0};
   struct sae_ctx sae = {0};
+  struct ent_state ent = {0};
   uint8_t sae_pmk[32] = {0};
   bool sae_pmk_ready = false;
   uint32_t sae_pmk_generation = 0;
@@ -849,6 +883,7 @@ static int run(const char *profile_path, bool once)
         wipe(sae_pmk, sizeof sae_pmk);
         sae_pmk_ready = false;
         sae_pmk_generation = 0;
+        ent_state_reset_for_link(&ent, l.generation);
         h.generation = l.generation;
         memcpy(h.aa, l.bssid, 6);
         memcpy(h.spa, l.own, 6);
@@ -858,30 +893,36 @@ static int run(const char *profile_path, bool once)
         memcpy(h.own_rsn, l.own_rsn, h.own_rsn_len);
         h.pairwise = l.pairwise; h.group = l.group; h.akm = l.akm;
         if (link_arms_handshake(l.state, l.security)) {
-          associated_at = (l.akm == 8 && l.aid == 0) ? 0 : time(NULL);
-          say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): %s",
-              l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm,
-              (l.akm == 8 && l.aid == 0) ? "WPA3-SAE pre-association" : "the four-way handshake's turn");
-          bool cred_ok = false;
-          if (menu_profile_valid && menu_profile_generation == l.generation && menu_profile.security) {
-            cred_ok = set_pmk_profile(&menu_profile, &ps);
-            if (!cred_ok) {
-              menu_profile_valid = false;
-              say("the menu join profile's key could not be derived (generation %u)", l.generation);
-            }
+          if (ent_akm_is_enterprise(l.akm)) {
+            associated_at = 0;
+            say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): enterprise 802.1X (waiting for PMK)",
+                l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm);
           } else {
-            cred_ok = load_pmk(profile_path, &ps);
-          }
-          if (l.akm == 8) {
-            if (cred_ok && ps.have_sae) {
-              if (!start_sae_exchange(&sae, &h, &ps.sae_prof, sock_send, NULL)) {
-                send_request(sock_send, NULL, SM8750_WIFI_8021X_LEAVE, h.generation, 15);
+            associated_at = (l.akm == 8 && l.aid == 0) ? 0 : time(NULL);
+            say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): %s",
+                l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm,
+                (l.akm == 8 && l.aid == 0) ? "WPA3-SAE pre-association" : "the four-way handshake's turn");
+            bool cred_ok = false;
+            if (menu_profile_valid && menu_profile_generation == l.generation && menu_profile.security) {
+              cred_ok = set_pmk_profile(&menu_profile, &ps);
+              if (!cred_ok) {
+                menu_profile_valid = false;
+                say("the menu join profile's key could not be derived (generation %u)", l.generation);
               }
             } else {
-              say("no usable WPA3-SAE join profile (generation %u)", l.generation);
+              cred_ok = load_pmk(profile_path, &ps);
             }
-          } else if (!cred_ok) {
-            say("no usable join profile: the four-way handshake cannot run (generation %u)", l.generation);
+            if (l.akm == 8) {
+              if (cred_ok && ps.have_sae) {
+                if (!start_sae_exchange(&sae, &h, &ps.sae_prof, sock_send, NULL)) {
+                  send_request(sock_send, NULL, SM8750_WIFI_8021X_LEAVE, h.generation, 15);
+                }
+              } else {
+                say("no usable WPA3-SAE join profile (generation %u)", l.generation);
+              }
+            } else if (!cred_ok) {
+              say("no usable join profile: the four-way handshake cannot run (generation %u)", l.generation);
+            }
           }
         } else {
           associated_at = 0;
@@ -895,22 +936,75 @@ static int run(const char *profile_path, bool once)
         memcpy(h.ap_rsn, l.ap_rsn, h.ap_rsn_len);
         memcpy(h.own_rsn, l.own_rsn, h.own_rsn_len);
         h.pairwise = l.pairwise; h.group = l.group; h.akm = l.akm;
-        if (l.aid != 0 && h.state == 0) associated_at = time(NULL);
+        if (l.aid != 0 && h.state == 0 &&
+            (!ent_akm_is_enterprise(l.akm) || (ent.pmk_ready && ent.pmk_generation == l.generation)))
+          associated_at = time(NULL);
         say("link refreshed (generation %u, AID %u, own_rsn %zu bytes, AKM %u)",
             l.generation, l.aid, h.own_rsn_len, l.akm);
       } else if (l.state == SM8750_WIFI_8021X_STATE_AUTHORIZED) {
+        if (l.generation != 0 && l.generation != h.generation) {
+          // Supplicant reconnected while already authorized: restore link metadata so later
+          // in-session Enterprise re-authentication or PTK rekeys can run on this generation.
+          wipe(&h, sizeof h);
+          sae_ctx_wipe(&sae);
+          wipe(sae_pmk, sizeof sae_pmk);
+          sae_pmk_ready = false;
+          sae_pmk_generation = 0;
+          ent_state_reset_for_link(&ent, l.generation);
+          h.generation = l.generation;
+          h.state = 2;
+          memcpy(h.aa, l.bssid, 6);
+          memcpy(h.spa, l.own, 6);
+          h.ap_rsn_len = l.ap_rsn_len <= 64 ? l.ap_rsn_len : 0;
+          h.own_rsn_len = l.own_rsn_len <= 64 ? l.own_rsn_len : 0;
+          memcpy(h.ap_rsn, l.ap_rsn, h.ap_rsn_len);
+          memcpy(h.own_rsn, l.own_rsn, h.own_rsn_len);
+          h.pairwise = l.pairwise; h.group = l.group; h.akm = l.akm;
+        }
         associated_at = 0;
         say("the port is open (generation %u)", l.generation);
       } else if (l.state == SM8750_WIFI_8021X_STATE_IDLE) {
         say("not associated (generation %u, reason %u)", l.generation, l.reason);
         wipe(h.ptk, sizeof h.ptk);
+        wipe(h.next_ptk, sizeof h.next_ptk);
+        h.have_next_ptk = false;
         sae_ctx_wipe(&sae);
         wipe(sae_pmk, sizeof sae_pmk);
         sae_pmk_ready = false;
         sae_pmk_generation = 0;
+        ent_state_wipe(&ent);
         h.state = 0; associated_at = 0;
         if (once && h.generation) break;
       }
+    } else if (hd.type == SM8750_WIFI_8021X_PMK && body_len == sizeof(struct sm8750_wifi_8021x_pmk)) {
+      struct sm8750_wifi_8021x_pmk wire;
+      memcpy(&wire, body, sizeof wire);
+      if (ent_state_accept_pmk(&ent, h.generation, h.akm, &wire)) {
+        h.bad_mic = 0;
+        wipe(h.next_ptk, sizeof h.next_ptk);
+        h.have_next_ptk = false;
+        if (h.state == 0) associated_at = time(NULL);
+        say("enterprise PMK received (generation %u, AKM %u)", h.generation, h.akm);
+        uint8_t early[SM8750_WIFI_8021X_EAPOL_MAX];
+        size_t early_len = 0;
+        if (ent_state_take_early_m1(&ent, h.generation, early, sizeof early, &early_len)) {
+          say("replaying buffered four-way message 1 (%zu bytes, generation %u)", early_len, h.generation);
+          int rc = on_eapol(ent.pmk, &h, early, early_len, sock_send, NULL);
+          wipe(early, sizeof early);
+          if (rc == 1) {
+            int ra = send_request(sock_send, NULL, SM8750_WIFI_8021X_AUTHORIZE, h.generation, 0);
+            say("authorize sent: %d", ra);
+            associated_at = 0;
+          } else if (rc < 0) {
+            send_request(sock_send, NULL, SM8750_WIFI_8021X_LEAVE, h.generation, 15);
+            say("left the association (generation %u)", h.generation);
+            associated_at = 0;
+          }
+        }
+      } else {
+        say("enterprise PMK ignored (wire gen %u, link gen %u, AKM %u)", wire.generation, h.generation, h.akm);
+      }
+      wipe(&wire, sizeof wire);
     } else if (hd.type == SM8750_WIFI_8021X_AUTH_RX && body_len == sizeof(struct sm8750_wifi_8021x_auth)) {
       struct sm8750_wifi_8021x_auth a;
       memcpy(&a, body, sizeof a);
@@ -932,10 +1026,42 @@ static int run(const char *profile_path, bool once)
     } else if (hd.type == SM8750_WIFI_8021X_EAPOL_RX && body_len >= sizeof(struct sm8750_wifi_8021x_eapol)) {
       struct sm8750_wifi_8021x_eapol e;
       memcpy(&e, body, sizeof e);
-      if (e.generation != h.generation || sizeof e + e.pdu_len > body_len) continue;
+      if (e.generation != h.generation || sizeof e + e.pdu_len > body_len) {
+        wipe(msg, sizeof msg);
+        continue;
+      }
+      const uint8_t *pdu = body + sizeof e;
       const uint8_t *use_pmk = NULL;
       if (h.akm == 8) {
         if (sae_pmk_ready && sae_pmk_generation == h.generation) use_pmk = sae_pmk;
+      } else if (ent_akm_is_enterprise(h.akm)) {
+        if (ent.pmk_ready && ent.pmk_generation == h.generation) {
+          if (ent_is_eapol_m1(pdu, e.pdu_len, h.akm)) {
+            uint8_t m1_pmkid[16], expect_pmkid[16];
+            if (ent_extract_m1_pmkid(pdu, e.pdu_len, m1_pmkid)) {
+              pmkid_of(h.akm, ent.pmk, h.aa, h.spa, expect_pmkid);
+              bool match = ct_memeq(m1_pmkid, expect_pmkid, 16);
+              wipe(expect_pmkid, sizeof expect_pmkid);
+              if (!match && ent_state_buffer_early_m1(&ent, h.generation, h.akm, pdu, e.pdu_len)) {
+                say("buffered re-auth message 1 (%u bytes, PMKID differs from cached PMK; waiting for new PMK, generation %u)",
+                    e.pdu_len, h.generation);
+                wipe(msg, sizeof msg);
+                continue;
+              }
+            } else if (h.state == 2) {
+              // On an already-authorized link, an AP omitting PMKID KDE may be starting an EAP re-auth
+              // before SM8750_WIFI_8021X_PMK arrives: keep a copy for immediate replay when new PMK arrives
+              // (cleared as soon as M3 verifies if this was a same-PMK PTK rekey).
+              ent_state_buffer_early_m1(&ent, h.generation, h.akm, pdu, e.pdu_len);
+            }
+          }
+          use_pmk = ent.pmk;
+        } else if (ent_state_buffer_early_m1(&ent, h.generation, h.akm, pdu, e.pdu_len)) {
+          say("buffered early four-way message 1 (%u bytes, generation %u) while waiting for enterprise PMK",
+              e.pdu_len, h.generation);
+          wipe(msg, sizeof msg);
+          continue;
+        }
       } else {
         if (!ps.have && menu_profile_valid && menu_profile_generation == h.generation) set_pmk_profile(&menu_profile, &ps);
         if (!ps.have) load_pmk(profile_path, &ps);
@@ -946,10 +1072,12 @@ static int run(const char *profile_path, bool once)
           say("an EAPOL frame came, but there is no usable PMK: dropped (generation %u)", h.generation);
           nopmk_generation = h.generation;
         }
+        wipe(msg, sizeof msg);
         continue;
       }
-      int rc = on_eapol(use_pmk, &h, body + sizeof e, e.pdu_len, sock_send, NULL);
+      int rc = on_eapol(use_pmk, &h, pdu, e.pdu_len, sock_send, NULL);
       if (rc == 1) {
+        ent_state_clear_early_m1(&ent);
         int ra = send_request(sock_send, NULL, SM8750_WIFI_8021X_AUTHORIZE, h.generation, 0);
         say("authorize sent: %d", ra);
         associated_at = 0;
@@ -966,6 +1094,7 @@ static int run(const char *profile_path, bool once)
     wipe(msg, sizeof msg);
   }
   sae_ctx_wipe(&sae);
+  ent_state_wipe(&ent);
   wipe(sae_pmk, sizeof sae_pmk);
   wipe(&ps, sizeof ps);
   wipe(&menu_profile, sizeof menu_profile);
@@ -1267,6 +1396,164 @@ static int self_test(void)
   check(on_eapol(sta_sae.pmk, &h8_strip, f, n, model_send, &m8) < 0, "AKM 8: M3 with stripped RSNXE is rejected");
   sae_ctx_wipe(&sta_sae);
   sae_ctx_wipe(&ap_sae);
+
+  // Full WPA2-Enterprise (AKM 1: key_desc_ver=2, HMAC-SHA1-128) with PMKID KDE in early M1 + replay + in-session re-auth.
+  struct model m1 = {0};
+  arc4random_buf(m1.pmk, 32);
+  memcpy(m1.aa, m.aa, 6); memcpy(m1.spa, m.spa, 6);
+  arc4random_buf(m1.anonce, 32);
+  arc4random_buf(m1.gtk, 16);
+  struct handshake h1 = {0};
+  h1.generation = 10;
+  memcpy(h1.aa, m1.aa, 6); memcpy(h1.spa, m1.spa, 6);
+  const uint8_t rsn1[] = {48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 1, 0, 0};
+  memcpy(h1.ap_rsn, rsn1, sizeof rsn1); h1.ap_rsn_len = sizeof rsn1;
+  memcpy(h1.own_rsn, rsn1, sizeof rsn1); h1.own_rsn_len = sizeof rsn1;
+  h1.pairwise = 4; h1.group = 4; h1.akm = 1;
+  uint8_t pmkid_kde[22] = {0xdd, 20, 0x00, 0x0f, 0xac, 4};
+  arc4random_buf(pmkid_kde + 6, 16);
+  replay[7] = 1;
+  n = build_key(1, f, 2 | KI_PAIRWISE | KI_ACK, replay, m1.anonce, pmkid_kde, sizeof pmkid_kde, zero16);
+  struct ent_state ent_t = {0};
+  ent_state_reset_for_link(&ent_t, h1.generation);
+  check(ent_state_buffer_early_m1(&ent_t, h1.generation, h1.akm, f, n),
+        "AKM 1: early M1 (with PMKID KDE) buffered before PMK arrives");
+  struct sm8750_wifi_8021x_pmk wire_pmk = { .version = SM8750_WIFI_8021X_PMK_VERSION, .generation = h1.generation };
+  memcpy(wire_pmk.pmk, m1.pmk, 32);
+  check(ent_state_accept_pmk(&ent_t, h1.generation, h1.akm, &wire_pmk), "AKM 1: enterprise PMK accepted");
+  uint8_t replayed[SM8750_WIFI_8021X_EAPOL_MAX];
+  size_t replayed_len = 0;
+  check(ent_state_take_early_m1(&ent_t, h1.generation, replayed, sizeof replayed, &replayed_len) && replayed_len == n,
+        "AKM 1: buffered early M1 popped for immediate replay");
+  check(on_eapol(ent_t.pmk, &h1, replayed, replayed_len, model_send, &m1) == 0 && m1.eapol_tx == 1 && h1.state == 1,
+        "AKM 1: replayed M1 answered with M2 (ver 2)");
+  struct handshake a1 = h1;
+  memcpy(a1.snonce, m1.last + K_NONCE, 32);
+  memcpy(a1.anonce, m1.anonce, 32);
+  derive_ptk(m1.pmk, &a1);
+  mic_of(1, a1.ptk, m1.last, m1.last_len, mic);
+  check(!memcmp(mic, m1.last + K_MIC, 16) && be16(m1.last + K_INFO) == (2 | KI_PAIRWISE | KI_MIC),
+        "AKM 1: M2 HMAC-SHA1-128 MIC verifies");
+  kl = 0;
+  memcpy(kd, rsn1, sizeof rsn1); kl = sizeof rsn1;
+  kd[kl++] = 0xdd; kd[kl++] = 22; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 1; kd[kl++] = 1; kd[kl++] = 0;
+  memcpy(kd + kl, m1.gtk, 16); kl += 16;
+  kd[kl++] = 0xdd; while (kl % 8) kd[kl++] = 0;
+  wkl = sizeof wk;
+  check(aes_wrap(a1.ptk + 16, 16, kd, kl, wk, &wkl) == 0, "AKM 1: M3 key data wraps");
+  replay[7] = 2;
+  n = build_key(1, f, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m1.anonce, wk, (uint16_t)wkl, a1.ptk);
+  check(on_eapol(ent_t.pmk, &h1, f, n, model_send, &m1) == 1 && m1.keys == 2 && !memcmp(m1.tk, a1.ptk + 32, 16),
+        "AKM 1: M3 installs PTK and GTK");
+  // In-session EAP re-authentication on the same generation with a fresh PMK:
+  // 1) M1 with new PMKID arrives BEFORE SM8750_WIFI_8021X_PMK: PMKID mismatch against cached PMK is detected
+  //    and buffered without sending a bogus M2 or clobbering active h1.ptk (active GTK rekey still works!).
+  uint8_t new_pmk[32], got_pmkid[16], old_pmkid[16], new_pmkid[16];
+  arc4random_buf(new_pmk, 32);
+  arc4random_buf(m1.anonce, 32);
+  pmkid_of(1, ent_t.pmk, h1.aa, h1.spa, old_pmkid);
+  pmkid_of(1, new_pmk, h1.aa, h1.spa, new_pmkid);
+  memcpy(pmkid_kde + 6, new_pmkid, 16);
+  replay[7] = 3;
+  n = build_key(1, f, 2 | KI_PAIRWISE | KI_ACK, replay, m1.anonce, pmkid_kde, sizeof pmkid_kde, zero16);
+  check(ent_extract_m1_pmkid(f, n, got_pmkid) && !ct_memeq(got_pmkid, old_pmkid, 16) && ct_memeq(got_pmkid, new_pmkid, 16),
+        "AKM 1: re-auth M1 PMKID mismatch against cached PMK detected");
+  check(ent_state_buffer_early_m1(&ent_t, h1.generation, h1.akm, f, n),
+        "AKM 1: re-auth M1 buffered ahead of new PMK");
+  // Active PTK remains intact while buffered M1 waits -> group rekey under old PTK still succeeds!
+  uint8_t gtk_mid[16]; arc4random_buf(gtk_mid, 16);
+  kl = 0; kd[kl++] = 0xdd; kd[kl++] = 22; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 1; kd[kl++] = 2; kd[kl++] = 0;
+  memcpy(kd + kl, gtk_mid, 16); kl += 16;
+  wkl = sizeof wk;
+  check(aes_wrap(a1.ptk + 16, 16, kd, kl, wk, &wkl) == 0, "AKM 1: mid-reauth group rekey wraps under active PTK");
+  replay[7] = 4;
+  uint8_t gf[256];
+  size_t gn = build_key(1, gf, 2 | KI_ACK | KI_MIC | KI_SECURE | KI_ENCRYPTED, replay, NULL, wk, (uint16_t)wkl, a1.ptk);
+  check(on_eapol(ent_t.pmk, &h1, gf, gn, model_send, &m1) == 0 && !memcmp(m1.gtk_got, gtk_mid, 16) && m1.key_group_index == 2,
+        "AKM 1: active PTK preserved for GTK rekey before new PMK arrives");
+  // Now new PMK arrives: replay buffered re-auth M1 -> M2 -> M3 -> rotated PTK/GTK committed!
+  memcpy(m1.pmk, new_pmk, 32);
+  memcpy(wire_pmk.pmk, new_pmk, 32);
+  check(ent_state_accept_pmk(&ent_t, h1.generation, h1.akm, &wire_pmk), "AKM 1: in-session re-auth PMK accepted");
+  check(ent_state_take_early_m1(&ent_t, h1.generation, replayed, sizeof replayed, &replayed_len) && replayed_len == n,
+        "AKM 1: buffered re-auth M1 popped on new PMK");
+  check(on_eapol(ent_t.pmk, &h1, replayed, replayed_len, model_send, &m1) == 0 && h1.have_next_ptk && h1.state == 2,
+        "AKM 1: replayed re-auth M1 answered with M2 without clobbering active h1.state/ptk");
+  // Replayed M1 (replay=3) must NOT rewind h1.replay behind Group M1 (replay=4).
+  int keys_before_replay = m1.keys;
+  check(on_eapol(ent_t.pmk, &h1, gf, gn, model_send, &m1) == 0 && m1.keys == keys_before_replay,
+        "AKM 1: replayed Group M1 (replay=4) still rejected after replayed M1 (replay=3)");
+  a1 = h1;
+  memcpy(a1.snonce, m1.last + K_NONCE, 32);
+  memcpy(a1.anonce, m1.anonce, 32);
+  derive_ptk(m1.pmk, &a1);
+  kl = 0;
+  memcpy(kd, rsn1, sizeof rsn1); kl = sizeof rsn1;
+  kd[kl++] = 0xdd; kd[kl++] = 22; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 1; kd[kl++] = 1; kd[kl++] = 0;
+  memcpy(kd + kl, m1.gtk, 16); kl += 16;
+  kd[kl++] = 0xdd; while (kl % 8) kd[kl++] = 0;
+  wkl = sizeof wk;
+  check(aes_wrap(a1.ptk + 16, 16, kd, kl, wk, &wkl) == 0, "AKM 1: re-auth M3 wraps");
+  replay[7] = 5;
+  n = build_key(1, f, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m1.anonce, wk, (uint16_t)wkl, a1.ptk);
+  check(on_eapol(ent_t.pmk, &h1, f, n, model_send, &m1) == 1 && !h1.have_next_ptk && !memcmp(m1.tk, a1.ptk + 32, 16) &&
+        !memcmp(h1.ptk, a1.ptk, 48), "AKM 1: in-session re-auth commits rotated PTK and GTK");
+  wipe(new_pmk, sizeof new_pmk);
+  ent_state_wipe(&ent_t);
+
+  // Full WPA2-Enterprise-SHA256 / WPA3-Enterprise 128-bit (AKM 5: key_desc_ver=3, AES-128-CMAC, mandatory IGTK).
+  struct model m5 = {0};
+  arc4random_buf(m5.pmk, 32);
+  memcpy(m5.aa, m.aa, 6); memcpy(m5.spa, m.spa, 6);
+  arc4random_buf(m5.anonce, 32);
+  arc4random_buf(m5.gtk, 16);
+  arc4random_buf(m5.igtk, 16);
+  struct handshake h5 = {0};
+  h5.generation = 11;
+  memcpy(h5.aa, m5.aa, 6); memcpy(h5.spa, m5.spa, 6);
+  const uint8_t rsn5[] = {48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 5, 0xc0, 0};
+  memcpy(h5.ap_rsn, rsn5, sizeof rsn5); h5.ap_rsn_len = sizeof rsn5;
+  memcpy(h5.own_rsn, rsn5, sizeof rsn5); h5.own_rsn_len = sizeof rsn5;
+  h5.pairwise = 4; h5.group = 4; h5.akm = 5;
+  replay[7] = 1;
+  n = build_key(5, f, 3 | KI_PAIRWISE | KI_ACK, replay, m5.anonce, NULL, 0, zero16);
+  check(on_eapol(m5.pmk, &h5, f, n, model_send, &m5) == 0 && m5.eapol_tx == 1 && h5.state == 1,
+        "AKM 5: M1 answered with M2 (ver 3)");
+  struct handshake a5 = h5;
+  memcpy(a5.snonce, m5.last + K_NONCE, 32);
+  memcpy(a5.anonce, m5.anonce, 32);
+  derive_ptk(m5.pmk, &a5);
+  mic_of(5, a5.ptk, m5.last, m5.last_len, mic);
+  check(!memcmp(mic, m5.last + K_MIC, 16) && be16(m5.last + K_INFO) == (3 | KI_PAIRWISE | KI_MIC),
+        "AKM 5: M2 AES-128-CMAC MIC verifies");
+  kl = 0;
+  memcpy(kd, rsn5, sizeof rsn5); kl = sizeof rsn5;
+  kd[kl++] = 0xdd; kd[kl++] = 22; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 1; kd[kl++] = 1; kd[kl++] = 0;
+  memcpy(kd + kl, m5.gtk, 16); kl += 16;
+  kd[kl++] = 0xdd; kd[kl++] = 28; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 9;
+  kd[kl++] = 4; kd[kl++] = 0; kd[kl++] = 11; kd[kl++] = 0; kd[kl++] = 0; kd[kl++] = 0; kd[kl++] = 0; kd[kl++] = 0;
+  memcpy(kd + kl, m5.igtk, 16); kl += 16;
+  kd[kl++] = 0xdd; while (kl % 8) kd[kl++] = 0;
+  wkl = sizeof wk;
+  check(aes_wrap(a5.ptk + 16, 16, kd, kl, wk, &wkl) == 0, "AKM 5: M3 key data wraps");
+  replay[7] = 2;
+  n = build_key(5, f, 3 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m5.anonce, wk, (uint16_t)wkl, a5.ptk);
+  check(on_eapol(m5.pmk, &h5, f, n, model_send, &m5) == 1 && m5.keys == 3 && m5.igtk_index == 4 && m5.igtk_rsc == 11 &&
+        !memcmp(m5.igtk_got, m5.igtk, 16), "AKM 5: M3 installs PTK, GTK, and IGTK (index 4, IPN 11)");
+  // AKM 5 M3 without IGTK must be rejected.
+  struct handshake h5_noigtk = h5; h5_noigtk.state = 1; h5_noigtk.replay_seen = false;
+  kl = 0;
+  memcpy(kd, rsn5, sizeof rsn5); kl = sizeof rsn5;
+  kd[kl++] = 0xdd; kd[kl++] = 22; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 1; kd[kl++] = 1; kd[kl++] = 0;
+  memcpy(kd + kl, m5.gtk, 16); kl += 16;
+  kd[kl++] = 0xdd; while (kl % 8) kd[kl++] = 0;
+  wkl = sizeof wk;
+  aes_wrap(a5.ptk + 16, 16, kd, kl, wk, &wkl);
+  replay[7] = 3;
+  n = build_key(5, f, 3 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m5.anonce, wk, (uint16_t)wkl, a5.ptk);
+  check(on_eapol(m5.pmk, &h5_noigtk, f, n, model_send, &m5) < 0, "AKM 5: M3 without IGTK is rejected");
+  wipe(&wire_pmk, sizeof wire_pmk);
+  wipe(replayed, sizeof replayed);
   printf("%s: %d failure(s)\n", gFails ? "FAIL" : "PASS", gFails);
   return gFails ? 1 : 0;
 }

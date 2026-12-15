@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../EnterpriseState.h"
 #include "../SaeCrypto.h"
 
 static int gFails;
@@ -212,6 +213,71 @@ int main(void)
   CHECK(!sae_verify_peer_confirm(&s2, &ops, cf1));
   sae_ctx_wipe(&s1);
   sae_ctx_wipe(&s2);
+
+  // 5. Enterprise 802.1X state (AKM 1 & AKM 5): key descriptor versions, PMK gating, early M1 buffering & wipe.
+  CHECK(ent_akm_is_enterprise(1) && ent_akm_is_enterprise(5));
+  CHECK(!ent_akm_is_enterprise(0) && !ent_akm_is_enterprise(2) && !ent_akm_is_enterprise(6) && !ent_akm_is_enterprise(8));
+  CHECK(ent_key_desc_version(1) == 2 && ent_key_desc_version(2) == 2);
+  CHECK(ent_key_desc_version(5) == 3 && ent_key_desc_version(6) == 3 && ent_key_desc_version(8) == 0);
+  CHECK(!ent_akm_uses_sha256(1) && !ent_akm_uses_sha256(2));
+  CHECK(ent_akm_uses_sha256(5) && ent_akm_uses_sha256(6) && ent_akm_uses_sha256(8));
+
+  struct ent_state ent;
+  memset(&ent, 0, sizeof ent);
+  ent_state_reset_for_link(&ent, 12);
+  // Build valid AKM 1 (ver 2) and AKM 5 (ver 3) EAPOL-Key M1 frames (with optional 22-byte PMKID KDE).
+  uint8_t m1_akm1[99 + 22];
+  memset(m1_akm1, 0, sizeof m1_akm1);
+  m1_akm1[0] = 2; m1_akm1[1] = 3; m1_akm1[4] = 2;
+  m1_akm1[5] = 0x00; m1_akm1[6] = (uint8_t)(2 | 0x08 | 0x80);
+  m1_akm1[98] = 22;
+  m1_akm1[99] = 0xdd; m1_akm1[100] = 20;
+  m1_akm1[101] = 0x00; m1_akm1[102] = 0x0f; m1_akm1[103] = 0xac; m1_akm1[104] = 4;
+  for (int i = 0; i < 16; i++) m1_akm1[105 + i] = (uint8_t)(0xa0 + i);
+  uint8_t got_pmkid[16] = {0};
+  CHECK(ent_is_eapol_m1(m1_akm1, sizeof m1_akm1, 1));
+  CHECK(ent_extract_m1_pmkid(m1_akm1, sizeof m1_akm1, got_pmkid) && got_pmkid[0] == 0xa0 && got_pmkid[15] == 0xaf);
+  CHECK(!ent_is_eapol_m1(m1_akm1, sizeof m1_akm1, 5));         // version mismatch
+  CHECK(!ent_is_eapol_m1(m1_akm1, sizeof m1_akm1 - 1, 1));     // truncated key data
+  CHECK(!ent_extract_m1_pmkid(m1_akm1, sizeof m1_akm1 - 1, got_pmkid));
+  m1_akm1[5] = 0x01;                                           // MIC bit set (M3, not M1)
+  CHECK(!ent_is_eapol_m1(m1_akm1, sizeof m1_akm1, 1));
+  m1_akm1[5] = 0x00;
+  uint8_t m1_akm5[99];
+  memset(m1_akm5, 0, sizeof m1_akm5);
+  m1_akm5[0] = 2; m1_akm5[1] = 3; m1_akm5[4] = 2;
+  m1_akm5[5] = 0x00; m1_akm5[6] = (uint8_t)(3 | 0x08 | 0x80);
+  CHECK(ent_is_eapol_m1(m1_akm5, sizeof m1_akm5, 5));
+  CHECK(!ent_extract_m1_pmkid(m1_akm5, sizeof m1_akm5, got_pmkid));  // no PMKID KDE present
+  CHECK(!ent_is_eapol_m1(m1_akm5, sizeof m1_akm5, 1));
+
+  CHECK(ent_state_buffer_early_m1(&ent, 12, 1, m1_akm1, sizeof m1_akm1));
+  ent_state_clear_early_m1(&ent);
+  CHECK(ent.early_m1_len == 0 && ent.early_m1_generation == 0);
+  CHECK(ent_state_buffer_early_m1(&ent, 12, 1, m1_akm1, sizeof m1_akm1));
+  struct sm8750_wifi_8021x_pmk pmk_msg;
+  memset(&pmk_msg, 0, sizeof pmk_msg);
+  pmk_msg.version = SM8750_WIFI_8021X_PMK_VERSION;
+  pmk_msg.generation = 12;
+  memset(pmk_msg.pmk, 0x5a, sizeof pmk_msg.pmk);
+  CHECK(!ent_state_accept_pmk(&ent, 12, 2, &pmk_msg));         // non-enterprise AKM refused
+  CHECK(!ent_state_accept_pmk(&ent, 11, 1, &pmk_msg));         // generation mismatch refused
+  pmk_msg.version = 99;
+  CHECK(!ent_state_accept_pmk(&ent, 12, 1, &pmk_msg));         // bad version refused
+  pmk_msg.version = SM8750_WIFI_8021X_PMK_VERSION;
+  CHECK(ent_state_accept_pmk(&ent, 12, 1, &pmk_msg) && ent.pmk_ready && ent.pmk_generation == 12);
+  uint8_t taken[sizeof m1_akm1];
+  size_t taken_len = 0;
+  CHECK(!ent_state_take_early_m1(&ent, 11, taken, sizeof taken, &taken_len));
+  CHECK(ent_state_take_early_m1(&ent, 12, taken, sizeof taken, &taken_len) &&
+        taken_len == sizeof m1_akm1 && memcmp(taken, m1_akm1, sizeof m1_akm1) == 0);
+  CHECK(!ent_state_take_early_m1(&ent, 12, taken, sizeof taken, &taken_len));
+  // Generation change wipes prior PMK and buffered frame.
+  CHECK(ent_state_buffer_early_m1(&ent, 12, 1, m1_akm1, sizeof m1_akm1));
+  ent_state_reset_for_link(&ent, 13);
+  CHECK(!ent.pmk_ready && ent.pmk_generation == 0 && ent.early_m1_len == 0);
+  for (size_t i = 0; i < sizeof ent.pmk; i++) CHECK(ent.pmk[i] == 0);
+  ent_state_wipe(&ent);
 
   printf(gFails ? "sae_host: %d failure(s)\n" : "sae_host: all checks passed\n", gFails);
   return gFails ? 1 : 0;
