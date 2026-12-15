@@ -1517,14 +1517,19 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     IOReturn checked=preflightPaged(memory,iova,permissions,writeback,shareability);if(checked)return checked;
     if(!(permissions&ArmSmmu4KPrivileged) && !aliasHasAll(memory)) {pg_->short_alias=true;return kIOReturnNoResources;}
     if(next_handle_==UINT64_MAX)return kIOReturnNoResources;
-    /* Reserve, then commit: the table pages this map needs, from the free list, before the device reference and the record. */
-    size_t need=0;
-    ArmSmmu4KStatus status=ArmSmmu4KPagedNeed(&pg_->space,iova,bytes,&need);
-    if(status==ArmSmmu4KOverlap)return fail(ArmSmmu4KStateMismatch);   /* a valid leaf where no record is: tables and records disagree */
-    if(status)return VM_REFUSE(Aperture,kIOReturnBadArgument,iova,bytes,pg_->config.aperture,memory);
-    if(pg_->space.counters.table_pages+need>pg_->config.table_cap_pages) {
-        ++pg_->stats.refused_tables;
-        return VM_REFUSE(Tables,kIOReturnNoResources,need,pg_->free_pages,pg_->config.table_cap_pages,memory);
+    /* Reserve, then commit: use O(1) worst-case reservation when it fits inside the table cap and free list, avoiding
+     * a redundant outer walk; fall back to exact ArmSmmu4KPagedNeed only near table_cap_pages or low free pages. */
+    size_t need=ArmSmmu4KPagedWorstCase(&pg_->space,iova,bytes);
+    ArmSmmu4KStatus status=ArmSmmu4KSuccess;
+    if(need>pg_->config.table_cap_pages || pg_->space.counters.table_pages>pg_->config.table_cap_pages-need ||
+       need>pg_->free_pages) {
+        status=ArmSmmu4KPagedNeed(&pg_->space,iova,bytes,&need);
+        if(status==ArmSmmu4KOverlap)return fail(ArmSmmu4KStateMismatch);   /* a valid leaf where no record is: tables and records disagree */
+        if(status)return VM_REFUSE(Aperture,kIOReturnBadArgument,iova,bytes,pg_->config.aperture,memory);
+        if(need>pg_->config.table_cap_pages || pg_->space.counters.table_pages>pg_->config.table_cap_pages-need) {
+            ++pg_->stats.refused_tables;
+            return VM_REFUSE(Tables,kIOReturnNoResources,need,pg_->free_pages,pg_->config.table_cap_pages,memory);
+        }
     }
     ArmSmmu4KPagedReservation reservation{};
     if(need>pg_->free_pages || (need && ArmSmmu4KPagedReserve(&pg_->space,need,&reservation))) {
@@ -1557,7 +1562,7 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     const ArmSmmu4KPagedAttrs attrs={permissions,writeback,shareability};
     ArmSmmu4KPagedPlan plan;
     status=ArmSmmu4KPagedMap(&pg_->space,&reservation,iova,bytes,&runs,&attrs,&plan);
-    ArmSmmu4KPagedCancel(&pg_->space,&reservation);   /* what the map did not take (nothing, as Need counted it) */
+    ArmSmmu4KPagedCancel(&pg_->space,&reservation);   /* return any unused worst-case/2 MiB-block table pages to free_pages */
     if(status)return fail(status);
     clock.lap(0,3);
     const size_t slot=size_t(record-mappings_);
@@ -1669,9 +1674,14 @@ IOReturn NativeAdrenoVm::unmapPagedTables(const Mapping &record,size_t at)
     if(plan.walk || plan.retired)return fail(ArmSmmu4KStateMismatch);
     ArmSmmu4KProgramResult synced;
     if(plan.kind==ArmSmmu4KPagedTlbPages) {
-        const ArmSmmu4KRange r={plan.iova,0,plan.pages*UINT64_C(4096),record.permissions,record.writeback,record.shareability};
-        status=ArmSmmu4KSyncContextTlbPages(&io_,context_offset_,context_->asid,&r,1,budget_,&synced);
-        ++pg_->stats.unmap_val;pg_->stats.unmap_val_pages+=plan.pages;
+        if(plan.tlb_run_count) {
+            status=ArmSmmu4KSyncContextTlbSteps(&io_,context_offset_,context_->asid,plan.tlb_runs,plan.tlb_run_count,budget_,&synced);
+            ++pg_->stats.unmap_val;pg_->stats.unmap_val_pages+=plan.tlb_ops;
+        } else {
+            const ArmSmmu4KRange r={plan.iova,0,plan.pages*UINT64_C(4096),record.permissions,record.writeback,record.shareability};
+            status=ArmSmmu4KSyncContextTlbPages(&io_,context_offset_,context_->asid,&r,1,budget_,&synced);
+            ++pg_->stats.unmap_val;pg_->stats.unmap_val_pages+=plan.pages;
+        }
     } else if(plan.kind==ArmSmmu4KPagedTlbAsid) {
         status=ArmSmmu4KSyncContextTlb(&io_,context_offset_,context_->asid,0,budget_,&synced);
         ++pg_->stats.unmap_asid;

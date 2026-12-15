@@ -5,27 +5,29 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* On-demand native4K stage-1 tables for one TTBR0 address space: the same format and leaf bits as ArmSmmu4KBuild and the live
- * kit (LPAE, 4 KiB granule, 4 KiB level-3 leaves only, table descriptors PA|3, MAIR index 0 NC / 1 WB), but no fixed topology:
- * a table page is taken from an injected page allocator when a map first needs it and handed back once it is empty, so a space
- * costs table pages for what it maps, not for its aperture. The tables are the only per-page record (no copy of the physical
- * spans); a mapping's own record (iova, bytes, attributes) is the caller's.
+/* On-demand native4K stage-1 tables for one TTBR0 address space: ARMv8 LPAE 4 KiB granule (MAIR index 0 NC / 1 WB, table
+ * descriptors PA|3) supporting 4 KiB level-3 pages and 2 MiB level-2 block descriptors (bits[1:0]=0b01; ARM ARM DDI 0487,
+ * Linux drivers/iommu/io-pgtable-arm.c SZ_4K | SZ_2M), with on-demand table allocation and reclamation. The tables are the
+ * only per-page record (no copy of the physical spans); a mapping's own record (iova, bytes, attributes) is the caller's.
  *
  * Reserve, then commit: ArmSmmu4KPagedReserve takes table pages from the allocator into a reservation (off the tree; an
  * allocator failure gives back what this call took and writes no table). ArmSmmu4KPagedMap first proves, reading only, that
- * every target leaf is invalid and that the reservation holds every table page the map needs; only then does it write, bottom
- * up: a new table is filled and published before the descriptor that links it is written. The physical runs are read once, in
- * order, straight into the leaves; a run that is malformed (unaligned, empty, past the output size, on a table page) is a caller
- * bug: the leaves already written are cleared again (new tables stay linked and empty) and the plan asks for an ASID
- * invalidation. A map of invalid leaves needs no TLB invalidation (the plan says None; a profile may still sync).
+ * every target entry is invalid and that the reservation holds every table page the map may need; only then does it write,
+ * bottom up: a new table is filled and published before the descriptor that links it is written, and any 2 MiB-aligned empty
+ * L2 slot backed by a 2 MiB-aligned contiguous physical run is mapped directly as a 2 MiB L2 block without consuming an L3
+ * table page. The physical runs are read once, in order, straight into the descriptors; a run that is malformed (unaligned,
+ * empty, past the output size, on a table page) is a caller bug: the descriptors already written are cleared again (new tables
+ * stay linked and empty) and the plan asks for an ASID invalidation. A map of invalid entries needs no TLB invalidation (the
+ * plan says None; a profile may still sync).
  *
- * Unmap clears an exactly mapped range (every leaf valid, optionally with the expected attribute bits) and returns the TLB plan:
- * TLBIVAL of each page up to ArmSmmu4KPagedTlbPageLimit pages, else the ASID. A table left empty is unlinked into the caller's
- * array (none or full: it stays linked and empty for a later Trim); TLBIVAL does not reach the walk caches, so any unlinked
- * table makes the plan the ASID with walk set. Unlinked pages are not written again and go back to the allocator only through
- * ArmSmmu4KPagedRelease, after the caller's TLBSYNC completed. The order of an unmap is: leaves cleared and published, empty
- * tables unlinked and their parents published, caller TLBI + TLBSYNC, Release; the object's own pages may be unwired only after
- * the same TLBSYNC.
+ * Unmap first proves, reading only, that [iova, iova + bytes) is an exact set of valid 4 KiB L3 pages and whole 2 MiB L2
+ * blocks (refusing any partial 2 MiB block unmap, missing entry, or attribute mismatch before any table mutation), then clears
+ * them and returns the TLB plan: TLBIVAL runs stepped by true leaf size (4 KiB or 2 MiB) up to ArmSmmu4KPagedTlbPageLimit
+ * total TLBIVAL ops, else the ASID. A table left empty is unlinked into the caller's array (none or full: it stays linked and
+ * empty for a later Trim); TLBIVAL does not reach the walk caches, so any unlinked table makes the plan the ASID with walk set.
+ * Unlinked pages are not written again and go back to the allocator only through ArmSmmu4KPagedRelease, after the caller's
+ * TLBSYNC completed. The order of an unmap is: leaves cleared and published, empty tables unlinked and their parents published,
+ * caller TLBI + TLBSYNC, Release; the object's own pages may be unwired only after the same TLBSYNC.
  *
  * Shared subtree: ArmSmmu4KPagedShare pins one root slot of an owner space (normally the kernel buffers' 0..1 GiB) and returns
  * the table it points at; ArmSmmu4KPagedLinkShared writes that table into the same root slot of another space, which never maps,
@@ -35,7 +37,7 @@ extern "C" {
  * Every function serializes on the caller's lock for the space (and the owner's for a shared subtree). No MMIO, TLB operation,
  * cache maintenance (only the publish hook), allocation besides the hooks, or libc. A publish failure poisons the space (every
  * later change refuses; the caller retains every page). The host tests are not hardware qualification. */
-enum {ArmSmmu4KPagedTlbPageLimit=512};   /* = ArmSmmu4KTlbPageLimit (ArmSmmu4KProgram.h) */
+enum {ArmSmmu4KPagedTlbPageLimit=512,ArmSmmu4KPagedTlbRunMax=32};   /* = ArmSmmu4KTlbPageLimit (ArmSmmu4KProgram.h) */
 
 typedef struct {
     void *cookie;
@@ -88,12 +90,16 @@ typedef enum {ArmSmmu4KPagedTlbNone=0,ArmSmmu4KPagedTlbPages,ArmSmmu4KPagedTlbAs
 typedef struct {
     ArmSmmu4KPagedTlbKind kind;
     unsigned walk;              /* a table was unlinked: walk caches must go too, so kind is Asid */
-    unsigned rolled_back;       /* a map's run was refused after leaves were written: they were cleared again, kind is Asid */
-    uint64_t iova,pages;        /* kind Pages: TLBIVAL of every page of [iova, iova + pages * 4096) */
-    size_t leaves;              /* leaves written (map) or cleared (unmap) */
+    unsigned rolled_back;       /* a map's run was refused after descriptors were written: cleared again, kind is Asid */
+    uint64_t iova,pages;        /* kind Pages: total 4 KiB page span covered by tlb_runs[] */
+    size_t leaves;              /* 4 KiB-equivalent pages written (map) or cleared (unmap) */
+    size_t blocks_2m;           /* 2 MiB L2 block descriptors written (map) or cleared (unmap) */
     size_t tables_new;          /* table pages the map linked */
     size_t retired;             /* table pages unlinked into the caller's array */
     size_t kept_empty;          /* tables left empty and linked (no room in the array) */
+    size_t tlb_ops;             /* kind Pages: total CBn_TLBIVAL writes across tlb_runs[0..tlb_run_count) */
+    size_t tlb_run_count;
+    ArmSmmu4KTlbRun tlb_runs[ArmSmmu4KPagedTlbRunMax];
 } ArmSmmu4KPagedPlan;
 typedef struct {uint64_t iova,bytes;ArmSmmu4KPagedAttrs attrs;const ArmSmmu4KPagedRuns *runs;} ArmSmmu4KPagedRecord;
 typedef enum {
@@ -109,6 +115,8 @@ typedef struct {
 /* The leaf descriptor of ArmSmmu4KBuild/the live kit for a page at physical (AF, nG, PXN/UXN unless Execute, AP[1] unless
  * Privileged, AP[2] unless Write, SH, AttrIndx 1 for write-back). Attributes are not validated here. */
 uint64_t ArmSmmu4KPagedLeaf(const ArmSmmu4KPagedAttrs *,uint64_t physical);
+/* ARMv8 2 MiB level-2 block descriptor (bits[1:0] = 0b01; physical must be 2 MiB aligned). */
+uint64_t ArmSmmu4KPagedBlock(const ArmSmmu4KPagedAttrs *,uint64_t physical);
 /* An empty space: one zeroed, published root page. The space must be zero-initialized. Capacity when the allocator refuses. */
 ArmSmmu4KStatus ArmSmmu4KPagedInit(ArmSmmu4KPagedSpace *,const ArmSmmu4KPagedConfig *,const ArmSmmu4KPagedPages *);
 /* Read-only: the table pages a map of [iova, iova + bytes) needs now; Overlap when a leaf there is valid. */

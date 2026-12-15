@@ -64,6 +64,10 @@ ArmSmmu4KStatus ArmSmmu4KSyncContextTlb(const ArmSmmu4KIo *,uint64_t context_off
 enum {ArmSmmu4KTlbPageLimit=512};
 ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPages(const ArmSmmu4KIo *,uint64_t context_offset,unsigned asid,
     const ArmSmmu4KRange *ranges,size_t count,unsigned poll_budget,ArmSmmu4KProgramResult *);
+/* As ArmSmmu4KSyncContextTlbPages, but steps CBn_TLBIVAL by each run's true architectural leaf stride (4 KiB L3 page
+ * or 2 MiB L2 block, matching Linux drivers/iommu/io-pgtable-arm.c SZ_4K|SZ_2M and arm_smmu_tlb_inv_range_s1). */
+ArmSmmu4KStatus ArmSmmu4KSyncContextTlbSteps(const ArmSmmu4KIo *,uint64_t context_offset,unsigned asid,
+    const ArmSmmu4KTlbRun *runs,size_t count,unsigned poll_budget,ArmSmmu4KProgramResult *);
 /* As ArmSmmu4KSynchronizeOwnedContext, but with TLBIALL for the bank instead of TLBIASID: every cached translation of the bank goes,
  * whatever ASID it was tagged with. */
 ArmSmmu4KStatus ArmSmmu4KInvalidateAllOwnedContext(const ArmSmmu4KIo *,unsigned bank,

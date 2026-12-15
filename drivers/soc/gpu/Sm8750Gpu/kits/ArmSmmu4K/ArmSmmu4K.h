@@ -27,6 +27,9 @@ typedef struct {
     unsigned shareability;         /* 2=outer, 3=inner; explicit, no default. */
 } ArmSmmu4KRange;
 typedef struct {
+    uint64_t iova, bytes, stride;  /* Stride: 4 KiB L3 page or 2 MiB L2 block. */
+} ArmSmmu4KTlbRun;
+typedef struct {
     uint64_t root_physical;
     uint64_t mair;                 /* NC at index 0, WB/WA at index 1. */
     size_t table_pages, leaf_pages;

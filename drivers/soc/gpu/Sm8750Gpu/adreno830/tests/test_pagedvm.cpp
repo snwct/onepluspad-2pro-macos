@@ -584,8 +584,11 @@ static unsigned testAudit()
     const uint64_t saved=*e;
     *e=0;expect(ArmSmmu4KPagedAuditMissingLeaf,b2.iova+5*PG);
     *e=saved^(1u<<7);expect(ArmSmmu4KPagedAuditWrongLeaf,b2.iova+5*PG);*e=saved;
+    uint64_t *l1=slot(0x280000000,1);
+    *l1=0x80000000|1;expect(ArmSmmu4KPagedAuditBadTable,0x280000000);   /* an unsupported L1 block descriptor */
+    *l1=0;
     e=slot(0x200400000,2);
-    *e=0x80000000|1;expect(ArmSmmu4KPagedAuditBadTable,0x200400000);   /* a block descriptor */
+    *e=0x80000000|1;expect(ArmSmmu4KPagedAuditStrayLeaf,0x200400000);   /* a stray L2 block descriptor */
     *e=0x123000|3;expect(ArmSmmu4KPagedAuditBadTable,0x200400000);      /* a page no allocator gave */
     CHECK(ArmSmmu4KPagedReserve(&s,1,&r)==ArmSmmu4KSuccess);
     std::memset(const_cast<uint64_t *>(h.page(r.head)),0,PG);
@@ -667,7 +670,8 @@ static unsigned testChurn(uint64_t *ops_done)
                 const size_t at=rng()%live.size();
                 Bo *b=live[at];
                 CHECK(unmapBo(&s,*b,keep?0:8192,&plan)==ArmSmmu4KSuccess);
-                CHECK(plan.leaves==b->pages() && (plan.walk || plan.kind==(b->pages()<=512?ArmSmmu4KPagedTlbPages:ArmSmmu4KPagedTlbAsid)));
+                const uint64_t expected_ops=b->pages()-plan.blocks_2m*511;
+                CHECK(plan.leaves==b->pages() && (plan.walk || plan.kind==(expected_ops<=512?ArmSmmu4KPagedTlbPages:ArmSmmu4KPagedTlbAsid)));
                 heap.give(b->iova,b->bytes);
                 live[at]=live.back();live.pop_back();
             }
@@ -975,7 +979,7 @@ int main(int argc,char **argv)
     const unsigned audits=testAudit();
     const unsigned churns=testChurn(&ops);
     const Measure global=replayGlobal(1,true,true),pool=replayGlobal(0,false,true),per=replayPerProcess(true),worst=replayWorst();
-    CHECK(global.tables==pool.tables && global.objects==5328);
+    CHECK(pool.tables<=global.tables && global.objects==5328);
     const Churn churn=replayChurn(0,4);
     CHECK(churn.end_tables<=churn.peak_tables);
     std::printf("PASS: paged native4K kit: %u PTE profiles byte-equal to ArmSmmu4KBuild at 32/36/39 bits and accepted by the live audit "

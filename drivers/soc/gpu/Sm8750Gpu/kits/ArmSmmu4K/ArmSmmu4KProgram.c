@@ -219,6 +219,46 @@ ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPages(const ArmSmmu4KIo *io,uint64_t cont
     }
     return ArmSmmu4KTimeout;
 }
+ArmSmmu4KStatus ArmSmmu4KSyncContextTlbSteps(const ArmSmmu4KIo *io,uint64_t context_offset,unsigned asid,
+    const ArmSmmu4KTlbRun *runs,size_t count,unsigned budget,ArmSmmu4KProgramResult *r)
+{
+    if(!r)return ArmSmmu4KArgument;
+    *r=(ArmSmmu4KProgramResult){0};r->must_retain_tables=1;
+    if(!io || !io->write32 || !io->write64 || !io->read32 || !io->barrier || !budget || budget>1048576 || !context_offset ||
+        context_offset>io->register_bytes || io->register_bytes-context_offset<0x7f8 || !count || !runs || asid>0xffff)
+        return ArmSmmu4KArgument;
+    size_t ops=0;
+    for(size_t i=0;i<count;++i) {
+        const uint64_t stride=runs[i].stride;
+        if(stride!=UINT64_C(4096) && stride!=(UINT64_C(2)<<20))return ArmSmmu4KArgument;
+        if(!runs[i].bytes || ((runs[i].iova|runs[i].bytes)&(stride-1)))return ArmSmmu4KArgument;
+        const uint64_t n=runs[i].bytes/stride;
+        if(n>ArmSmmu4KTlbPageLimit-ops)return ArmSmmu4KArgument;
+        ops+=(size_t)n;
+    }
+    r->context_offset=context_offset;r->tlb_synchronized=0;
+    const size_t cb=(size_t)context_offset;
+    if(io->barrier(io->cookie))return ArmSmmu4KIoError;
+    /* CBn_TLBIVAL (+0x620), AArch64 format: VA[55:12] in bits 43:0, ASID in bits 63:48. Stepping by the exact leaf
+     * granule (4 KiB L3 page or 2 MiB L2 block) matches Linux drivers/iommu/io-pgtable-arm.c (SZ_4K | SZ_2M) and
+     * arm_smmu_tlb_inv_range_s1. */
+    for(size_t i=0;i<count;++i) {
+        const uint64_t stride=runs[i].stride;
+        for(uint64_t offset=0;offset<runs[i].bytes;offset+=stride)
+            if(write64(io,cb+0x620,(((runs[i].iova+offset)>>12)&((UINT64_C(1)<<44)-1))|((uint64_t)asid<<48),r))
+                return ArmSmmu4KIoError;
+    }
+    if(write32(io,cb+0x7f0,UINT32_MAX,r) || io->barrier(io->cookie))return ArmSmmu4KIoError;
+    for(unsigned i=0;i<budget;++i) {
+        uint32_t status;++r->poll_reads;
+        if(io->read32(io->cookie,cb+0x7f4,&status))return ArmSmmu4KIoError;
+        if(!(status&1)) {
+            if(io->barrier(io->cookie))return ArmSmmu4KIoError;
+            r->tlb_synchronized=1;r->phase=9;return ArmSmmu4KSuccess;
+        }
+    }
+    return ArmSmmu4KTimeout;
+}
 ArmSmmu4KStatus ArmSmmu4KSynchronizeOwnedContext(const ArmSmmu4KIo *io,unsigned bank,
     const ArmSmmu4KContextConfig *config,unsigned budget,ArmSmmu4KProgramResult *r)
 {return synchronize(io,bank,config,0,budget,r);}

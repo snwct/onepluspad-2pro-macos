@@ -684,6 +684,33 @@ ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
 '''
 
 [[test]]
+name = "gpu-paged-superpages"
+paths = ["drivers/soc/gpu/Sm8750Gpu/kits/ArmSmmu4K/", "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoVm.cpp", "drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_pagedvm.cpp", "drivers/soc/gpu/tests/paged-superpages.cpp"]
+run = '''
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+k=drivers/soc/gpu/Sm8750Gpu/kits/ArmSmmu4K
+mkdir -p "$OUT/obj"
+for f in "$k"/ArmSmmu4K*.c; do
+  case "$(basename "$f")" in
+    ArmSmmu4KMmio.c) continue ;;
+    ArmSmmu4KPaged.c|ArmSmmu4KSync.c)
+      cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k" -c "$f" -o "$OUT/obj/$(basename "$f" .c).o"
+      ;;
+    *)
+      cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k" -c "$f" -o "$OUT/obj/$(basename "$f" .c).o"
+      ;;
+  esac
+done
+c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k" \
+  -c drivers/soc/gpu/tests/paged-superpages.cpp -o "$OUT/paged-superpages.o"
+c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/paged-superpages.o" "$OUT/obj/"*.o -o "$OUT/t"
+"$OUT/t"
+c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k" \
+  "$a/tests/test_pagedvm.cpp" "$OUT/obj/"*.o -o "$OUT/t_pagedvm"
+"$OUT/t_pagedvm"
+'''
+
+[[test]]
 name = "power-battmgr"
 paths = ["drivers/soc/power/protocol/"]
 run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/power/protocol/Test/battmgr.c drivers/soc/power/protocol/BatteryBattmgr.c -o $OUT/t && $OUT/t"
