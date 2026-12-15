@@ -374,6 +374,18 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
             if kind not in (['E'], ['P']):
                 raise Error(f'{entry.name}: unixnu,cluster-type must be "E" or "P"')
             properties.append(('cluster-type', struct.pack('<I', ord(kind[0]))))
+        for fdt_key, adt_key in (('unixnu,die-cluster-id', 'die-cluster-id'),
+                                 ('unixnu,cluster-core-id', 'cluster-core-id'),
+                                 ('unixnu,l2-cache-id', 'l2-cache-id'),
+                                 ('unixnu,l2-cache-size', 'l2-cache-size')):
+            if fdt_key in entry.properties:
+                properties.append((adt_key, struct.pack('<I', entry.scalar(fdt_key))))
+        # Emit 64-bit Hz clock-frequency matching Apple's ADT and pe_identify_machine.c (4.32 GHz exceeds u32).
+        if 'clock-frequency' in entry.properties:
+            cells = entry.cells('clock-frequency')
+            if len(cells) not in (1, 2):
+                raise Error(f'{entry.name}: clock-frequency requires one or two cells')
+            properties.append(('clock-frequency', struct.pack('<Q', number(cells))))
         cpu_nodes.append(node(f'cpu{len(cpu_nodes)}', properties))
     if not cpu_nodes:
         raise Error('Hardware DTS requires an enabled boot CPU')
