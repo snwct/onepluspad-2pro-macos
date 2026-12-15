@@ -39,6 +39,7 @@ extern "C" {
 enum {SS_LIGHT = 0, SS_ACCEL = 1, SS_STREAMS = 2};
 enum {SS_OUT_LUX = 1, SS_OUT_EDGE = 4, SS_OUT_LIGHT_STATE = 8};
 #define SS_ACCEL_HZ 10u                  /* the rotation's rate (sensors.md 5a.5): the lowest that still turns within a second */
+#define SS_ACCEL_BATCH_MS 250u           /* matches SNO_HOLD_MS (SensorsOrient.h); batched samples use QTimer timestamps */
 #define SS_LOG_BURST 8u
 #define SS_LOG_REFILL_MS 30000u
 
@@ -69,7 +70,7 @@ typedef struct {
 
 typedef struct {
     uint32_t accel_hz;                   /* SS_ACCEL_HZ (sm8750-sensors-accel-hz) */
-    uint32_t accel_batch_ms;             /* 0: no batching (as libssc); else the hub may hold samples this long */
+    uint32_t accel_batch_ms;             /* SS_ACCEL_BATCH_MS (sm8750-sensors-accel-batch); 0 disables hub batching */
     SfxAxes axes;                        /* PS_ACCEL_AXES (sm8750-sensors-axes) */
     PasConfig stream;                    /* AutoStream's defaults */
 } SsConfig;
@@ -130,6 +131,10 @@ typedef struct {
     SsLight light;                       /* the ambient light stream and direct lux sample state */
     PasStream accel;                     /* the accelerometer's stream (AutoStream.h) */
     SnoState orient;
+    int accel_ts_valid;                  /* QTimer 19.2 MHz anchor set for the active accel session */
+    uint64_t accel_ts_qtimer;            /* anchor QTimer ticks for batched sample timing */
+    uint64_t accel_ts_ms;                /* host ms anchored at accel_ts_qtimer */
+    uint64_t accel_last_ms;              /* monotonic high-water ms passed to SensorsOrient */
     SsChannel ch[SS_STREAMS];
     SsConditions cond;
     int asleep;                          /* ss_sleep: a system sleep is under way */

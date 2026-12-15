@@ -672,6 +672,16 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "sensors-accel-batch"
+paths = ["drivers/soc/sensors/", "drivers/common/include/", "boards/erhai/board.toml"]
+run = '''
+s=drivers/soc/sensors/Sm8750Sensors
+python3 drivers/soc/sensors/board-header.py boards/erhai/board.toml "$OUT/ErhaiSensorsBoard.h"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$s" -Idrivers/soc/sensors/Sm8750Rotate -Idrivers/common/include -I"$OUT" drivers/soc/sensors/tests/accel_batch.c "$s/SensorsStream.c" "$s/SensorsFixed.c" "$s/SensorsPolicy.c" "$s/SensorsOrient.c" "$s/SensorsSsc.c" "$s/SensorsPb.c" "$s/SensorsClient.c" drivers/soc/sensors/Sm8750Rotate/AutoStream.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "thermal-channels"
 paths = ["drivers/soc/thermal/", "drivers/common/include/", "boards/erhai/board.toml"]
 run = '''

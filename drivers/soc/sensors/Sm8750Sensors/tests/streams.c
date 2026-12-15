@@ -418,6 +418,8 @@ static void test_bytes(void)
 {
     SsConfig cfg;
     ss_defaults(&cfg);
+    CHECK(cfg.accel_batch_ms == SS_ACCEL_BATCH_MS);
+    cfg.accel_batch_ms = 0;
     fresh(&cfg);
     bring_up(0);
     conditions(1, 1, 1, 1, 0);
@@ -645,7 +647,8 @@ static void test_accel(void)
     bring_up(0);
     conditions(0, 1, 1, 1, 0);                   // the agent reads the edge, the display is on, the cover detached
     run(100);
-    CHECK(hub[SS_ACCEL].enables == 1 && hub[SS_ACCEL].rate_bits == fb(10.0f) && hub[SS_ACCEL].batch_us == -1 && hub[SS_LIGHT].requests == 0);
+    CHECK(hub[SS_ACCEL].enables == 1 && hub[SS_ACCEL].rate_bits == fb(10.0f) &&
+          hub[SS_ACCEL].batch_us == (int64_t)SS_ACCEL_BATCH_MS * 1000 && hub[SS_LIGHT].requests == 0);
     CHECK(eng.ch[SS_ACCEL].hub_rate_milli == 12500);
     hold_pose(9.81f, 0, 0, 600);                 // docked pose (SSC +x up): the top edge
     CHECK(out.edge == PS_EDGE_TOP);

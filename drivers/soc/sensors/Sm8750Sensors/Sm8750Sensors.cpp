@@ -161,7 +161,7 @@ void readArgs()
   gArgs.accelCover = bootArg("sm8750-sensors-accel-cover", 0) == 1 && gArgs.rotate >= 2;
   gArgs.accelHz = bootArg("sm8750-sensors-accel-hz", SS_ACCEL_HZ);
   if (gArgs.accelHz < 1 || gArgs.accelHz > 100) gArgs.accelHz = SS_ACCEL_HZ;
-  gArgs.accelBatch = bootArg("sm8750-sensors-accel-batch", 0);
+  gArgs.accelBatch = bootArg("sm8750-sensors-accel-batch", SS_ACCEL_BATCH_MS);
   if (gArgs.accelBatch > 1000) gArgs.accelBatch = 1000;
   gArgs.conditionTrace = bootArg("sm8750-sensors-condition-trace", 0);
   gArgs.rotateAgent = bootArg("sm8750-rotate", 0);          // sm8750-rotated exits at 0

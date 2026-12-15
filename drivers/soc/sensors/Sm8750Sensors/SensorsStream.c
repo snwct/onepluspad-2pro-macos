@@ -44,7 +44,7 @@ void ss_defaults(SsConfig *c)
 {
     SfxAxes gyro, mag;
     c->accel_hz = SS_ACCEL_HZ;
-    c->accel_batch_ms = 0;
+    c->accel_batch_ms = SS_ACCEL_BATCH_MS;
     sfx_axes_identity(&c->axes);
     sfx_axes_identity(&gyro);
     sfx_axes_identity(&mag);
@@ -163,6 +163,8 @@ static void restart(SsEngine *e, int i, uint64_t at)
     ch->sample_session = 0;
     if (i == SS_ACCEL) {
         sno_init(&e->orient);
+        e->accel_ts_valid = 0;
+        e->accel_last_ms = 0;
         set_edge(e, PS_EDGE_NONE, at);
     }
     apply(e, at);
@@ -450,7 +452,31 @@ static void response(SsEngine *e, int i, const SscQmi *m, uint64_t at)
     result(e, ok);
 }
 
-static void sample(SsEngine *e, int i, const SscSensorEvent *se, uint64_t at)
+#define SS_QTIMER_KHZ 19200ull           /* SM8750 QTimer frequency (19.2 MHz = 19200 ticks/ms) */
+
+/* Convert an event's 19.2 MHz QTimer timestamp to the session's monotonic ms timeline so batched
+ * multi-sample indications preserve inter-sample spacing for SensorsOrient's SNO_HOLD_MS gate
+ * without ever moving backward (which would underflow unsigned subtraction in SensorsOrient.c). */
+static uint64_t accel_sample_ms(SsEngine *e, uint64_t qtimer_ticks, uint64_t at)
+{
+    const uint64_t floor_ms = at > e->accel_last_ms ? at : e->accel_last_ms;
+    uint64_t sample_ms;
+    if (!qtimer_ticks) {
+        sample_ms = floor_ms;
+    } else if (!e->accel_ts_valid || qtimer_ticks < e->accel_ts_qtimer) {
+        e->accel_ts_valid = 1;
+        e->accel_ts_qtimer = qtimer_ticks;
+        e->accel_ts_ms = floor_ms;
+        sample_ms = floor_ms;
+    } else {
+        sample_ms = e->accel_ts_ms + (qtimer_ticks - e->accel_ts_qtimer) / SS_QTIMER_KHZ;
+        if (sample_ms < e->accel_last_ms) sample_ms = e->accel_last_ms;
+    }
+    e->accel_last_ms = sample_ms;
+    return sample_ms;
+}
+
+static void sample(SsEngine *e, int i, const SscSensorEvent *se, uint64_t ev_ts, uint64_t at)
 {
     SsChannel *ch = &e->ch[i];
     PasStream *s = stream_of(e, i);
@@ -482,7 +508,11 @@ static void sample(SsEngine *e, int i, const SscSensorEvent *se, uint64_t at)
     if (se->count < 3) {ch->malformed++; return;}
     const int use = pas_event(s, at);
     if (use == PAS_EV_DROP) {ch->dropped++; return;}
-    if (use == PAS_EV_FIRST) sno_init(&e->orient);
+    if (use == PAS_EV_FIRST) {
+        sno_init(&e->orient);
+        e->accel_ts_valid = 0;
+        e->accel_last_ms = 0;
+    }
     ch->samples++;
     if (se->status == 0) ch->unreliable++;
     if (ch->sample_session != s->sessions) {
@@ -496,7 +526,8 @@ static void sample(SsEngine *e, int i, const SscSensorEvent *se, uint64_t at)
         snt_kd(&t, "session", s->sessions);
         emit(e, i, &t, at, 0);
     }
-    const int state = ps_accel_sample(&e->orient, &e->cfg.axes, se->data, at);
+    const uint64_t sample_ms = accel_sample_ms(e, ev_ts, at);
+    const int state = ps_accel_sample(&e->orient, &e->cfg.axes, se->data, sample_ms);
     if (state >= 0) set_edge(e, ps_edge_of(state), at);
 }
 
@@ -508,7 +539,7 @@ static void event(SsEngine *e, int i, const SscEvent *ev, uint64_t at)
     if (ev->msg_id == SSC_MSG_SENSOR_EVENT) {
         SscSensorEvent se;
         if (ssc_parse_sensor_event(ev->payload, ev->length, &se)) {ch->malformed++; return;}
-        sample(e, i, &se, at);
+        sample(e, i, &se, ev->timestamp, at);
     } else if (ev->msg_id == SSC_MSG_PHYSICAL_CONFIG_EVENT) {
         SscPhysicalConfig pc;
         if (ssc_parse_physical_config(ev->payload, ev->length, &pc)) {ch->malformed++; return;}
