@@ -5,6 +5,7 @@
 #include "HEVCFixture.h"
 #include "../VideoZeroCopy.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <tuple>
 #include <vector>
@@ -1029,6 +1030,108 @@ int main() {
         CHECK(vtcontract::surface(zs, 1920, 1080, fmt));
         CHECK(vtcontract::zeroCopyCompatible(nl, zs, 0, vsmmu::kZeroCopyBytes));
       }
+    }
+    // FlagFragment (0x10) guest dfrm reassembly (2-chunk, 3-chunk 3 MiB AV1, empty chunk-1 ,sbf, malformed/oversized).
+    {
+      auto allocFn = [](uint32_t sz) -> void * { return std::malloc(sz); };
+      auto freeFn = [](void *p, uint32_t) { std::free(p); };
+      const uint8_t uuid[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+      auto makeChunk = [&](uint32_t flags, uint64_t req, bool meta, int64_t tok, uint32_t dfl, const uint8_t *sbf, uint32_t sbfLen) {
+        std::vector<uint8_t> out(HeaderBytes + (meta ? 44u : 0u) + (sbfLen ? 16u + sbfLen : 0u));
+        Writer w(out.data(), uint32_t(out.size()));
+        w.header(cc("dfrm"), flags, uuid, req);
+        if (meta) { w.s64(cc(",frm"), tok); w.u32(cc(",dfl"), dfl); }
+        if (sbfLen) w.raw(cc(",sbf"), cc("=sbf"), sbf, sbfLen);
+        CHECK(w.ok());
+        out.resize(w.size());
+        return out;
+      };
+      // Build a 3 MiB AV1 OBU_FRAME sample buffer (simulating 8K AV1 frame 1 > 2 MiB limit).
+      const uint32_t av1PayloadLen = 3000000u;
+      std::vector<uint8_t> av1Au(av1PayloadLen, 0x5au);
+      // Valid OBU_FRAME (type=6, has_size=1) with 4-byte LEB128 size = av1PayloadLen - 5.
+      const uint32_t obuBody = av1PayloadLen - 5u;
+      av1Au[0] = 0x32;
+      av1Au[1] = uint8_t((obuBody & 0x7fu) | 0x80u);
+      av1Au[2] = uint8_t(((obuBody >> 7) & 0x7fu) | 0x80u);
+      av1Au[3] = uint8_t(((obuBody >> 14) & 0x7fu) | 0x80u);
+      av1Au[4] = uint8_t((obuBody >> 21) & 0x7fu);
+      av1Au[5] = 0x10; // keyframe, show_frame=1
+      std::vector<uint8_t> sbufBody, sbfVal;
+      appendAtom(sbufBody, cc("sdat"), av1Au.data(), uint32_t(av1Au.size()));
+      appendAtom(sbfVal, cc("sbuf"), sbufBody.data(), uint32_t(sbufBody.size()));
+
+      const uint8_t av1c8k[4] = {0x81, 0x10, 0x4c, 0x00}; // Main, level 6.0 (16), 10-bit
+      codec::Config av1Cfg;
+      CHECK(codec::parseAv1(av1c8k, sizeof av1c8k, 7680, 4320, av1Cfg));
+
+      // Split into 3 chunks (~1.2 MiB + ~1.2 MiB + remainder).
+      const uint32_t c1Len = 1200000u, c2Len = 1200000u, c3Len = uint32_t(sbfVal.size()) - c1Len - c2Len;
+      const auto ch1 = makeChunk(FlagFragment, 0, true, 42, 1, sbfVal.data(), c1Len);
+      const auto ch2 = makeChunk(FlagFragment, 0, false, 0, 0, sbfVal.data() + c1Len, c2Len);
+      const auto ch3 = makeChunk(FlagRequest, 777, false, 0, 0, sbfVal.data() + c1Len + c2Len, c3Len);
+
+      vtcontract::FragmentAssembler fa;
+      CHECK(!fa.active());
+      CHECK(fa.push(ch1.data(), uint32_t(ch1.size()), false, allocFn, freeFn) == 0 && fa.active());
+      CHECK(fa.push(ch2.data(), uint32_t(ch2.size()), false, allocFn, freeFn) == 0 && fa.active());
+      CHECK(fa.push(ch3.data(), uint32_t(ch3.size()), true, allocFn, freeFn) == 0 && fa.active());
+      Header fh; CHECK(header(fa.buf, fa.totalBytes(), fh) && fh.type == cc("dfrm") && fh.flags == FlagRequest && fh.request == 777);
+      vtcontract::InputReport ir;
+      CHECK(vtcontract::inputRequest(fa.buf, fa.totalBytes(), ir, &av1Cfg));
+      CHECK(ir.token == 42 && ir.flags == 1 && ir.bytes == av1Au.size() && !memcmp(ir.data, av1Au.data(), av1Au.size()));
+      fa.reset(freeFn);
+      CHECK(!fa.active() && fa.buf == nullptr);
+
+      // Chunk 1 with metadata only (no ,sbf) followed by final chunk carrying full ,sbf.
+      const auto metaOnly = makeChunk(FlagFragment, 0, true, 99, 1, nullptr, 0);
+      const auto allSbf = makeChunk(FlagRequest, 888, false, 0, 0, sbfVal.data(), uint32_t(sbfVal.size()));
+      CHECK(fa.push(metaOnly.data(), uint32_t(metaOnly.size()), false, allocFn, freeFn) == 0);
+      CHECK(fa.push(allSbf.data(), uint32_t(allSbf.size()), true, allocFn, freeFn) == 0);
+      CHECK(vtcontract::inputRequest(fa.buf, fa.totalBytes(), ir, &av1Cfg) && ir.token == 99 && ir.bytes == av1Au.size());
+      fa.reset(freeFn);
+
+      // Reject continuation chunk containing extra non-,sbf metadata atom and reset cleanly.
+      const auto badCont = makeChunk(FlagRequest, 900, true, 43, 1, sbfVal.data() + c1Len, 64);
+      CHECK(fa.push(ch1.data(), uint32_t(ch1.size()), false, allocFn, freeFn) == 0);
+      CHECK(fa.push(badCont.data(), uint32_t(badCont.size()), true, allocFn, freeFn) == -12909 && !fa.active());
+
+      // Reject empty 48-byte chunk 1, mismatched UUID chunk 2, and OOM (-12904) cleanly;
+      // allow final chunk without ,sbf when prior FlagFragment chunk already carried full =sbf.
+      const auto emptyC1 = makeChunk(FlagFragment, 0, false, 0, 0, nullptr, 0);
+      CHECK(fa.push(emptyC1.data(), uint32_t(emptyC1.size()), false, allocFn, freeFn) == -12909 && !fa.active());
+
+      auto badUuidCh2 = ch2;
+      badUuidCh2[16] ^= 0xffu;
+      CHECK(fa.push(ch1.data(), uint32_t(ch1.size()), false, allocFn, freeFn) == 0);
+      CHECK(fa.push(badUuidCh2.data(), uint32_t(badUuidCh2.size()), false, allocFn, freeFn) == -12909 && !fa.active());
+
+      const auto fullInC1 = makeChunk(FlagFragment, 0, true, 101, 1, sbfVal.data(), uint32_t(sbfVal.size()));
+      const auto emptyFinal = makeChunk(FlagRequest, 901, false, 0, 0, nullptr, 0);
+      CHECK(fa.push(fullInC1.data(), uint32_t(fullInC1.size()), false, allocFn, freeFn) == 0);
+      CHECK(fa.push(emptyFinal.data(), uint32_t(emptyFinal.size()), true, allocFn, freeFn) == 0);
+      CHECK(vtcontract::inputRequest(fa.buf, fa.totalBytes(), ir, &av1Cfg) && ir.token == 101 && ir.bytes == av1Au.size());
+      fa.reset(freeFn);
+
+      auto failAlloc = [](uint32_t) -> void * { return nullptr; };
+      CHECK(fa.push(ch1.data(), uint32_t(ch1.size()), false, failAlloc, freeFn) == -12904 && !fa.active() && !fa.buf);
+
+      // Reject > kMaxChunks and > kMaxMessageBytes cleanly without leaks.
+      const uint8_t tiny[4] = {1, 2, 3, 4};
+      const auto tFirst = makeChunk(FlagFragment, 0, true, 5, 1, tiny, sizeof tiny);
+      const auto tCont = makeChunk(FlagFragment, 0, false, 0, 0, tiny, sizeof tiny);
+      CHECK(fa.push(tFirst.data(), uint32_t(tFirst.size()), false, allocFn, freeFn) == 0);
+      for (unsigned k = 1; k < vtcontract::FragmentAssembler::kMaxChunks; ++k)
+        CHECK(fa.push(tCont.data(), uint32_t(tCont.size()), false, allocFn, freeFn) == 0);
+      CHECK(fa.push(tCont.data(), uint32_t(tCont.size()), false, allocFn, freeFn) == -12909 && !fa.active());
+
+      std::vector<uint8_t> bigSlice(4u << 20, 0xaa);
+      const auto bFirst = makeChunk(FlagFragment, 0, true, 6, 1, bigSlice.data(), uint32_t(bigSlice.size()));
+      const auto bCont = makeChunk(FlagFragment, 0, false, 0, 0, bigSlice.data(), uint32_t(bigSlice.size()));
+      CHECK(fa.push(bFirst.data(), uint32_t(bFirst.size()), false, allocFn, freeFn) == 0);
+      CHECK(fa.push(bCont.data(), uint32_t(bCont.size()), false, allocFn, freeFn) == 0);
+      CHECK(fa.push(bCont.data(), uint32_t(bCont.size()), false, allocFn, freeFn) == 0);
+      CHECK(fa.push(bCont.data(), uint32_t(bCont.size()), false, allocFn, freeFn) == -12909 && !fa.active());
     }
   }
   if(failures)return 1;std::puts("Sm8750Video V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PASS");return 0;

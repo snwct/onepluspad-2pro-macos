@@ -562,4 +562,148 @@ struct State {
   void finish() { if (accepted) terminal = true; }
   void cancel() { cancelled = terminal = true; }
 };
+// Reassembles macOS 27.3 FlagFragment (0x10) guest dfrm messages whose
+// serialized =sbf sample buffer exceeds the 2 MiB single-message limit.
+// Chunk 1 carries metadata atoms (,frm, ,dfl, optional ,fop) plus the first
+// ,sbf (=sbf) slice (or empty if metadata filled the chunk); continuation
+// chunks carry only ,sbf (=sbf) slices with flags=FlagFragment; the final
+// chunk carries the last ,sbf (=sbf) slice with flags=FlagRequest (or 0) and
+// the caller's request ID.
+struct FragmentAssembler {
+  // Metadata atoms (,frm, ,dfl, optional ,fop) fit well within 64 KiB; macOS 27.3
+  // splits > 2 MiB messages into 2 MiB chunks, so kMaxMessageBytes (16 MiB) needs
+  // <= 9 chunks (capped at 16 to bound continuation chains at >= 1 MiB/chunk).
+  static constexpr uint32_t kMaxMetaBytes = 64u << 10;
+  static constexpr uint32_t kMaxChunks = 16u;
+  uint8_t *buf = nullptr;
+  uint32_t cap = 0, sbfParaOff = 0, sbfLen = 0, chunks = 0;
+  uint8_t uuid[16] = {};
+  bool inProgress = false;
+
+  bool active() const { return inProgress; }
+  uint32_t totalBytes() const { return inProgress ? (sbfParaOff + 16u + sbfLen) : 0u; }
+
+  template <class FreeFn>
+  void reset(FreeFn &&freeFn) {
+    if (buf) freeFn(buf, cap);
+    buf = nullptr;
+    cap = sbfParaOff = sbfLen = chunks = 0;
+    memset(uuid, 0, sizeof uuid);
+    inProgress = false;
+  }
+
+  template <class AllocFn, class FreeFn>
+  bool reserve(uint32_t need, AllocFn &&allocFn, FreeFn &&freeFn) {
+    if (need > kMaxMessageBytes) return false;
+    if (need <= cap) return true;
+    uint32_t next = cap ? cap : (need < (4u << 20) ? (need * 2u < 4096u ? 4096u : need * 2u) : (4u << 20));
+    while (next < need) {
+      if (next >= kMaxMessageBytes / 2u) { next = kMaxMessageBytes; break; }
+      next <<= 1;
+    }
+    if (next > kMaxMessageBytes) next = kMaxMessageBytes;
+    uint8_t *nb = static_cast<uint8_t *>(allocFn(next));
+    if (!nb) return false;
+    if (buf) {
+      const uint32_t used = sbfParaOff + 16u + sbfLen;
+      if (used) memcpy(nb, buf, used);
+      freeFn(buf, cap);
+    }
+    buf = nb;
+    cap = next;
+    return true;
+  }
+
+  // Feed a chunk (isFinal == false for FlagFragment, true for final chunk).
+  // Returns 0 on success, -12909 on protocol violation, -12904 on OOM.
+  template <class AllocFn, class FreeFn>
+  int push(const uint8_t *m, uint32_t n, bool isFinal, AllocFn &&allocFn, FreeFn &&freeFn) {
+    vtwire::Header hdr;
+    if (!m || n < vtwire::HeaderBytes || n > kMaxMessageBytes || !message(m, n) ||
+        !vtwire::header(m, n, hdr) || hdr.type != vtwire::cc("dfrm")) {
+      reset(freeFn);
+      return -12909;
+    }
+    if (!inProgress) {
+      if (isFinal) return -12909;
+      const uint8_t *at = m + vtwire::HeaderBytes, *end = m + n;
+      vtwire::Atom a;
+      uint32_t metaBytes = 0;
+      const uint8_t *sbfPtr = nullptr;
+      uint32_t sbfSlice = 0;
+      while (vtwire::next(at, end, a)) {
+        const uint32_t key = vtwire::be32(a.body);
+        const uint32_t valType = vtwire::be32(a.body + 4);
+        if (key == vtwire::cc(",sbf")) {
+          if (valType != vtwire::cc("=sbf") || a.size <= 8u) { reset(freeFn); return -12909; }
+          sbfPtr = a.body + 8;
+          sbfSlice = a.size - 8u;
+        } else {
+          const uint32_t atomTotal = a.size + 8u;
+          if (atomTotal > kMaxMetaBytes - metaBytes) { reset(freeFn); return -12909; }
+          metaBytes += atomTotal;
+        }
+      }
+      if (!metaBytes && !sbfSlice) { reset(freeFn); return -12909; }
+      const uint32_t paraOff = vtwire::HeaderBytes + metaBytes;
+      if (sbfSlice > kMaxMessageBytes - paraOff - 16u) { reset(freeFn); return -12909; }
+      const uint32_t need = paraOff + 16u + sbfSlice;
+      if (!reserve(need, allocFn, freeFn)) { reset(freeFn); return -12904; }
+      memcpy(buf, m, vtwire::HeaderBytes);
+      uint32_t dstOff = vtwire::HeaderBytes;
+      at = m + vtwire::HeaderBytes;
+      while (vtwire::next(at, end, a)) {
+        if (vtwire::be32(a.body) == vtwire::cc(",sbf")) continue;
+        const uint32_t atomTotal = a.size + 8u;
+        memcpy(buf + dstOff, a.body - 8, atomTotal);
+        dstOff += atomTotal;
+      }
+      sbfParaOff = paraOff;
+      memset(buf + sbfParaOff, 0, 16u);
+      if (sbfPtr && sbfSlice) memcpy(buf + sbfParaOff + 16u, sbfPtr, sbfSlice);
+      sbfLen = sbfSlice;
+      memcpy(uuid, hdr.uuid, 16u);
+      chunks = 1;
+      inProgress = true;
+      return 0;
+    }
+
+    if (chunks >= kMaxChunks || memcmp(uuid, hdr.uuid, 16u) != 0) { reset(freeFn); return -12909; }
+    const uint8_t *at = m + vtwire::HeaderBytes, *end = m + n;
+    vtwire::Atom a;
+    const uint8_t *sbfPtr = nullptr;
+    uint32_t sbfSlice = 0;
+    while (vtwire::next(at, end, a)) {
+      if (vtwire::be32(a.body) != vtwire::cc(",sbf") ||
+          vtwire::be32(a.body + 4) != vtwire::cc("=sbf") || a.size <= 8u) {
+        reset(freeFn);
+        return -12909;
+      }
+      sbfPtr = a.body + 8;
+      sbfSlice = a.size - 8u;
+    }
+    if (!sbfPtr || !sbfSlice) {
+      if (!isFinal || !sbfLen) { reset(freeFn); return -12909; }
+    }
+    const uint32_t prefix = sbfParaOff + 16u;
+    if (sbfSlice) {
+      if (sbfSlice > kMaxMessageBytes - prefix - sbfLen) { reset(freeFn); return -12909; }
+      const uint32_t need = prefix + sbfLen + sbfSlice;
+      if (!reserve(need, allocFn, freeFn)) { reset(freeFn); return -12904; }
+      memcpy(buf + prefix + sbfLen, sbfPtr, sbfSlice);
+      sbfLen += sbfSlice;
+    }
+    ++chunks;
+    if (isFinal) {
+      if (!sbfLen) { reset(freeFn); return -12909; }
+      memcpy(buf, m, vtwire::HeaderBytes);
+      vtwire::put32(buf + sbfParaOff + 0u, 16u + sbfLen);
+      vtwire::put32(buf + sbfParaOff + 4u, vtwire::cc("para"));
+      vtwire::put32(buf + sbfParaOff + 8u, vtwire::cc(",sbf"));
+      vtwire::put32(buf + sbfParaOff + 12u, vtwire::cc("=sbf"));
+      if (!message(buf, prefix + sbfLen)) { reset(freeFn); return -12909; }
+    }
+    return 0;
+  }
+};
 } }

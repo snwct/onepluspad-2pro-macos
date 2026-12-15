@@ -77,6 +77,7 @@ struct Session {
   bool current=false, currentAccepted=false, currentEmitted=false, currentImage=false;
   int currentError=0;
   unsigned guestHighWater=0;
+  contract::FragmentAssembler frag;
 };
 struct Client {
   void *transport = nullptr;
@@ -646,6 +647,7 @@ void teardown(Session *s) {
   sm8750_video_native_wake();
   while(s->workerRunning)IOLockSleep(s->lock,&s->workerRunning,THREAD_UNINT);
   IOLockUnlock(s->lock);
+  s->frag.reset([](void *p,uint32_t sz){IOFree(p,sz);});
   if(s->native){s->closeError=sm8750_video_native_close(s->native);s->native=0;}
   releaseSurfaces(s);
   IOLog("Sm8750VideoVT V5a: invalidate safe worker-joined 1 surfaces-released 1 close-status %d\n",s->closeError);
@@ -832,7 +834,8 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
     if(woke)sm8750_video_native_wake();
     return 0;
   }
-  if(h.flags!=FlagRequest&&h.flags!=0){
+  const bool fragment=(h.flags==FlagFragment&&h.type==cc("dfrm"));
+  if(!fragment&&h.flags!=FlagRequest&&h.flags!=0){
     if(h.type==cc("dfrm"))
       IOLog("Sm8750VideoVT: dfrm rejected pid %d request %llu flags %u decision message-flags status %d\n",c->pid,h.request,h.flags,kBadData);
     return kBadData;
@@ -880,10 +883,46 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
     }
     case cc("dsts"):case cc("dtil"):status(c,h,kUnsupported);IOLog("Sm8750VideoVT V5a: tiles rejected before-DMA 1\n");break;
     case cc("dfrm"):{
-      contract::InputReport r;const int error=queue(s,m,n,h.request,r);
+      auto allocFn=[](uint32_t sz)->void*{return IOMalloc(sz);};
+      auto freeFn=[](void *p,uint32_t sz){IOFree(p,sz);};
+      if(fragment){
+        IOLockLock(s->lock);
+        const bool acceptFrag=s->started&&!s->stopping&&!s->firstError&&!s->finishWanted;
+        IOLockUnlock(s->lock);
+        if(!acceptFrag){
+          s->frag.reset(freeFn);
+          IOLog("Sm8750VideoVT: dfrm fragment rejected pid %d decision session-state status %d\n",c->pid,kBadState);
+          IOLockUnlock(c->lock);return kBadState;
+        }
+        const int frc=s->frag.push(m,n,false,allocFn,freeFn);
+        if(frc){
+          IOLog("Sm8750VideoVT: dfrm fragment rejected pid %d bytes %u decision fragment-layout status %d\n",c->pid,n,frc);
+          IOLockUnlock(c->lock);return frc;
+        }
+        break;
+      }
+      const uint8_t *msg=m;uint32_t msgLen=n;bool usedFrag=false;
+      if(s->frag.active()){
+        IOLockLock(s->lock);
+        const bool acceptFrag=s->started&&!s->stopping&&!s->firstError&&!s->finishWanted;
+        IOLockUnlock(s->lock);
+        if(!acceptFrag){
+          s->frag.reset(freeFn);
+          IOLog("Sm8750VideoVT: dfrm final fragment rejected pid %d request %llu decision session-state status %d\n",c->pid,h.request,kBadState);
+          IOLockUnlock(c->lock);return kBadState;
+        }
+        const int frc=s->frag.push(m,n,true,allocFn,freeFn);
+        if(frc){
+          IOLog("Sm8750VideoVT: dfrm final fragment rejected pid %d request %llu bytes %u decision fragment-final status %d\n",c->pid,h.request,n,frc);
+          IOLockUnlock(c->lock);return frc;
+        }
+        msg=s->frag.buf;msgLen=s->frag.totalBytes();usedFrag=true;
+      }
+      contract::InputReport r;const int error=queue(s,msg,msgLen,h.request,r);
       // A rejected request belongs to Apple's immediate error completion path.
       // Returning an error and later sending Demt would complete it twice.
       if(error){
+        if(usedFrag)s->frag.reset(freeFn);
         IOLog("Sm8750VideoVT: dfrm rejected pid %d request %llu token %lld flags %u bytes %u decision %s status %d\n",
           c->pid,h.request,(long long)r.token,r.flags,r.bytes,r.decision,error);
         IOLockUnlock(c->lock);return error;
@@ -898,11 +937,13 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
         }else sent=answerAdmission(s,*f,h.request);
       }
       IOLockUnlock(s->lock);
+      if(usedFrag)s->frag.reset(freeFn);
       sm8750_video_native_wake();
       if(!deferred&&!sent){IOLockUnlock(c->lock);return kDecodeError;}
       break;
     }
     case cc("dfin"):{
+      s->frag.reset([](void *p,uint32_t sz){IOFree(p,sz);});
       IOLockLock(s->lock);
       const auto decision=sm8750video::stream::finishDecision(s->started,s->invalidating,s->firstError!=0,
         s->workerRunning,s->stopping,s->finishWanted);
