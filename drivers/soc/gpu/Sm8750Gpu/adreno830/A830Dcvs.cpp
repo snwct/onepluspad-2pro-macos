@@ -663,7 +663,10 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
         }
     }
     if(triggered && config_.governor) {
-        const uint8_t baseLevel=max8(level_,wanted(now));
+        /* Double from wantedLevel(now, includeWake=false) so transient non-input wakeBoost is not ratcheted
+         * by an idle repaint landing inside deadlineLeadMs, while policy, floor, touchBoost, lateLevel,
+         * requestBoost, and prior deadlineBoost all escalate on the first missed deadline. */
+        const uint8_t baseLevel=wantedLevel(now,false);
         const uint64_t doubledKhz=uint64_t(khz(baseLevel))*2u;
         const uint32_t targetKhz=doubledKhz>0xFFFFFFFFull?0xFFFFFFFFu:uint32_t(doubledKhz);
         const uint8_t boost=min8(levelAtLeast(targetKhz),ceiling());
@@ -702,11 +705,11 @@ void A830Dcvs::steer(uint64_t now)
     vote(now,level,bus,lastBusyPermille_);
 }
 
-uint8_t A830Dcvs::wanted(uint64_t now) const
+uint8_t A830Dcvs::wantedLevel(uint64_t now,bool includeWake) const
 {
     if(!config_.governor)return fixedLevel();
     uint8_t level=policy_;
-    if(now<wakeUntil_)level=max8(level,levelAtLeast(config_.wakeBoostKhz));
+    if(includeWake && now<wakeUntil_)level=max8(level,levelAtLeast(config_.wakeBoostKhz));
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
     if(now<lateUntil_)level=max8(level,lateLevel_);
     if(deadlineBoostActive(now))level=max8(level,deadlineBoostLevel_);
@@ -714,6 +717,11 @@ uint8_t A830Dcvs::wanted(uint64_t now) const
     level=max8(level,floor_);
     /* The ceilings win over every boost. */
     return level>ceiling()?ceiling():level;
+}
+
+uint8_t A830Dcvs::wanted(uint64_t now) const
+{
+    return wantedLevel(now,true);
 }
 
 void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille)

@@ -2826,9 +2826,11 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     config.hostFloorKbps=adreno830_ddr_kbps(b->knobs.ddr_floor);
     const A830DcvsTable table={d->votes.level,d->votes.levels,b->ddr_kbps,b->ddr_levels};
 #ifdef ADRENO830_MACOS
-    /* SM8750 bin-2 OPPs (ErhaiGpuInputs.h): wake boost 660 MHz for Android KGSL 80 ms burst window, touch boost 734 MHz. */
-    config.wakeBoostKhz=660000;
-    config.wakeBoostMs=80;
+    /* Match Linux drivers/gpu/drm/msm/msm_gpu_devfreq.c (polling_ms = 50 ms, msm_devfreq_active()
+     * calls msm_devfreq_boost(gpu, 2)): non-input wakes step to 2x floor (160 -> 342 MHz OPP3 on
+     * SM8750 bin-2) for 50 ms, while interactive touch/pen/keyboard input uses touchBoostKhz (734 MHz). */
+    config.wakeBoostKhz=342000;
+    config.wakeBoostMs=50;
     config.touchBoostKhz=734000;
     if(gIdle.mode>=1)config.idleWindowMs=gIdle.windowMs;
     gIdleVotes=A830IdleVotes{};gIdleReport=IdleReport{};

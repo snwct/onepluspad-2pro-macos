@@ -196,6 +196,7 @@ private:
     uint8_t decide(uint64_t now,uint32_t busyPermille,bool active);
     void steer(uint64_t now);
     uint8_t wanted(uint64_t now) const;   /* governor level with the running boosts, under the ceilings */
+    uint8_t wantedLevel(uint64_t now,bool includeWake) const;
     void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille);
     uint8_t fixedLevel() const;
     void updateWakeTargets();

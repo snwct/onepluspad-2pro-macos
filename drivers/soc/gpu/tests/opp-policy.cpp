@@ -143,6 +143,63 @@ static void testDeadlineBoost()
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.level()==1);
     adreno830_dcvs_set_ceiling(0);
+
+    // 9. Transient non-input wakeBoost (342 MHz / 50 ms) must not ratchet on the first missed deadline
+    //    even while wakeBoost is already active (level_ == 342 MHz): doubles policy floor 160 -> 342 MHz
+    //    rather than doubling active wakeBoost 342 -> 734 MHz, while a second consecutive miss still escalates.
+    A830DcvsConfig wc;
+    wc.acd=true;wc.sustainKhz=0;wc.initialLevel=1;wc.initialBus=2;
+    wc.wakeBoostKhz=342000;wc.wakeBoostMs=50;wc.touchBoostKhz=734000;wc.touchHoldMs=300;
+    initBin2(power,recovery,dcvs,wc);
+    for(unsigned i=0;i<10;++i) {
+        gEnv.now+=16*Ms;
+        dcvs.serviceTick(gEnv.now);
+    }
+    CHECK(dcvs.level()==1 && dcvs.policyLevel()==1);
+    // Establish active wakeBoost FIRST (steer() sets wakeUntil_ and votes 342 MHz), then trigger a deadline
+    // inside the 50 ms wakeBoost window so pre-fix max8(level_, wanted(now)) would ratchet 342 -> 734 MHz.
+    gOps.lastSubmitted=40;gOps.retired=39;
+    dcvs.noteSubmit();
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().wakeBoosts==1 && dcvs.khz(dcvs.level())==342000);
+    gEnv.now+=5*Ms;
+    dcvs.noteFenceDeadline(40,gEnv.now+1*Ms);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==1);
+    CHECK(dcvs.khz(dcvs.level())==342000);   // 2x floor (160 -> 342 MHz), not ratcheted above wakeBoost
+    gOps.lastSubmitted=41;gOps.retired=40;
+    dcvs.noteFenceDeadline(41,gEnv.now+1*Ms);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==2 && dcvs.khz(dcvs.level())==734000);   // consecutive miss still escalates
+
+    // 10. Interactive touchBoost (734 MHz) and explicit requestBoost (734 MHz) MUST remain in baseLevel
+    //     so the first missed frame escalates immediately to ceiling (1100 MHz).
+    initBin2(power,recovery,dcvs,wc);
+    for(unsigned i=0;i<10;++i) {
+        gEnv.now+=16*Ms;
+        dcvs.serviceTick(gEnv.now);
+    }
+    CHECK(dcvs.level()==1 && dcvs.policyLevel()==1);
+    sm8750_gpu_input_boost();
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.khz(dcvs.level())==734000);
+    gOps.lastSubmitted=50;gOps.retired=49;
+    dcvs.noteFenceDeadline(50,gEnv.now+1*Ms);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.khz(dcvs.level())==1100000);
+
+    initBin2(power,recovery,dcvs,wc);
+    for(unsigned i=0;i<10;++i) {
+        gEnv.now+=16*Ms;
+        dcvs.serviceTick(gEnv.now);
+    }
+    dcvs.requestBoost(734000,300);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.khz(dcvs.level())==734000);
+    gOps.lastSubmitted=60;gOps.retired=59;
+    dcvs.noteFenceDeadline(60,gEnv.now+1*Ms);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.khz(dcvs.level())==1100000);
 }
 
 static void testIdleExitWindow()
