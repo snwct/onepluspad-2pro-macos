@@ -1,0 +1,371 @@
+SPDX-License-Identifier: MIT
+
+Fix pool growth thresholds and idle/pressure reclaim of preallocated and ahead
+blocks in metal2vulkan-runtime so newly created command queues do not
+immediately pin 16 MiB ahead blocks for empty 4 MiB pools or an unused
+host_copy_pool, and so trim_kept_memory / release_kept_memory reclaim untouched
+preallocated blocks and unneeded ahead blocks without holding Mutex<Memory>
+across Readying::stop() or thrashing steady workloads.
+
+diff --git a/crates/metal2vulkan-runtime/src/device/mod.rs b/crates/metal2vulkan-runtime/src/device/mod.rs
+index e7b4911..665f096 100644
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
+@@ -1908,7 +1908,7 @@ impl Device {
+         self.age_parked_images(true);
+         self.age_parked_buffers(true);
+         let shared = self.shared();
+-        lock(&shared.memory).release_all_kept(shared.vk())
++        crate::memory::release_all_kept(&shared.memory, shared.vk())
+     }
+ 
+     /// Let the parked images and buffers go whose time is up (`recycle.rs`), from the room
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 872c7e3..5a63e0c 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1217,6 +1217,9 @@ struct PoolBlock<T> {
+     /// When it emptied, while it is empty and kept ([`Pool::release`]); `None` for a block
+     /// added with nothing placed in it, kept as long as it stays empty.
+     emptied: Option<Instant>,
++    /// When the block was added to the pool; [`Pool::take_idle`] uses it for preallocated blocks
++    /// that stayed empty without ever holding a placement (`emptied == None`).
++    added: Instant,
+     /// Its longest free range at its pool's [`Pool::align`], derived from its free ranges once
+     /// and held until its ranges or that alignment change ([`Pool::room`]); `None` to derive
+     /// again.
+@@ -1379,6 +1382,7 @@ impl<T> Pool<T> {
+             size,
+             payload,
+             emptied: None,
++            added: Instant::now(),
+             longest: None,
+             zeroed,
+             placed_to: used,
+@@ -1645,11 +1649,20 @@ impl<T> Pool<T> {
+         self.blocks.iter().flatten().any(|block| !block.dedicated)
+     }
+ 
+-    /// Whether it holds a pooled block, its blocks of `bytes`, and lacks the room its next block
+-    /// is made ahead below ([`ahead_room`]): near its next block, which is made ahead
+-    /// (`memory/ready.rs`).
++    /// The bytes of its largest live pooled block, or 0 where it holds none.
++    fn largest_pooled(&self) -> u64 {
++        (self.blocks.iter().flatten())
++            .filter(|block| !block.dedicated)
++            .map(|block| block.size)
++            .max()
++            .unwrap_or(0)
++    }
++
++    /// Whether it holds a pooled block and lacks the room its next block is made ahead below
++    /// ([`ahead_room_for_pool`]): near its next block, which is made ahead (`memory/ready.rs`).
+     fn near_next(&mut self, bytes: u64) -> bool {
+-        self.holds_pooled() && !self.has_room(ahead_room(bytes))
++        let room = ahead_room_for_pool(self.largest_pooled(), bytes);
++        room > 0 && !self.has_room(room)
+     }
+ 
+     /// Every block's payload, emptying the pool.
+@@ -4217,7 +4230,7 @@ impl Memory {
+             let started = self.readying[at].started();
+             let bytes = self.block_bytes(type_index);
+             let pool = self.pool(holds, type_index);
+-            let room = ahead_room(bytes);
++            let room = ahead_room_for_pool(pool.largest_pooled(), bytes);
+             let since = pool.grew(None).map_or(started, |grew| grew.max(started));
+             let unused = now.saturating_duration_since(since) >= KEPT_EMPTY_FOR
+                 && pool.has_room(room)
+@@ -4262,6 +4275,50 @@ impl Memory {
+         }
+     }
+ 
++    /// Detach non-waited readying entries eligible for idle/pressure reclaim without stopping them
++    /// under `memory`'s lock. When `idle` is zero, every non-waited entry is detached; when `idle`
++    /// is non-zero, only finished entries whose pool has stayed quiet for `idle` and no longer
++    /// needs an ahead block are detached.
++    fn take_reclaimable_ahead(&mut self, now: Instant, idle: Duration) -> Vec<ready::Readying> {
++        let mut detached = Vec::new();
++        let mut at = 0;
++        while at < self.readying.len() {
++            if self.readying[at].waited() {
++                at += 1;
++                continue;
++            }
++            if !idle.is_zero() {
++                let (holds, type_index) = self.readying[at].pool();
++                let started = self.readying[at].started();
++                let finished = self.readying[at].finished();
++                let is_host_copy = self.host_copy_pool == Some(Some((holds, type_index)));
++                let block_bytes = self.block_bytes(type_index);
++                let next_bytes = self.pooled_bytes((holds, type_index));
++                let pool = self.pool(holds, type_index);
++                let largest_pooled = pool.largest_pooled();
++                let room = pool.room();
++                let grew = pool.grew(None);
++                if !ahead_reclaimable(AheadReclaimCheck {
++                    now,
++                    idle,
++                    finished,
++                    grew,
++                    started,
++                    is_host_copy,
++                    largest_pooled,
++                    room,
++                    block_bytes,
++                    next_bytes,
++                }) {
++                    at += 1;
++                    continue;
++                }
++            }
++            detached.push(self.readying.swap_remove(at));
++        }
++        detached
++    }
++
+     /// After [`Memory::sweep_kept`] at `now`, when the next of what it keeps may go
+     /// (`idle_sweep.rs`): a kept empty block [`KEPT_EMPTY_FOR`] after it emptied
+     /// ([`Pool::stale_at`]), a block made ahead as long after its pool last grew or was given
+@@ -4276,8 +4333,9 @@ impl Memory {
+         for at in 0..self.readying.len() {
+             let (holds, type_index) = self.readying[at].pool();
+             let (started, finished) = (self.readying[at].started(), self.readying[at].finished());
+-            let room = ahead_room(self.block_bytes(type_index));
++            let bytes = self.block_bytes(type_index);
+             let pool = self.pool(holds, type_index);
++            let room = ahead_room_for_pool(pool.largest_pooled(), bytes);
+             let since = pool.grew(None).map_or(started, |grew| grew.max(started));
+             let due = since + KEPT_EMPTY_FOR;
+             let due = match (due > now, finished) {
+@@ -6160,6 +6218,44 @@ pub(super) fn age_spares(memory: &Mutex<Memory>, device: &ash::Device) {
+     lock(memory).sweep_stale(device, Instant::now());
+ }
+ 
++/// Stop detached readying entries with `memory`'s lock released, then free every block they
++/// produced under `cause`. Returns the number of ahead blocks freed.
++fn release_detached_ahead(
++    memory: &Mutex<Memory>,
++    device: &ash::Device,
++    detached: Vec<ready::Readying>,
++    cause: FreeCause,
++) -> usize {
++    let mut freed = 0;
++    for readying in detached {
++        let blocks = readying.stop();
++        if blocks.is_empty() {
++            continue;
++        }
++        let mut guard = lock(memory);
++        for block in blocks {
++            guard.ahead.unused += 1;
++            freed += 1;
++            // SAFETY: nothing was placed in the block, and no command reads it.
++            drop(unsafe { guard.let_go(device, block, cause, None) });
++        }
++    }
++    freed
++}
++
++/// Free every kept empty block and every non-waited block made ahead (`Device::release_kept_memory`).
++/// Readying entries are detached under `memory`'s lock, stopped with the lock released, and freed
++/// under `FreeCause::KeptForRoom`.
++pub(super) fn release_all_kept(memory: &Mutex<Memory>, device: &ash::Device) -> usize {
++    let (count, detached) = {
++        let mut guard = lock(memory);
++        let count = guard.release_all_kept(device);
++        let detached = guard.take_reclaimable_ahead(Instant::now(), Duration::ZERO);
++        (count, detached)
++    };
++    count + release_detached_ahead(memory, device, detached, FreeCause::KeptForRoom)
++}
++
+ /// Let `memory` keep no block from now on ([`Memory::keep_none`]): those it keeps empty freed, and
+ /// those still being made ahead stopped, each waited for with the lock released (its making
+ /// reads its pages), and freed.
+@@ -6326,6 +6422,73 @@ pub(super) fn ahead_room(bytes: u64) -> u64 {
+     bytes - bytes / 4
+ }
+ 
++/// Room threshold for `near_next` and `sweep_kept` scaled to the pool's largest live pooled block
++/// (capped at `block_bytes`): 0 when empty, so a fresh `FIRST_BLOCK_BYTES` block does not appear
++/// short of a full `BLOCK_BYTES` block and an emptied pool's ahead block can be swept.
++pub(super) fn ahead_room_for_pool(largest_pooled: u64, block_bytes: u64) -> u64 {
++    ahead_room(largest_pooled.min(block_bytes))
++}
++
++/// Timestamp from which a kept empty block's idle duration is measured: when it last emptied, or
++/// when it was added empty if nothing was ever placed in it.
++fn block_idle_since(emptied: Option<Instant>, added: Instant) -> Instant {
++    emptied.unwrap_or(added)
++}
++
++/// Timestamp from which a non-waited readying entry's idle duration is measured.
++fn ahead_idle_since(grew: Option<Instant>, started: Instant) -> Instant {
++    grew.map_or(started, |grew| grew.max(started))
++}
++
++/// Whether `ready_ahead` should preallocate for `host_copy_pool` given its largest live pooled
++/// block (`current`), its longest free range (`room`), and its next block size (`next_bytes`).
++fn host_copy_needs_ahead(current: u64, room: u64, next_bytes: u64) -> bool {
++    current > 0 && room < current.min(next_bytes) / 2
++}
++
++struct AheadReclaimCheck {
++    now: Instant,
++    idle: Duration,
++    finished: bool,
++    grew: Option<Instant>,
++    started: Instant,
++    is_host_copy: bool,
++    largest_pooled: u64,
++    room: u64,
++    block_bytes: u64,
++    next_bytes: u64,
++}
++
++/// Whether a non-waited readying entry may be reclaimed during periodic idle trim (`idle > 0`).
++/// Requires the background making to have finished, the pool to have stayed quiet for `idle`, and
++/// the pool to no longer need an ahead block so steady workloads do not thrash every trim period.
++fn ahead_reclaimable(check: AheadReclaimCheck) -> bool {
++    if !check.finished {
++        return false;
++    }
++    let since = ahead_idle_since(check.grew, check.started);
++    if check.now.saturating_duration_since(since) < check.idle {
++        return false;
++    }
++    let still_needs = if check.is_host_copy {
++        host_copy_needs_ahead(check.largest_pooled, check.room, check.next_bytes)
++    } else {
++        let threshold = ahead_room_for_pool(check.largest_pooled, check.block_bytes);
++        threshold > 0 && check.room < threshold
++    };
++    !still_needs
++}
++
++/// FreeCause for `Device::trim_kept_memory`: zero-idle pressure trims report `KeptForRoom`, while
++/// periodic idle trims report `KeptStale`.
++fn trim_free_cause(idle: Duration) -> FreeCause {
++    if idle.is_zero() {
++        FreeCause::KeptForRoom
++    } else {
++        FreeCause::KeptStale
++    }
++}
++
+ /// Keep `pool`'s blocks made ahead (`memory/ready.rs`, [`Memory::keep_ahead`]), made once a burst
+ /// of the device's queue uses ended, with a buffer of addresses where its blocks carry one, where
+ /// the pool grew within [`KEPT_EMPTY_FOR`], or, grown or not, is near its next block
+@@ -6333,19 +6496,23 @@ pub(super) fn ahead_room(bytes: u64) -> u64 {
+ /// ([`Memory::lacking`]).
+ fn ready_if_growing(memory: &mut Memory, pool: (Holds, u32)) {
+     if memory.growing(pool) {
+-        let bytes = memory.block_bytes(pool.1);
++        let bytes = memory.pooled_bytes(pool);
+         memory.keep_ahead(pool, bytes);
+     }
+ }
+ 
+ /// After a placement of `size` bytes in `pool`'s blocks ([`place`]): where the pool's blocks are
+-/// made ahead and the placement took a quarter of a block or more, the room [`ahead_room`] leaves
+-/// the pool's next block's making before [`keep_room`]'s half block, those it lacks are kept
+-/// there and then ([`ready_if_growing`]), not at the next creation call's [`keep_room`], which
+-/// may need the block at once. A smaller placement leaves that to the next creation call.
++/// made ahead and the placement took a quarter of its current block or more, the room
++/// [`ahead_room_for_pool`] leaves the pool's next block's making before [`keep_room`]'s half
++/// block, those it lacks are kept there and then ([`ready_if_growing`]), not at the next creation
++/// call's [`keep_room`], which may need the block at once. A smaller placement leaves that to the
++/// next creation call.
+ fn ready_after_placing(memory: &mut Memory, pool: (Holds, u32), size: u64) {
+-    let bytes = memory.block_bytes(pool.1);
+-    if size >= bytes - ahead_room(bytes) && memory.makes_ahead(pool) {
++    let bytes = memory
++        .pool_ref(pool.0, pool.1)
++        .largest_pooled()
++        .min(memory.block_bytes(pool.1));
++    if bytes > 0 && size >= bytes - ahead_room(bytes) && memory.makes_ahead(pool) {
+         ready_if_growing(memory, pool);
+     }
+ }
+@@ -6353,15 +6520,18 @@ fn ready_after_placing(memory: &mut Memory, pool: (Holds, u32), size: u64) {
+ /// Keep blocks made ahead for the pool host copies place in (`memory/ready.rs`,
+ /// [`Memory::host_copy_pool`], where `copies`, asked with `memory`'s lock released until the pool
+ /// was found, says the device copies color textures on the host; [`Memory::keep_ahead`]), made
+-/// once a burst of the device's queue uses ended, where it lacks room for half a block.
++/// once a burst of the device's queue uses ended, once the pool holds a live block and lacks room
++/// for half of its current block size.
+ fn ready_ahead(memory: &Mutex<Memory>, device: &ash::Device, copies: impl FnOnce() -> bool) {
+     let copies = lock(memory).host_copy_pool.is_none() && copies();
+     let mut memory = lock(memory);
+     let Some(pool) = memory.host_copy_pool(device, copies) else {
+         return;
+     };
+-    let bytes = memory.block_bytes(pool.1);
+-    if memory.pool(pool.0, pool.1).has_room(bytes / 2) {
++    let current = memory.pool_ref(pool.0, pool.1).largest_pooled();
++    let bytes = memory.pooled_bytes(pool);
++    let room = memory.pool(pool.0, pool.1).room();
++    if !host_copy_needs_ahead(current, room, bytes) {
+         return;
+     }
+     memory.keep_ahead(pool, bytes);
+@@ -6413,34 +6583,41 @@ impl crate::Device {
+         if on { self.release_kept_memory() } else { 0 }
+     }
+ 
+-    /// Frees the kept empty pooled blocks that have stayed empty for `idle` or longer, each pool's
+-    /// last one included ([`Pool::stale`] keeps that one however long it stays empty): how many
+-    /// went. The caller trims as its process idles (`Duration::ZERO`: every kept empty pooled
+-    /// block). No Metal counterpart.
++    /// Frees the kept empty pooled blocks (including untouched preallocated blocks) and unneeded
++    /// non-waited ahead blocks that have stayed idle for `idle` or longer, each pool's last empty
++    /// block included ([`Pool::stale`] keeps that one however long it stays empty): how many
++    /// blocks went. `Duration::ZERO` reclaims every kept empty block and non-waited ahead entry
++    /// under `FreeCause::KeptForRoom`. No Metal counterpart.
+     pub fn trim_kept_memory(&self, idle: std::time::Duration) -> usize {
++        let cause = trim_free_cause(idle);
+         let shared = self.shared();
+-        let mut memory = lock(&shared.memory);
+         let now = Instant::now();
+-        let blocks: Vec<Block> = (memory.pools.iter_mut())
+-            .flat_map(|pool| pool.take_idle(now, idle))
+-            .collect();
+-        let count = blocks.len();
+-        for block in blocks {
+-            // SAFETY: nothing is placed in a kept empty block, and no command reads it.
+-            drop(unsafe { memory.let_go(shared.vk(), block, FreeCause::KeptStale, None) });
+-        }
+-        count
++        let (count, detached) = {
++            let mut memory = lock(&shared.memory);
++            let blocks: Vec<Block> = (memory.pools.iter_mut())
++                .flat_map(|pool| pool.take_idle(now, idle))
++                .collect();
++            let count = blocks.len();
++            for block in blocks {
++                // SAFETY: nothing is placed in a kept empty block, and no command reads it.
++                drop(unsafe { memory.let_go(shared.vk(), block, cause, None) });
++            }
++            let detached = memory.take_reclaimable_ahead(now, idle);
++            (count, detached)
++        };
++        count + release_detached_ahead(&shared.memory, shared.vk(), detached, cause)
+     }
+ }
+ 
+ impl<T> Pool<T> {
+-    /// Every kept empty pooled block that has stayed empty for `idle` or longer, taken out to be
+-    /// freed.
++    /// Every kept empty pooled block that has stayed empty for `idle` or longer (since it last
++    /// emptied, or since it was added empty if never placed in), taken out to be freed.
+     fn take_idle(&mut self, now: Instant, idle: std::time::Duration) -> Vec<T> {
+         let idle_blocks: Vec<usize> = (self.blocks.iter().enumerate())
+             .filter_map(|(index, block)| {
+                 let block = block.as_ref().filter(|block| block.kept())?;
+-                (now.saturating_duration_since(block.emptied?) >= idle).then_some(index)
++                let since = block_idle_since(block.emptied, block.added);
++                (now.saturating_duration_since(since) >= idle).then_some(index)
+             })
+             .collect();
+         idle_blocks

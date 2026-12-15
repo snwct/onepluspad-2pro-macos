@@ -2041,3 +2041,19 @@ HOST_TILE_STORE_BOUNDS="$OUT/host_tile_store_bounds.rs" rustc --edition 2021 --t
   tests/metal/test_host_tile_store_bounds.rs -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "metal-memory-reclaim"
+paths = [
+  "userland/metal/patches/reclaim-preallocated-and-ahead-blocks.patch",
+  "userland/metal/patches/series",
+  "tests/metal/memory_reclaim.py",
+  "tests/metal/test_memory_reclaim.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/memory_reclaim.py \
+  userland/metal/patches/reclaim-preallocated-and-ahead-blocks.patch > "$OUT/memory_reclaim.rs"
+MEMORY_RECLAIM_HELPERS="$OUT/memory_reclaim.rs" rustc --edition 2021 -D warnings --test \
+  tests/metal/test_memory_reclaim.rs -o "$OUT/t"
+"$OUT/t"
+'''
