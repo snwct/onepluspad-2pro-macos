@@ -1896,18 +1896,21 @@ NB_RESOURCE_SPI
 // owners keep the mapping live through this phase. Maintain each exact CPU
 // range once; no address identity or decision is carried into another phase
 // or command, and distinct/partially overlapping ranges retain their calls.
-// iPadOS 27's sys_dcache_flush is a barrier alone (dsb ish; ret): the call did no maintenance, while finding each surface's base address
-// (IOSurfaceGetBaseAddress maps it into the task the first time) and sorting the ranges cost CPU on every commit and completion. The
-// kernel keeps imports right without it: read-only ones are mapped coherent, GPU-written ones are cleaned and invalidated when mapped and
-// unmapped, and write-combined surfaces hold no line at all.
-#if (defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED >= 270000) || \
-    (TARGET_OS_OSX && defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 270000)
+// iPadOS 27 and arm64 macOS sys_dcache_flush is a barrier alone (dsb ish; ret): the call does no cache maintenance, while finding each
+// surface's base address (IOSurfaceGetBaseAddress maps it into the task the first time) and sorting the ranges cost CPU on every commit
+// and completion. The kernel keeps imports coherent without it (Sm8750Gpu maps IOSurfaces IO-coherently and cleans/invalidates non-coherent
+// mappings in kernel space). TARGET_OS_OSX builds with -target arm64e-apple-macos14.0 (__MAC_OS_X_VERSION_MIN_REQUIRED == 140000), so check
+// TARGET_OS_OSX directly rather than a macOS 27 version threshold.
+#if (defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED >= 270000) || TARGET_OS_OSX
 static constexpr bool kSurfaceFlush=false;
 #else
 static constexpr bool kSurfaceFlush=true;
 #endif
 // Diagnostic: while /private/var/ngpu/debug/no-surface-flush exists when the process starts, no surface is flushed here either.
-static const bool gSkipSurfaceFlush=access("/private/var/ngpu/debug/no-surface-flush",F_OK)==0;
+static const bool gSkipSurfaceFlush=[]() -> bool {
+ if constexpr (kSurfaceFlush) return access("/private/var/ngpu/debug/no-surface-flush",F_OK)==0;
+ else return false;
+}();
 static uint64_t flushSurfaces(NSMutableSet *surfaces) {
  if(!kSurfaceFlush || !surfaces.count || gSkipSurfaceFlush)return 0;
  std::vector<std::pair<uintptr_t,size_t>> ranges;
@@ -4197,9 +4200,11 @@ static uint64_t encodeCommandOf(id object) {
 - (void)updateFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:true];}
 - (void)waitForFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:false];}
 - (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
- id bound=_dumpBound[@(stage<<8|(uint32_t)index)];
  if(gDrawStats)[self noteState:kDSOffset key:stage<<8|(uint32_t)index object:nullptr value:offset];
- if([bound isKindOfClass:[NSArray class]])[self dumpBind:@[bound[0],@(offset)] index:index stage:stage];
+ if(_dumpBound && dumpMaybe(_commandBuffer)) {
+  id bound=_dumpBound[@(stage<<8|(uint32_t)index)];
+  if([bound isKindOfClass:[NSArray class]])[self dumpBind:@[bound[0],@(offset)] index:index stage:stage];
+ }
  ENCODE([self check:nmb_encoder_set_buffer_offset(self->_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"]);
 }
 @end

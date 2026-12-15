@@ -2404,3 +2404,24 @@ DRIVER_FACTS_ROWS="$OUT/driver_facts_rows.rs" rustc --edition 2021 -D warnings -
   tests/metal/test_adreno_830_dont_care_store.rs -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "metal-frontend-fastpaths-source"
+paths = [
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "tests/metal/test_frontend_fastpaths.py",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_frontend_fastpaths.py --verify-frontend
+'''
+
+[[test]]
+name = "metal-frontend-fastpaths"
+paths = [
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "tests/metal/test_frontend_fastpaths.py",
+]
+needs = ["METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_frontend_fastpaths.py "$OUT" "$METAL_SDK"
+'''
