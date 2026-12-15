@@ -627,6 +627,36 @@ ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
 '''
 
 [[test]]
+name = "gpu-llcc-early-boot"
+paths = ["drivers/soc/gpu/"]
+run = '''
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+k=drivers/soc/gpu/Sm8750Gpu/kits
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" \
+  -c "$a/platform/sm8750/Sm8750Llcc.c" -o "$OUT/obj/Sm8750Llcc.o"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a" -I"$a/platform/sm8750" \
+  "$a/tests/test_sm8750_llcc.c" "$OUT/obj/Sm8750Llcc.o" -o "$OUT/llcc-base"
+"$OUT/llcc-base"
+cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k/AdrenoPM4" -c "$k/AdrenoPM4/AdrenoPM4.c" -o "$OUT/obj/pm4.o"
+cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k/ArmSmmu4K" -c "$k/ArmSmmu4K/ArmSmmu4KContext.c" -o "$OUT/obj/ctx.o"
+for s in A830Cp NativeAdrenoPwrup NativeAdrenoRing; do
+  c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
+    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" \
+    -c "$a/$s.cpp" -o "$OUT/obj/$s.o"
+done
+c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/common/include -isystem drivers/common/scm -isystem "$a/platform/sm8750" \
+  -c drivers/soc/gpu/tests/llcc-early-boot.cpp -o "$OUT/obj/llcc-early-boot.o"
+c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "power-battmgr"
 paths = ["drivers/soc/power/protocol/"]
 run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/power/protocol/Test/battmgr.c drivers/soc/power/protocol/BatteryBattmgr.c -o $OUT/t && $OUT/t"
@@ -1147,6 +1177,26 @@ grep -q 'SM8750_LLCC_BCAST_AND_PA + (SM8750_LLCC_ISLAND1_STAT' "$PWD/kernel/patc
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_llcc_island.c -o "$OUT/t"
 "$OUT/t"
+'''
+
+[[test]]
+name = "kernel-llcc-gpu"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/arm64-program-LLCC-GPU-and-GPUHTW-slices-at-early-boot.patch",
+  "tests/kernel/test_llcc_gpu.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_pm_blockers.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-observe-s2idle-sleep-blockers-and-reserve-LLCC-ISLAND1.patch" \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-align-LLCC-ISLAND1-views-with-llcc-qcom.patch" \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-program-LLCC-GPU-and-GPUHTW-slices-at-early-boot.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_llcc_island.c -o "$OUT/t-island"
+"$OUT/t-island"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_llcc_gpu.c -o "$OUT/t-gpu"
+"$OUT/t-gpu"
 '''
 
 [[test]]

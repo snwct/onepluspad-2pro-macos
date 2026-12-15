@@ -1,0 +1,491 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snwct <108687061+snwct@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 04:24:11 +0800
+Subject: [PATCH] arm64: program LLCC GPU and GPUHTW slices at early boot
+
+Configure and activate SM8750 LLCC_GPU (SCID 9, 5632 KiB) and LLCC_GPUHTW (SCID 11, 512 KiB) alongside LLCC_ISLAND1 (SCID 12) at EARLY_BOOT before kexts start ADSP PAS, matching Linux drivers/soc/qcom/llcc-qcom.c sm8750_data. Read GPU/GPUHTW TRP_STATUS through BCAST_OR so any active bank blocks TRP_ATTR writes, and honor sm8750-gpu-llcc=0 to skip SCID 9/11 without disabling LLCC_ISLAND1 (SCID 12). sm8750-llcc-early=0 skips all early LLCC writes as before.
+
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 528d2d7..e2f3ca6 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -824,26 +824,208 @@ sm8750_smem_sleep_line(char *buf, size_t len)
+ static int sm8750_llcc_island = -1;   /* -1 not read, 0 not reserved, 1 reserved */
+ static uint32_t sm8750_llcc_res, sm8750_llcc_bonus;
+ static uint32_t sm8750_llcc_override;  /* sm8750-llcc-island-ok=1: ss3 even so (an experiment that may reset the SoC) */
+-static uint32_t sm8750_llcc_early = 1; /* pre-ADSP SCID 12 reservation at EARLY_BOOT; sm8750-llcc-early=0 skips it */
++static uint32_t sm8750_llcc_early = 1; /* pre-ADSP SCID 12/9/11 setup at EARLY_BOOT; sm8750-llcc-early=0 skips all */
++static uint32_t sm8750_gpu_llcc = 1;   /* pre-ADSP SCID 9/11 setup at EARLY_BOOT; sm8750-gpu-llcc=0 skips GPU/GPUHTW only */
+ static bool sm8750_llcc_early_programmed;
++static bool sm8750_llcc_gpu_ok;        /* SCID 9 (GPU) and SCID 11 (GPUHTW) configured and active at EARLY_BOOT */
++static uint32_t sm8750_llcc_gpu_mask;  /* bit 0 = SCID 9 active, bit 1 = SCID 11 active */
+ static volatile uint32_t *sm8750_llcc_trp;   /* k27 0064: the TRP_ATTR page, kept for the readings at each decision */
+ 
++static bool
++sm8750_llcc_early_activate_slice(uint32_t scid, const char *name)
++{
++	volatile uint32_t *or_page = (volatile uint32_t *)io_map(
++	    SM8750_LLCC_BCAST_OR_PA + (uint64_t)scid * 0x1000ULL, 0x1000, VM_WIMG_IO,
++	    VM_PROT_READ | VM_PROT_WRITE, true);
++	const volatile uint32_t *and_page = (const volatile uint32_t *)io_map(
++	    SM8750_LLCC_BCAST_AND_PA + (uint64_t)scid * 0x1000ULL, 0x1000, VM_WIMG_IO,
++	    VM_PROT_READ, true);
++	bool active = false;
++	if (or_page == NULL || and_page == NULL) {
++		printf("sm8750-pm: LLCC %s (SCID %u): activation windows failed to map\n", name, scid);
++		goto out_unmap;
++	}
++	const uint32_t init_and = and_page[1];
++	const uint32_t init_or = or_page[1];
++	if ((init_and & SM8750_LLCC_STATUS_ACTIVE) != 0u &&
++	    (init_or & SM8750_LLCC_STATUS_DEACTIVE) == 0u) {
++		active = true;
++		goto out_unmap;
++	}
++	or_page[0] = SM8750_LLCC_OPCODE_ACTIVATE | SM8750_LLCC_ACT_TRIG;
++	__builtin_arm_dsb(DSB_SY);
++	or_page[0] = SM8750_LLCC_OPCODE_ACTIVATE;
++	__builtin_arm_dsb(DSB_SY);
++	bool done = false;
++	for (uint32_t waited = 0u; waited <= SM8750_LLCC_ACT_POLL_US; waited++) {
++		if ((and_page[1] & SM8750_LLCC_STATUS_ACT_DONE) != 0u) {
++			done = true;
++			break;
++		}
++		if (waited < SM8750_LLCC_ACT_POLL_US) {
++			/* Linux drivers/soc/qcom/llcc-qcom.c llcc_update_act_ctrl poll step */
++			delay(1);
++		}
++	}
++	if (!done) {
++		printf("sm8750-pm: LLCC %s (SCID %u): activate timed out waiting for ACT_COMPLETE (AND=%#x OR=%#x)\n",
++		    name, scid, and_page[1], or_page[1]);
++		goto out_unmap;
++	}
++	bool cleared = false;
++	for (uint32_t waited = 0u; waited <= SM8750_LLCC_ACT_POLL_US; waited++) {
++		if ((or_page[1] & SM8750_LLCC_STATUS_DEACTIVE) == 0u) {
++			cleared = true;
++			break;
++		}
++		if (waited < SM8750_LLCC_ACT_POLL_US) {
++			/* Linux drivers/soc/qcom/llcc-qcom.c llcc_update_act_ctrl poll step */
++			delay(1);
++		}
++	}
++	if (!cleared) {
++		printf("sm8750-pm: LLCC %s (SCID %u): activate timed out waiting for DEACTIVE clear (AND=%#x OR=%#x)\n",
++		    name, scid, and_page[1], or_page[1]);
++		goto out_unmap;
++	}
++	or_page[2] = SM8750_LLCC_ACT_CLEAR;
++	__builtin_arm_dsb(DSB_SY);
++	active = true;
++out_unmap:
++	if (and_page != NULL) {
++		ml_io_unmap((vm_offset_t)(uintptr_t)and_page, 0x1000);
++	}
++	if (or_page != NULL) {
++		ml_io_unmap((vm_offset_t)(uintptr_t)or_page, 0x1000);
++	}
++	return active;
++}
++
++static bool
++sm8750_llcc_early_program_gpu_slice(volatile uint32_t *trp, volatile uint32_t *wrs_page,
++    uint32_t hw_info, uint32_t status0, uint32_t scid, const char *name, uint32_t max_cap_kib,
++    bool wrs_en, bool wrs_cache)
++{
++	/* Read TRP_STATUS from BCAST_OR (matching Sm8750Llcc.c): if ANY bank is active, refuse TRP_ATTR* writes. */
++	const volatile uint32_t *stat_page = (const volatile uint32_t *)io_map(
++	    SM8750_LLCC_BCAST_OR_PA + (uint64_t)scid * 0x1000ULL, 0x1000, VM_WIMG_IO,
++	    VM_PROT_READ, true);
++	if (stat_page == NULL) {
++		printf("sm8750-pm: LLCC %s (SCID %u): status window failed to map; nothing written\n", name, scid);
++		return false;
++	}
++	const uint32_t trp_stat = stat_page[1];
++	ml_io_unmap((vm_offset_t)(uintptr_t)stat_page, 0x1000);
++
++	const uint32_t attr_base = (scid * 64u) / 4u;
++	const uint32_t or_attr0 = trp[attr_base + 0u];
++	const uint32_t or_attr1 = trp[attr_base + 2u];
++	const uint32_t or_attr2 = trp[attr_base + 4u];
++	const uint32_t or_attr3 = trp[attr_base + 5u];
++	const uint32_t or_wrs_en = wrs_page[SM8750_LLCC_V6_WRS_EN_OFF / 4u];
++	const uint32_t or_wrs_cache = wrs_page[SM8750_LLCC_V6_WRS_CACHE_OFF / 4u];
++
++	const struct sm8750_llcc_gpu_plan plan = sm8750_llcc_plan_gpu_slice(
++	    scid, max_cap_kib, wrs_en, wrs_cache, hw_info, status0, trp_stat,
++	    or_attr0, or_attr1, or_attr2, or_attr3, or_wrs_en, or_wrs_cache);
++
++	if (plan.status == SM8750_LLCC_PLAN_ALREADY_RESERVED) {
++		const bool active = sm8750_llcc_early_activate_slice(scid, name);
++		printf("sm8750-pm: LLCC %s (SCID %u) sm8750-llcc-early=1: already configured (ATTR1 %#x ATTR2 %#x ATTR3 %#x); %s\n",
++		    name, scid, or_attr1, or_attr2, or_attr3, active ? "active" : "activate failed");
++		return active;
++	}
++	if (plan.status != SM8750_LLCC_PLAN_PROGRAM) {
++		const char *why = plan.status == SM8750_LLCC_PLAN_ACTIVE ? "slice active" :
++		    plan.status == SM8750_LLCC_PLAN_BAD_BANKS ? "invalid bank count" : "LLCC v6 not accessible";
++		printf("sm8750-pm: LLCC %s (SCID %u) sm8750-llcc-early=1: refused (%s); nothing written\n", name, scid, why);
++		return false;
++	}
++
++	if (plan.write_attr1) {
++		trp[attr_base + 2u] = plan.attr1_want;
++		__builtin_arm_dsb(DSB_SY);
++	}
++	if (plan.write_attr2) {
++		trp[attr_base + 4u] = plan.attr2_want;
++		__builtin_arm_dsb(DSB_SY);
++	}
++	if (plan.write_attr3) {
++		trp[attr_base + 5u] = plan.attr3_want;
++		__builtin_arm_dsb(DSB_SY);
++	}
++	if (plan.write_wrs_en) {
++		wrs_page[SM8750_LLCC_V6_WRS_EN_OFF / 4u] = plan.wrs_en_want;
++		__builtin_arm_dsb(DSB_SY);
++	}
++	if (plan.write_wrs_cache) {
++		wrs_page[SM8750_LLCC_V6_WRS_CACHE_OFF / 4u] = plan.wrs_cache_want;
++		__builtin_arm_dsb(DSB_SY);
++	}
++
++	const uint32_t rb_attr1 = trp[attr_base + 2u];
++	const uint32_t rb_attr2 = trp[attr_base + 4u];
++	const uint32_t rb_attr3 = trp[attr_base + 5u];
++	const uint32_t rb_wrs_en = wrs_page[SM8750_LLCC_V6_WRS_EN_OFF / 4u];
++	const uint32_t rb_wrs_cache = wrs_page[SM8750_LLCC_V6_WRS_CACHE_OFF / 4u];
++
++	if (!sm8750_llcc_verify_gpu_slice(&plan, rb_attr1, rb_attr2, rb_attr3, rb_wrs_en, rb_wrs_cache)) {
++		printf("sm8750-pm: LLCC %s (SCID %u) sm8750-llcc-early=1: readback mismatch "
++		    "(ATTR1 %#x, ATTR2 %#x, ATTR3 %#x, WRS %#x/%#x); restoring\n",
++		    name, scid, rb_attr1, rb_attr2, rb_attr3, rb_wrs_en, rb_wrs_cache);
++		if (plan.write_wrs_cache) {
++			wrs_page[SM8750_LLCC_V6_WRS_CACHE_OFF / 4u] = or_wrs_cache;
++			__builtin_arm_dsb(DSB_SY);
++		}
++		if (plan.write_wrs_en) {
++			wrs_page[SM8750_LLCC_V6_WRS_EN_OFF / 4u] = or_wrs_en;
++			__builtin_arm_dsb(DSB_SY);
++		}
++		if (plan.write_attr3) {
++			trp[attr_base + 5u] = or_attr3;
++			__builtin_arm_dsb(DSB_SY);
++		}
++		if (plan.write_attr2) {
++			trp[attr_base + 4u] = or_attr2;
++			__builtin_arm_dsb(DSB_SY);
++		}
++		if (plan.write_attr1) {
++			trp[attr_base + 2u] = or_attr1;
++			__builtin_arm_dsb(DSB_SY);
++		}
++		return false;
++	}
++
++	const bool active = sm8750_llcc_early_activate_slice(scid, name);
++	printf("sm8750-pm: LLCC %s (SCID %u) sm8750-llcc-early=1: programmed and %s: "
++	    "ATTR1 %#x, ATTR2 %#x, ATTR3 %#x, WRS %#x/%#x (%u KiB, %u banks)\n",
++	    name, scid, active ? "active" : "activate failed",
++	    rb_attr1, rb_attr2, rb_attr3, rb_wrs_en, rb_wrs_cache, max_cap_kib, plan.banks);
++	return active;
++}
++
+ /*
+- * Pre-ADSP LLCC ISLAND1 (SCID 12) reservation at EARLY_BOOT (unless sm8750-llcc-early=0), before any
++ * Pre-ADSP LLCC ISLAND1 (SCID 12), GPU (SCID 9) and GPUHTW (SCID 11) setup at EARLY_BOOT (unless
++ * sm8750-llcc-early=0; sm8750-gpu-llcc=0 skips SCID 9/11 only without disabling ISLAND1), before any
+  * kext starts ADSP PAS, matching Linux CONFIG_QCOM_LLCC=y probe order (drivers/soc/qcom/llcc-qcom.c
+- * sm8750_data / _qcom_llcc_cfg_program_v6, arch/arm64/boot/dts/qcom/sm8750.dtsi): writes and ATTR0..3
+- * go through the broadcast OR view, num_banks comes from bank0 COMMON_STATUS0, and TRP_STATUS uses
+- * the broadcast AND view.
++ * sm8750_data / _qcom_llcc_cfg_program_v6, arch/arm64/boot/dts/qcom/sm8750.dtsi): writes and ATTR0..3/WRS
++ * go through the broadcast OR view, num_banks comes from bank0 COMMON_STATUS0, ISLAND1 TRP_STATUS uses
++ * the broadcast AND view, and GPU/GPUHTW active-check TRP_STATUS uses the broadcast OR view.
+  */
+ static void
+ sm8750_llcc_early_program(volatile uint32_t *trp)
+ {
++	PE_parse_boot_argn("sm8750-gpu-llcc", &sm8750_gpu_llcc, sizeof(sm8750_gpu_llcc));
++	const bool do_gpu = sm8750_llcc_early_gpu_enabled(sm8750_llcc_early, sm8750_gpu_llcc);
+ 	const volatile uint32_t *hw_page = (const volatile uint32_t *)io_map(
+ 	    SM8750_LLCC_BCAST_OR_PA + SM8750_LLCC_V6_HW_INFO_OFF, 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
+ 	const volatile uint32_t *stat_page = (const volatile uint32_t *)io_map(
+ 	    SM8750_LLCC_BCAST_AND_PA + (SM8750_LLCC_ISLAND1_STAT & ~0xfffu), 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
+ 	const volatile uint32_t *bank0_page = (const volatile uint32_t *)io_map(
+ 	    SM8750_LLCC_BANK0_PA + (SM8750_LLCC_V6_STATUS0_OFF & ~0xfffu), 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
++	volatile uint32_t *wrs_page = do_gpu ? (volatile uint32_t *)io_map(
++	    SM8750_LLCC_BCAST_OR_PA + SM8750_LLCC_V6_WRS_PAGE_OFF, 0x1000, VM_WIMG_IO,
++	    VM_PROT_READ | VM_PROT_WRITE, true) : NULL;
+ 	if (hw_page == NULL || stat_page == NULL || bank0_page == NULL) {
+ 		printf("sm8750-pm: LLCC ISLAND1 (SCID 12) sm8750-llcc-early=1: auxiliary windows failed to map; nothing written\n");
+ 		goto out_unmap;
+@@ -863,53 +1045,66 @@ sm8750_llcc_early_program(volatile uint32_t *trp)
+ 	    hw_info, status0, plan.banks, trp_stat, or_attr0, or_attr1, or_attr2, or_attr3);
+ 	if (plan.status == SM8750_LLCC_PLAN_ALREADY_RESERVED) {
+ 		printf("sm8750-pm: LLCC ISLAND1 (SCID 12) sm8750-llcc-early=1: already reserved; nothing written\n");
+-		goto out_unmap;
+-	}
+-	if (plan.status != SM8750_LLCC_PLAN_PROGRAM) {
++	} else if (plan.status != SM8750_LLCC_PLAN_PROGRAM) {
+ 		const char *why = plan.status == SM8750_LLCC_PLAN_ACTIVE ? "SCID 12 active" :
+ 		    plan.status == SM8750_LLCC_PLAN_BAD_BANKS ? "invalid bank count" : "LLCC v6 not accessible";
+ 		printf("sm8750-pm: LLCC ISLAND1 (SCID 12) sm8750-llcc-early=1: refused (%s); nothing written\n", why);
+-		goto out_unmap;
+-	}
+-	trp[attr_base + 0u] = plan.attr0_want;
+-	__builtin_arm_dsb(DSB_SY);
+-	trp[attr_base + 2u] = plan.attr1_want;
+-	__builtin_arm_dsb(DSB_SY);
+-	if (plan.write_attr2) {
+-		trp[attr_base + 4u] = plan.attr2_want;
+-		__builtin_arm_dsb(DSB_SY);
+-	}
+-	if (plan.write_attr3) {
+-		trp[attr_base + 5u] = plan.attr3_want;
++	} else {
++		trp[attr_base + 0u] = plan.attr0_want;
+ 		__builtin_arm_dsb(DSB_SY);
+-	}
+-	const uint32_t rb_or0 = trp[attr_base + 0u];
+-	const uint32_t rb_or1 = trp[attr_base + 2u];
+-	const uint32_t rb_or2 = trp[attr_base + 4u];
+-	const uint32_t rb_or3 = trp[attr_base + 5u];
+-	if (sm8750_llcc_verify_island1(&plan, rb_or0, rb_or1, rb_or2, rb_or3)) {
+-		sm8750_llcc_early_programmed = true;
+-		printf("sm8750-pm: LLCC ISLAND1 (SCID 12) sm8750-llcc-early=1: programmed and verified: "
+-		    "ATTR0 %#x, ATTR1 %#x, ATTR2 %#x, ATTR3 %#x\n",
+-		    rb_or0, rb_or1, rb_or2, rb_or3);
+-		goto out_unmap;
+-	}
+-	printf("sm8750-pm: LLCC ISLAND1 (SCID 12) sm8750-llcc-early=1: readback mismatch "
+-	    "(ATTR0 %#x, ATTR1 %#x, ATTR2 %#x, ATTR3 %#x); restoring\n",
+-	    rb_or0, rb_or1, rb_or2, rb_or3);
+-	if (plan.write_attr3) {
+-		trp[attr_base + 5u] = or_attr3;
++		trp[attr_base + 2u] = plan.attr1_want;
+ 		__builtin_arm_dsb(DSB_SY);
++		if (plan.write_attr2) {
++			trp[attr_base + 4u] = plan.attr2_want;
++			__builtin_arm_dsb(DSB_SY);
++		}
++		if (plan.write_attr3) {
++			trp[attr_base + 5u] = plan.attr3_want;
++			__builtin_arm_dsb(DSB_SY);
++		}
++		const uint32_t rb_or0 = trp[attr_base + 0u];
++		const uint32_t rb_or1 = trp[attr_base + 2u];
++		const uint32_t rb_or2 = trp[attr_base + 4u];
++		const uint32_t rb_or3 = trp[attr_base + 5u];
++		if (sm8750_llcc_verify_island1(&plan, rb_or0, rb_or1, rb_or2, rb_or3)) {
++			sm8750_llcc_early_programmed = true;
++			printf("sm8750-pm: LLCC ISLAND1 (SCID 12) sm8750-llcc-early=1: programmed and verified: "
++			    "ATTR0 %#x, ATTR1 %#x, ATTR2 %#x, ATTR3 %#x\n",
++			    rb_or0, rb_or1, rb_or2, rb_or3);
++		} else {
++			printf("sm8750-pm: LLCC ISLAND1 (SCID 12) sm8750-llcc-early=1: readback mismatch "
++			    "(ATTR0 %#x, ATTR1 %#x, ATTR2 %#x, ATTR3 %#x); restoring\n",
++			    rb_or0, rb_or1, rb_or2, rb_or3);
++			if (plan.write_attr3) {
++				trp[attr_base + 5u] = or_attr3;
++				__builtin_arm_dsb(DSB_SY);
++			}
++			if (plan.write_attr2) {
++				trp[attr_base + 4u] = or_attr2;
++				__builtin_arm_dsb(DSB_SY);
++			}
++			trp[attr_base + 2u] = or_attr1;
++			__builtin_arm_dsb(DSB_SY);
++			trp[attr_base + 0u] = or_attr0;
++			__builtin_arm_dsb(DSB_SY);
++		}
+ 	}
+-	if (plan.write_attr2) {
+-		trp[attr_base + 4u] = or_attr2;
+-		__builtin_arm_dsb(DSB_SY);
++	if (!do_gpu) {
++		printf("sm8750-pm: LLCC GPU/GPUHTW (SCID 9/11): skipped (sm8750-gpu-llcc=0); ISLAND1 unaffected\n");
++	} else if (wrs_page != NULL) {
++		const bool gpu_ok = sm8750_llcc_early_program_gpu_slice(trp, wrs_page, hw_info, status0,
++		    SM8750_LLCC_GPU_SCID, "GPU", SM8750_LLCC_GPU_CAP_KIB, true, true);
++		const bool htw_ok = sm8750_llcc_early_program_gpu_slice(trp, wrs_page, hw_info, status0,
++		    SM8750_LLCC_GPUHTW_SCID, "GPUHTW", SM8750_LLCC_GPUHTW_CAP_KIB, false, false);
++		sm8750_llcc_gpu_mask = (gpu_ok ? 1u : 0u) | (htw_ok ? 2u : 0u);
++		sm8750_llcc_gpu_ok = gpu_ok && htw_ok;
++	} else {
++		printf("sm8750-pm: LLCC GPU/GPUHTW (SCID 9/11): WRS window failed to map; nothing written\n");
+ 	}
+-	trp[attr_base + 2u] = or_attr1;
+-	__builtin_arm_dsb(DSB_SY);
+-	trp[attr_base + 0u] = or_attr0;
+-	__builtin_arm_dsb(DSB_SY);
+ out_unmap:
++	if (wrs_page != NULL) {
++		ml_io_unmap((vm_offset_t)(uintptr_t)wrs_page, 0x1000);
++	}
+ 	if (bank0_page != NULL) {
+ 		ml_io_unmap((vm_offset_t)(uintptr_t)bank0_page, 0x1000);
+ 	}
+@@ -1427,9 +1622,7 @@ sm8750_cpuidle_init(void)
+ 		return;
+ 	}
+ 	sm8750_pm_probe();
+-	if (probe != 0 || level >= 3) {
+-		(void)sm8750_llcc_island_ok();
+-	}
++	(void)sm8750_llcc_island_ok();
+ 	sm8750_llcc_live_init();   /* k27 0064 */
+ 	if (level == 0) {
+ 		return;
+@@ -3088,6 +3281,10 @@ sm8750_sleep_format(char *buf, size_t len)
+ 		if (sm8750_llcc_early_programmed && n < len) {
+ 			sm8750_append_fmt(&n, len, snprintf(buf + n, len - n, " [early]"));
+ 		}
++		if (sm8750_llcc_gpu_mask != 0u && n < len) {
++			sm8750_append_fmt(&n, len, snprintf(buf + n, len - n, " [gpu-llcc=%s]",
++			    sm8750_llcc_gpu_ok ? "9+11" : sm8750_llcc_gpu_mask == 1u ? "9" : "11"));
++		}
+ 	}
+ 	if (n < len) {
+ 		sm8750_append_fmt(&n, len, snprintf(buf + n, len - n, "; rpmh "));
+diff --git a/osfmk/arm64/sm8750_pm_blockers.h b/osfmk/arm64/sm8750_pm_blockers.h
+index 1aa5458..056c0ee 100644
+--- a/osfmk/arm64/sm8750_pm_blockers.h
++++ b/osfmk/arm64/sm8750_pm_blockers.h
+@@ -375,4 +375,133 @@ sm8750_llcc_verify_island1(const struct sm8750_llcc_plan *plan, uint32_t or_attr
+ 	return true;
+ }
+ 
++/* ---- 3. LLCC GPU (SCID 9) and GPUHTW (SCID 11) pre-ADSP configuration plan (Linux llcc-qcom.c) ---- */
++
++#define SM8750_LLCC_V6_WRS_PAGE_OFF    0x42000u    /* page containing WRS_EN / WRS_CACHEABLE_EN */
++#define SM8750_LLCC_V6_WRS_EN_OFF      0x80u       /* 0x42080: write_scid_en bitmask */
++#define SM8750_LLCC_V6_WRS_CACHE_OFF   0x88u       /* 0x42088: write_scid_cacheable_en bitmask */
++#define SM8750_LLCC_GPU_SCID           9u          /* sm8750_data LLCC_GPU (5.5 MiB) */
++#define SM8750_LLCC_GPU_CAP_KIB        5632u
++#define SM8750_LLCC_GPUHTW_SCID        11u         /* sm8750_data LLCC_GPUHTW (512 KiB) */
++#define SM8750_LLCC_GPUHTW_CAP_KIB     512u
++#define SM8750_LLCC_GPU_BONUS          0xFFFFFFFFu
++#define SM8750_LLCC_GPU_ATTR2          ((1u << 8) | (1u << 12)) /* fixed_size=1, priority=1 */
++#define SM8750_LLCC_ACT_TRIG           (1u << 0)
++#define SM8750_LLCC_OPCODE_ACTIVATE    (1u << 1)
++#define SM8750_LLCC_STATUS_ACTIVE      (1u << 0)
++#define SM8750_LLCC_STATUS_DEACTIVE    (1u << 1)
++#define SM8750_LLCC_STATUS_ACT_DONE    (1u << 4)
++#define SM8750_LLCC_ACT_CLEAR          (1u << 0)
++/* Linux drivers/soc/qcom/llcc-qcom.c LLCC_STATUS_READ_DELAY (100 us) */
++#define SM8750_LLCC_ACT_POLL_US        100u
++
++struct sm8750_llcc_gpu_plan {
++	enum sm8750_llcc_plan_status status;
++	uint32_t banks;
++	uint32_t scid;
++	uint32_t attr1_want;
++	uint32_t attr2_want;
++	uint32_t attr3_want;
++	uint32_t wrs_en_want;
++	uint32_t wrs_cache_want;
++	bool     write_attr1;
++	bool     write_attr2;
++	bool     write_attr3;
++	bool     write_wrs_en;
++	bool     write_wrs_cache;
++};
++
++static inline bool
++sm8750_llcc_early_gpu_enabled(uint32_t llcc_early, uint32_t gpu_llcc)
++{
++	return llcc_early == 1u && gpu_llcc != 0u;
++}
++
++static inline uint32_t
++sm8750_llcc_slice_attr3(uint32_t max_cap_kib, uint32_t banks)
++{
++	/* llcc-qcom.c: MAX_CAP_TO_BYTES(max_cap) / num_banks >> CACHE_LINE_SIZE_SHIFT (6). */
++	return banks != 0u ? (uint32_t)(((uint64_t)max_cap_kib * 1024ULL / banks) >> 6) : 0u;
++}
++
++static inline struct sm8750_llcc_gpu_plan
++sm8750_llcc_plan_gpu_slice(uint32_t scid, uint32_t max_cap_kib, bool wrs_en, bool wrs_cache,
++    uint32_t hw_info, uint32_t status0, uint32_t trp_status, uint32_t or_attr0, uint32_t or_attr1,
++    uint32_t or_attr2, uint32_t or_attr3, uint32_t or_wrs_en, uint32_t or_wrs_cache)
++{
++	const uint32_t mask = scid < 32u ? (1u << scid) : 0u;
++	struct sm8750_llcc_gpu_plan plan = {
++		.status = SM8750_LLCC_PLAN_BAD_HW,
++		.banks = (status0 >> 28) & 0xfu,
++		.scid = scid,
++		.attr1_want = or_attr1,
++		.attr2_want = or_attr2,
++		.attr3_want = or_attr3,
++		.wrs_en_want = or_wrs_en,
++		.wrs_cache_want = or_wrs_cache,
++		.write_attr1 = or_attr1 == 0u,
++		.write_attr2 = or_attr2 == 0u,
++		.write_attr3 = or_attr3 == 0u,
++		.write_wrs_en = wrs_en && ((or_wrs_en & mask) == 0u),
++		.write_wrs_cache = wrs_cache && ((or_wrs_cache & mask) == 0u),
++	};
++	if (scid >= 32u || max_cap_kib == 0u || hw_info == 0xffffffffu || hw_info < SM8750_LLCC_V6_MIN_VER ||
++	    status0 == 0xffffffffu || (or_attr0 == 0xffffffffu && or_attr2 == 0xffffffffu && or_attr3 == 0xffffffffu)) {
++		plan.status = SM8750_LLCC_PLAN_BAD_HW;
++		return plan;
++	}
++	if (!plan.write_attr1 && !plan.write_attr2 && !plan.write_attr3 &&
++	    !plan.write_wrs_en && !plan.write_wrs_cache) {
++		plan.status = SM8750_LLCC_PLAN_ALREADY_RESERVED;
++		return plan;
++	}
++	if ((trp_status & SM8750_LLCC_STATUS_ACTIVE) != 0u) {
++		plan.status = SM8750_LLCC_PLAN_ACTIVE;
++		return plan;
++	}
++	if (plan.write_attr3) {
++		if (plan.banks == 0u || plan.banks > 15u) {
++			plan.status = SM8750_LLCC_PLAN_BAD_BANKS;
++			return plan;
++		}
++		plan.attr3_want = sm8750_llcc_slice_attr3(max_cap_kib, plan.banks);
++	}
++	if (plan.write_attr1) {
++		plan.attr1_want = SM8750_LLCC_GPU_BONUS;
++	}
++	if (plan.write_attr2) {
++		plan.attr2_want = SM8750_LLCC_GPU_ATTR2;
++	}
++	if (plan.write_wrs_en) {
++		plan.wrs_en_want = or_wrs_en | mask;
++	}
++	if (plan.write_wrs_cache) {
++		plan.wrs_cache_want = or_wrs_cache | mask;
++	}
++	plan.status = SM8750_LLCC_PLAN_PROGRAM;
++	return plan;
++}
++
++static inline bool
++sm8750_llcc_verify_gpu_slice(const struct sm8750_llcc_gpu_plan *plan, uint32_t rb_attr1,
++    uint32_t rb_attr2, uint32_t rb_attr3, uint32_t rb_wrs_en, uint32_t rb_wrs_cache)
++{
++	if (plan->write_attr1 && rb_attr1 != plan->attr1_want) {
++		return false;
++	}
++	if (plan->write_attr2 && rb_attr2 != plan->attr2_want) {
++		return false;
++	}
++	if (plan->write_attr3 && rb_attr3 != plan->attr3_want) {
++		return false;
++	}
++	if (plan->write_wrs_en && rb_wrs_en != plan->wrs_en_want) {
++		return false;
++	}
++	if (plan->write_wrs_cache && rb_wrs_cache != plan->wrs_cache_want) {
++		return false;
++	}
++	return true;
++}
++
+ #endif /* SM8750_PM_BLOCKERS_H */

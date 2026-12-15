@@ -365,6 +365,19 @@ Sm8750LlccStatus Sm8750LlccEnableGpu(const Sm8750LlccIo *,Sm8750Llcc *llcc)
     llcc->active=1ull<<9|1ull<<11;
     return Sm8750LlccOk;
 }
+Sm8750LlccStatus Sm8750LlccDisableGpu(const Sm8750LlccIo *,Sm8750Llcc *llcc)
+{
+    if(llcc)llcc->active=0;
+    return Sm8750LlccOk;
+}
+Sm8750LlccStatus Sm8750LlccEnableGpuPreprogrammed(const Sm8750LlccIo *io,Sm8750Llcc *llcc)
+{
+    return Sm8750LlccEnableGpu(io,llcc);
+}
+Sm8750LlccStatus Sm8750LlccResumeGpuPreprogrammed(const Sm8750LlccIo *io,Sm8750Llcc *llcc)
+{
+    return Sm8750LlccEnableGpu(io,llcc);
+}
 int Sm8750LlccGpuScid(const Sm8750Llcc *llcc) {return llcc->active&(1ull<<9)?9:-1;}
 }
 

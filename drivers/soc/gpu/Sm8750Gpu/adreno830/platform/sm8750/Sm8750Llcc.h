@@ -85,6 +85,7 @@ typedef enum {
     Sm8750LlccReadback,         /* a written attribute did not read back: the slice is abandoned */
     Sm8750LlccTimeout,          /* ACT_COMPLETE did not rise, or the opposite state bit did not clear, in 100 us */
     Sm8750LlccNotProbed,        /* Sm8750LlccProbe has not succeeded */
+    Sm8750LlccNotConfigured,    /* preprogrammed-only check found a required attribute or WRS bit unset */
 } Sm8750LlccStatus;
 
 /* One slice's static configuration (struct llcc_slice_config, the members sm8750_data uses for 9 and 11). */
@@ -154,6 +155,10 @@ Sm8750LlccStatus Sm8750LlccProbe(const Sm8750LlccIo *io, Sm8750Llcc *llcc);
  * is written and must read back exactly. A mismatch or failed access abandons the slice (its later activation is
  * refused). The WRS bits are read-modify-write, other slices' bits untouched; the ALGO registers are never written. */
 Sm8750LlccStatus Sm8750LlccConfigure(const Sm8750LlccIo *io, Sm8750Llcc *llcc, const Sm8750LlccSliceConfig *config);
+/* Read-only variant for post-ADSP callers: checks that every required non-zero attribute and WRS bit was already
+ * programmed at early boot; never writes TRP_ATTR* or WRS*. Returns Sm8750LlccNotConfigured if any required field is 0. */
+Sm8750LlccStatus Sm8750LlccConfigurePreprogrammed(const Sm8750LlccIo *io, Sm8750Llcc *llcc,
+                                                  const Sm8750LlccSliceConfig *config);
 
 /* Step 2 (llcc_update_act_ctrl): ACT_CTRL = opcode | TRIG, then opcode; ACT_COMPLETE on broadcast AND within 100 us;
  * the opposite state bit (DEACTIVE for activation, ACTIVE for deactivation) clear on broadcast OR within 100 us;
@@ -167,6 +172,13 @@ Sm8750LlccStatus Sm8750LlccDeactivate(const Sm8750LlccIo *io, Sm8750Llcc *llcc, 
  * first failure, with the other slice still attempted. Calling it again (every GX power-up) re-activates only what
  * is not active. Never a reason to fail a stage. */
 Sm8750LlccStatus Sm8750LlccEnableGpu(const Sm8750LlccIo *io, Sm8750Llcc *llcc);
+/* Post-ADSP safe variant of Sm8750LlccEnableGpu: verifies pre-programmed slice 9 and 11 attributes read-only (never
+ * writing TRP_ATTR* or WRS*) and activates only when not already active on every bank. */
+Sm8750LlccStatus Sm8750LlccEnableGpuPreprogrammed(const Sm8750LlccIo *io, Sm8750Llcc *llcc);
+/* Post-slumber / post-s2idle resume variant: discards cached configured/active state for slices 9 and 11, re-verifies
+ * LLCC hw-info/banks and pre-programmed attributes read-only (zero TRP_ATTR or WRS writes), checks hardware TRP_STATUS,
+ * and reactivates via ACT_CTRL only if deactivated; fails closed on any loss or timeout. */
+Sm8750LlccStatus Sm8750LlccResumeGpuPreprogrammed(const Sm8750LlccIo *io, Sm8750Llcc *llcc);
 /* The slumber counterpart (KGSL adreno_llcc_slice_deactivate on GPU power-off): deactivate 9 and 11 if active. */
 Sm8750LlccStatus Sm8750LlccDisableGpu(const Sm8750LlccIo *io, Sm8750Llcc *llcc);
 

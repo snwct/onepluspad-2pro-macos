@@ -149,6 +149,8 @@ struct Adreno830Device {
     Sm8750LlccIo llcc_io;
     Sm8750Llcc llcc;
     uint32_t llcc_scid;
+    uint32_t llcc_logged_scid;
+    bool llcc_programmed_gbif;
     A830Zap zap;
     /* S8 */
     A830Irq irq;
@@ -1798,15 +1800,26 @@ IOReturn bindCp(Adreno830Device *d,Adreno830Failure *f)
 IOReturn cpStartOnce(Adreno830Device *d,Adreno830Failure *f)
 {
     const Adreno830Board *b=d->board;
+    if(d->llcc_programmed_gbif && !d->llcc_scid) {
+        /* Fail closed: LLCC could not be re-verified/reactivated after slumber/s2idle, clear GBIF SCACHE routing. */
+        writeDword(A8XX_GBIF_SCACHE_CNTL1,0);
+        writeDword(A8XX_GBIF_SCACHE_CNTL0,0);
+        dwordBarrier(nullptr);
+        d->llcc_programmed_gbif=false;
+    }
     A830HwInitConfig config=A830HwInitDefaults();
     config.ubwc_mode=b->ubwc_mode;config.highest_bank_bit=b->highest_bank_bit;config.min_access_length=b->min_access_length;
     config.gmem_base=A830_GMEM_BASE;config.uche_trap_base=A830_UCHE_TRAP_ADDR;config.llcc_scid=d->llcc_scid;
     IOReturn r=d->cp.hwInit(config);
     if(config.llcc_scid) {
+        if(r==kIOReturnSuccess)d->llcc_programmed_gbif=true;
 #ifndef ADRENO830_HOST_TEST
-        const auto &readback=d->cp.record();
-        IOLog("A830 LLCC GBIF CNTL1=%08x CNTL0=%08x valid=%u hw_init=%x\n",
-              readback.scache_cntl1,readback.scache_cntl0,readback.scache_valid,unsigned(r));
+        if(r!=kIOReturnSuccess || d->llcc_logged_scid!=config.llcc_scid) {
+            const auto &readback=d->cp.record();
+            IOLog("A830 LLCC GBIF CNTL1=%08x CNTL0=%08x valid=%u hw_init=%x\n",
+                  readback.scache_cntl1,readback.scache_cntl0,readback.scache_valid,unsigned(r));
+            if(r==kIOReturnSuccess)d->llcc_logged_scid=config.llcc_scid;
+        }
 #endif
     }
     if(r!=kIOReturnSuccess)return cpFailure(f,r);
@@ -1823,15 +1836,30 @@ IOReturn cpStartOnce(Adreno830Device *d,Adreno830Failure *f)
 IOReturn stageCp(Adreno830Device *d,Adreno830Failure *f)
 {
     const Adreno830Board *b=d->board;
-    /* M11: the LLCC slices 9 (GPU) and 11 (GPUHTW), pagani-gpu-llcc=1 only; any failure leaves LLCC off (4.15). */
+    /* M11: the LLCC slices 9 (GPU) and 11 (GPUHTW), sm8750-gpu-llcc=1 only; any failure leaves LLCC off (4.15).
+     * On macOS (post-ADSP), never write TRP_ATTR* or WRS* here: verify the slices configured at EARLY_BOOT read-only. */
     d->llcc_scid=0;
+    d->llcc_logged_scid=0;
+    d->llcc_programmed_gbif=false;
     if(b->knobs.llcc && mapped(A830WinLlcc0) && mapped(A830WinLlccOr) && mapped(A830WinLlccAnd)) {
         adreno830_status_step(A830S6StepLlcc);
         d->llcc_io={nullptr,llccRead,llccWrite,llccDelay};
-        if(Sm8750LlccProbe(&d->llcc_io,&d->llcc)==Sm8750LlccOk && Sm8750LlccEnableGpu(&d->llcc_io,&d->llcc)==Sm8750LlccOk) {
+        Sm8750LlccStatus ls=Sm8750LlccProbe(&d->llcc_io,&d->llcc);
+        if(ls==Sm8750LlccOk) {
+#ifdef ADRENO830_MACOS
+            ls=Sm8750LlccEnableGpuPreprogrammed(&d->llcc_io,&d->llcc);
+#else
+            ls=Sm8750LlccEnableGpu(&d->llcc_io,&d->llcc);
+#endif
+        }
+        if(ls==Sm8750LlccOk) {
             const int scid=Sm8750LlccGpuScid(&d->llcc);
             d->llcc_scid=scid>0?uint32_t(scid):0;
         }
+#ifndef ADRENO830_HOST_TEST
+        IOLog("Sm8750Gpu: gpu llcc: status=%d scid=%u active=%#llx kept=%#llx writes=%u\n",
+              int(ls),d->llcc_scid,(unsigned long long)d->llcc.active,(unsigned long long)d->llcc.kept,d->llcc.writes);
+#endif
     }
     IOReturn r=bindCp(d,f);
     if(r!=kIOReturnSuccess)return r;
@@ -2302,6 +2330,44 @@ bool opCxLostFound(void *)
     if(gCxWakeArmed) {gCxWake.tcmRet=tcm;gCxWake.coldFound=lost;gCxWakeArmed=false;}
     return lost;
 }
+void disableGpuLlcc(Adreno830Device *d)
+{
+    if(!d->board || !d->board->knobs.llcc || !d->llcc.probed)return;
+    if(!mapped(A830WinLlcc0) || !mapped(A830WinLlccOr) || !mapped(A830WinLlccAnd))return;
+    if(d->llcc.active) {
+        const Sm8750LlccStatus ls=Sm8750LlccDisableGpu(&d->llcc_io,&d->llcc);
+#ifndef ADRENO830_HOST_TEST
+        if(ls!=Sm8750LlccOk)
+            IOLog("Sm8750Gpu: gpu llcc: deactivate on power-off status=%d active=%#llx\n",
+                  int(ls),(unsigned long long)d->llcc.active);
+#else
+        (void)ls;
+#endif
+    }
+    d->llcc_scid=0;
+}
+void resumeGpuLlcc(Adreno830Device *d)
+{
+    d->llcc_scid=0;
+    if(!d->board || !d->board->knobs.llcc || !d->llcc.probed)return;
+    if(!mapped(A830WinLlcc0) || !mapped(A830WinLlccOr) || !mapped(A830WinLlccAnd))return;
+#ifdef ADRENO830_MACOS
+    const Sm8750LlccStatus ls=Sm8750LlccResumeGpuPreprogrammed(&d->llcc_io,&d->llcc);
+#else
+    const Sm8750LlccStatus ls=Sm8750LlccEnableGpu(&d->llcc_io,&d->llcc);
+#endif
+    if(ls==Sm8750LlccOk) {
+        const int scid=Sm8750LlccGpuScid(&d->llcc);
+        d->llcc_scid=scid>0?uint32_t(scid):0;
+    }
+#ifndef ADRENO830_HOST_TEST
+    if(ls!=Sm8750LlccOk || d->llcc_logged_scid!=d->llcc_scid) {
+        IOLog("Sm8750Gpu: gpu llcc resume: status=%d scid=%u active=%#llx writes=%u\n",
+              int(ls),d->llcc_scid,(unsigned long long)d->llcc.active,d->llcc.writes);
+        if(ls!=Sm8750LlccOk)d->llcc_logged_scid=0;
+    }
+#endif
+}
 IOReturn opCxPowerOff(void *,uint32_t *warnings)
 {
     TraceScope scope("cxPowerOff");
@@ -2309,6 +2375,7 @@ IOReturn opCxPowerOff(void *,uint32_t *warnings)
     g830.power={};
     const Sm8750GpuPowerStatus status=Sm8750GpuPowerOff(&g830.power_io,&g830.power);
     (void)Sm8750GpuPowerReadGdsc(&g830.power_io,gGdscAfterPowerOff);
+    disableGpuLlcc(&g830);
     if(warnings)*warnings=g830.power.warnings;
     return scope.end(status==Sm8750GpuPowerOk?kIOReturnSuccess:kIOReturnIOError);
 }
@@ -2475,6 +2542,7 @@ IOReturn opCpStart(void *,uint32_t fence,uint16_t *step)
      * the last issued one, as before). */
     g830.fence.queueSkip(fence);
     g830.ring.recover(&last,&fence);
+    resumeGpuLlcc(&g830);
     IOReturn r=cpStartOnce(&g830,&f);
     if(r!=kIOReturnSuccess) {
         if(step)*step=f.step;

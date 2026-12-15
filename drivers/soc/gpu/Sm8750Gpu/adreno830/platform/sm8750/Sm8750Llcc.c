@@ -88,7 +88,7 @@ Sm8750LlccStatus Sm8750LlccProbe(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
         return failed(llcc, Sm8750LlccIoError, Sm8750LlccStepVersion, 0, Sm8750LlccBroadcastOr, Sm8750LlccCommonHwInfo,
                       value, Sm8750LlccVersion6);
     llcc->version = value;
-    if (value < (uint32_t)Sm8750LlccVersion6)
+    if (value == 0xffffffffu || value < (uint32_t)Sm8750LlccVersion6)
         return failed(llcc, Sm8750LlccUnsupported, Sm8750LlccStepVersion, 0, Sm8750LlccBroadcastOr,
                       Sm8750LlccCommonHwInfo, value, Sm8750LlccVersion6);
     if (rd(io, llcc, Sm8750LlccChannel0, Sm8750LlccCommonStatus0, &value))
@@ -96,7 +96,7 @@ Sm8750LlccStatus Sm8750LlccProbe(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
                       4);
     llcc->status0 = value;
     llcc->banks = value >> 28;     /* LLCC_LB_CNT_MASK GENMASK(31, 28) */
-    if (!llcc->banks)
+    if (value == 0xffffffffu || !llcc->banks)
         return failed(llcc, Sm8750LlccUnsupported, Sm8750LlccStepBanks, 0, Sm8750LlccChannel0, Sm8750LlccCommonStatus0,
                       value, 4);
     /* Read-only survey (ARCHITECTURE 4.15 "risk"): what firmware left active. A failed read is only recorded. */
@@ -113,19 +113,23 @@ Sm8750LlccStatus Sm8750LlccProbe(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
 }
 
 /* One attribute register: kept when firmware set it, written (and read back exactly) when it is zero and should not
- * be; *kept is set for a kept non-zero value. */
+ * be (unless preprogrammed_only is set, which fails closed with zero writes); *kept is set for a kept non-zero value. */
 static Sm8750LlccStatus attribute(const Sm8750LlccIo *io, Sm8750Llcc *llcc, uint32_t slice, uint32_t offset,
-                                  uint32_t want, int *kept)
+                                  uint32_t want, int *kept, int preprogrammed_only)
 {
     uint32_t value;
     if (rd(io, llcc, Sm8750LlccBroadcastOr, offset, &value))
         return failed(llcc, Sm8750LlccIoError, Sm8750LlccStepAttributes, slice, Sm8750LlccBroadcastOr, offset, value, want);
+    if (preprogrammed_only && want != 0xffffffffu && value == 0xffffffffu)
+        return failed(llcc, Sm8750LlccUnsupported, Sm8750LlccStepAttributes, slice, Sm8750LlccBroadcastOr, offset, value, want);
     if (value) {
         *kept = 1;
         return Sm8750LlccOk;
     }
     if (!want)
         return Sm8750LlccOk;
+    if (preprogrammed_only)
+        return failed(llcc, Sm8750LlccNotConfigured, Sm8750LlccStepAttributes, slice, Sm8750LlccBroadcastOr, offset, value, want);
     if (wr(io, llcc, Sm8750LlccBroadcastOr, offset, want))
         return failed(llcc, Sm8750LlccIoError, Sm8750LlccStepAttributes, slice, Sm8750LlccBroadcastOr, offset, 0, want);
     if (rd(io, llcc, Sm8750LlccBroadcastOr, offset, &value))
@@ -136,7 +140,8 @@ static Sm8750LlccStatus attribute(const Sm8750LlccIo *io, Sm8750Llcc *llcc, uint
 }
 
 /* regmap_update_bits(WRS*_EN + slice / 32 * 4, BIT(slice % 32), BIT(slice % 32)): the other slices' bits stay. */
-static Sm8750LlccStatus write_scid_bit(const Sm8750LlccIo *io, Sm8750Llcc *llcc, uint32_t slice, uint32_t base)
+static Sm8750LlccStatus write_scid_bit(const Sm8750LlccIo *io, Sm8750Llcc *llcc, uint32_t slice, uint32_t base,
+                                       int preprogrammed_only)
 {
     const uint32_t offset = base + slice / 32 * 4, mask = 1u << (slice % 32);
     uint32_t value;
@@ -144,6 +149,8 @@ static Sm8750LlccStatus write_scid_bit(const Sm8750LlccIo *io, Sm8750Llcc *llcc,
         return failed(llcc, Sm8750LlccIoError, Sm8750LlccStepWriteScid, slice, Sm8750LlccBroadcastOr, offset, value, mask);
     if (value & mask)
         return Sm8750LlccOk;
+    if (preprogrammed_only)
+        return failed(llcc, Sm8750LlccNotConfigured, Sm8750LlccStepWriteScid, slice, Sm8750LlccBroadcastOr, offset, value, mask);
     const uint32_t want = value | mask;
     if (wr(io, llcc, Sm8750LlccBroadcastOr, offset, want))
         return failed(llcc, Sm8750LlccIoError, Sm8750LlccStepWriteScid, slice, Sm8750LlccBroadcastOr, offset, 0, want);
@@ -154,7 +161,8 @@ static Sm8750LlccStatus write_scid_bit(const Sm8750LlccIo *io, Sm8750Llcc *llcc,
     return Sm8750LlccOk;
 }
 
-Sm8750LlccStatus Sm8750LlccConfigure(const Sm8750LlccIo *io, Sm8750Llcc *llcc, const Sm8750LlccSliceConfig *config)
+static Sm8750LlccStatus configure_slice(const Sm8750LlccIo *io, Sm8750Llcc *llcc, const Sm8750LlccSliceConfig *config,
+                                        int preprogrammed_only)
 {
     if (!llcc || !config || config->slice > Sm8750LlccMaxSlice || !io_valid(io))
         return llcc ? failed(llcc, Sm8750LlccArgument, Sm8750LlccStepAttributes, config ? config->slice : 0, 0, 0, 0, 0)
@@ -177,11 +185,11 @@ Sm8750LlccStatus Sm8750LlccConfigure(const Sm8750LlccIo *io, Sm8750Llcc *llcc, c
     int kept = 0;
     Sm8750LlccStatus status = Sm8750LlccOk;
     for (unsigned i = 0; i < 4 && status == Sm8750LlccOk; i++)
-        status = attribute(io, llcc, s, attrs[i].offset, attrs[i].want, &kept);
+        status = attribute(io, llcc, s, attrs[i].offset, attrs[i].want, &kept, preprogrammed_only);
     if (status == Sm8750LlccOk && config->write_scid_en)
-        status = write_scid_bit(io, llcc, s, Sm8750LlccWrsEn);
+        status = write_scid_bit(io, llcc, s, Sm8750LlccWrsEn, preprogrammed_only);
     if (status == Sm8750LlccOk && config->write_scid_cacheable_en)
-        status = write_scid_bit(io, llcc, s, Sm8750LlccWrsCacheableEn);
+        status = write_scid_bit(io, llcc, s, Sm8750LlccWrsCacheableEn, preprogrammed_only);
     if (status != Sm8750LlccOk) {
         llcc->abandoned |= bit(s);
         return status;
@@ -190,6 +198,17 @@ Sm8750LlccStatus Sm8750LlccConfigure(const Sm8750LlccIo *io, Sm8750Llcc *llcc, c
         llcc->kept |= bit(s);
     llcc->configured |= bit(s);
     return Sm8750LlccOk;
+}
+
+Sm8750LlccStatus Sm8750LlccConfigure(const Sm8750LlccIo *io, Sm8750Llcc *llcc, const Sm8750LlccSliceConfig *config)
+{
+    return configure_slice(io, llcc, config, 0);
+}
+
+Sm8750LlccStatus Sm8750LlccConfigurePreprogrammed(const Sm8750LlccIo *io, Sm8750Llcc *llcc,
+                                                  const Sm8750LlccSliceConfig *config)
+{
+    return configure_slice(io, llcc, config, 1);
 }
 
 /* Poll one TRP_STATUS view every microsecond for at most 100 us (regmap_read_poll_timeout(..., 0, 100)) until
@@ -273,10 +292,19 @@ Sm8750LlccStatus Sm8750LlccDeactivate(const Sm8750LlccIo *io, Sm8750Llcc *llcc, 
         return Sm8750LlccOk;
     /* Taken out of the active set first: a slice whose deactivation timed out is not trusted as active either. */
     llcc->active &= ~bit(slice);
+    /* Already deactivated on every bank (e.g. after s2idle collapse): nothing to trigger. */
+    const uint32_t status = slice * Sm8750LlccActCtrlStride + Sm8750LlccStatusOffset;
+    uint32_t all, any;
+    if (rd(io, llcc, Sm8750LlccBroadcastAnd, status, &all))
+        return failed(llcc, Sm8750LlccIoError, Sm8750LlccStepState, slice, Sm8750LlccBroadcastAnd, status, all, 0);
+    if (rd(io, llcc, Sm8750LlccBroadcastOr, status, &any))
+        return failed(llcc, Sm8750LlccIoError, Sm8750LlccStepState, slice, Sm8750LlccBroadcastOr, status, any, 0);
+    if ((all & Sm8750LlccStatusDeactive) && !(any & Sm8750LlccStatusActive))
+        return Sm8750LlccOk;
     return act_ctrl(io, llcc, slice, Sm8750LlccOpcodeDeactivate, Sm8750LlccStatusActive);
 }
 
-Sm8750LlccStatus Sm8750LlccEnableGpu(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
+static Sm8750LlccStatus enable_gpu(const Sm8750LlccIo *io, Sm8750Llcc *llcc, int preprogrammed_only)
 {
     if (!llcc || !io_valid(io))
         return Sm8750LlccArgument;
@@ -288,13 +316,48 @@ Sm8750LlccStatus Sm8750LlccEnableGpu(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
     }
     for (unsigned i = 0; i < sizeof(gpu_slices) / sizeof(gpu_slices[0]); i++) {
         const Sm8750LlccSliceConfig *config = &gpu_slices[i];
-        Sm8750LlccStatus status = Sm8750LlccConfigure(io, llcc, config);
+        Sm8750LlccStatus status = configure_slice(io, llcc, config, preprogrammed_only);
         if (status == Sm8750LlccOk)
             status = Sm8750LlccActivate(io, llcc, config->slice);
         if (status != Sm8750LlccOk && first == Sm8750LlccOk)
             first = status;
     }
     return first;
+}
+
+Sm8750LlccStatus Sm8750LlccEnableGpu(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
+{
+    return enable_gpu(io, llcc, 0);
+}
+
+Sm8750LlccStatus Sm8750LlccEnableGpuPreprogrammed(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
+{
+    return enable_gpu(io, llcc, 1);
+}
+
+Sm8750LlccStatus Sm8750LlccResumeGpuPreprogrammed(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
+{
+    if (!llcc || !io_valid(io))
+        return Sm8750LlccArgument;
+    if (!llcc->probed)
+        return failed(llcc, Sm8750LlccNotProbed, Sm8750LlccStepVersion, 0, 0, 0, 0, 0);
+    const uint64_t gpu_mask = bit(Sm8750LlccSliceGpu) | bit(Sm8750LlccSliceGpuHtw);
+    llcc->configured &= ~gpu_mask;
+    llcc->active &= ~gpu_mask;
+    uint32_t value = 0;
+    if (rd(io, llcc, Sm8750LlccBroadcastOr, Sm8750LlccCommonHwInfo, &value))
+        return failed(llcc, Sm8750LlccIoError, Sm8750LlccStepVersion, 0, Sm8750LlccBroadcastOr,
+                      Sm8750LlccCommonHwInfo, value, Sm8750LlccVersion6);
+    if (value == 0xffffffffu || value < (uint32_t)Sm8750LlccVersion6)
+        return failed(llcc, Sm8750LlccUnsupported, Sm8750LlccStepVersion, 0, Sm8750LlccBroadcastOr,
+                      Sm8750LlccCommonHwInfo, value, Sm8750LlccVersion6);
+    if (rd(io, llcc, Sm8750LlccChannel0, Sm8750LlccCommonStatus0, &value))
+        return failed(llcc, Sm8750LlccIoError, Sm8750LlccStepBanks, 0, Sm8750LlccChannel0,
+                      Sm8750LlccCommonStatus0, value, 4);
+    if (value == 0xffffffffu || !(value >> 28))
+        return failed(llcc, Sm8750LlccUnsupported, Sm8750LlccStepBanks, 0, Sm8750LlccChannel0,
+                      Sm8750LlccCommonStatus0, value, 4);
+    return enable_gpu(io, llcc, 1);
 }
 
 Sm8750LlccStatus Sm8750LlccDisableGpu(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
