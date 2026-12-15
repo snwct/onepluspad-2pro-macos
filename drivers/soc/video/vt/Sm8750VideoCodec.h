@@ -49,6 +49,11 @@ struct Config {
     default:            return false;
     }
   }
+  // Session reuse (dcan) also requires identical output color range/pixel format
+  // when container colr nclx overrides an unspecified bitstream color range.
+  bool sameFormat(const Config &c) const {
+    return same(c) && pixelFormat() == c.pixelFormat() && s.color == c.s.color;
+  }
   uint32_t parameterBytes() const {
     switch (kind) {
     case CodecId::Avc:  return avc.parameterBytes();
@@ -95,7 +100,11 @@ struct Config {
     const CodecCaps *c = caps::findById(kind);
     return c ? c->fourcc : 0u;
   }
-  uint32_t pixelFormat() const { return depth == 10 ? 0x78343230u : 0x34323076u; } // x420 / 420v
+  bool fullRange() const { return (s.color & (1u << 25)) != 0; }
+  uint32_t pixelFormat() const {
+    return depth == 10 ? (fullRange() ? 0x78663230u : 0x78343230u)
+                       : (fullRange() ? 0x34323066u : 0x34323076u); // xf20 / x420 / 420f / 420v
+  }
 };
 
 inline bool nativeAdmitted(const Config &c) {

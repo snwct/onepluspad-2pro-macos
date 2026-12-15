@@ -221,10 +221,12 @@ inline bool vui(Bits &b, Sps &s) {
   if (b.read(1)) { const uint32_t aspect = b.read(8); if (aspect == 255) { if (!b.read(16) || !b.read(16)) return false; } else if (aspect > 16) return false; }
   if (b.read(1)) b.read(1);
   if (b.read(1)) {
-    const uint32_t format = b.read(3); if (format > 5 || b.read(1)) return false; // video-range output
+    const uint32_t format = b.read(3); if (format > 5) return false;
+    const bool fullRange = b.read(1) != 0;
     const bool description = b.read(1); uint32_t primaries = 0, transfer = 0, matrix = 3;
     if (description) { primaries = b.read(8); transfer = b.read(8); matrix = b.read(8); }
-    s.color = matrix | (transfer << 8) | (primaries << 16) | (uint32_t(description) << 24) | (format << 26) | (1u << 29);
+    s.color = matrix | (transfer << 8) | (primaries << 16) | (uint32_t(description) << 24) |
+              (uint32_t(fullRange) << 25) | (format << 26) | (1u << 29);
   }
   if (b.read(1)) { b.ue(5); b.ue(5); }
   b.read(1); if (b.read(1)) return false; // no field sequence

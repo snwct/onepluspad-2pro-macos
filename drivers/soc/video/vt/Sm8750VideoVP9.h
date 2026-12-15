@@ -77,7 +77,9 @@ inline bool config(const uint8_t *p, uint32_t n, uint32_t width, uint32_t height
   c.bitDepth = bitDepth;
   c.maxDpb = 11;
   const uint32_t primaries = p[7], transfer = p[8], matrix = p[9];
-  c.color = matrix | (transfer << 8) | (primaries << 16) | (1u << 24) | (5u << 26) | (fullRange ? 0u : (1u << 29));
+  // HFI_PROP_SIGNAL_COLOR_INFO: [24]=descPresent, [25]=fullRange, [28:26]=videoFormat(5), [29]=sigPresent.
+  c.color = matrix | (transfer << 8) | (primaries << 16) | (1u << 24) |
+            (fullRange ? (1u << 25) : 0u) | (5u << 26) | (1u << 29);
   memcpy(c.raw, p, n);
   c.rawBytes = n;
   return c.hfiLevel() != UINT32_MAX;

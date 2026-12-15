@@ -380,9 +380,20 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
     if (find(d.extensions, r.atomBytes, caps::kCodecs[i].configAtom, protectedAtom)) return false;
   }
   Atom colr;
-  if(find(d.extensions,r.atomBytes,cc("colr"),colr)) {
-    if(!unique(d.extensions,r.atomBytes,cc("colr"),colr)||colr.size<10)return false;
-    if(vtwire::be32(colr.body)==cc("nclx") && (colr.size!=11 || (colr.body[10]&0x80)))return false;
+  if (find(d.extensions, r.atomBytes, cc("colr"), colr)) {
+    if (!unique(d.extensions, r.atomBytes, cc("colr"), colr) || colr.size < 10) return false;
+    if (vtwire::be32(colr.body) == cc("nclx")) {
+      if (colr.size != 11) return false;
+      if ((colr.body[10] & 0x80u) && !(parsed.s.color & (1u << 29))) {
+        const uint32_t prim16 = vtwire::be16(colr.body + 4);
+        const uint32_t xfer16 = vtwire::be16(colr.body + 6);
+        const uint32_t mat16 = vtwire::be16(colr.body + 8);
+        const uint32_t prim = prim16 <= 255u ? prim16 : 2u;
+        const uint32_t xfer = xfer16 <= 255u ? xfer16 : 2u;
+        const uint32_t mat = mat16 <= 255u ? mat16 : 2u;
+        parsed.s.color = mat | (xfer << 8) | (prim << 16) | (1u << 24) | (1u << 25) | (5u << 26) | (1u << 29);
+      }
+    }
   }
   r.decision = "accept";
   return true;
@@ -437,7 +448,9 @@ inline bool layout(const native::Layout &l, uint64_t length) {
     l.stride == expectedStride && l.scanlines == ((l.codedHeight+31)&~31u) &&
     uint64_t(l.yOffset) == uint64_t(l.cropTop)*l.stride+uint64_t(l.cropLeft)*sampleBytes &&
     uint64_t(l.uvOffset) == uint64_t(l.stride)*l.scanlines+uint64_t(l.cropTop/2)*l.stride+uint64_t(l.cropLeft)*sampleBytes &&
-    l.bytes <= length && l.bytes <= kMaxSurfaceBytes && l.format == vtwire::cc(ten?"x420":"420v") &&
+    l.bytes <= length && l.bytes <= kMaxSurfaceBytes &&
+    (ten ? (l.format == vtwire::cc("x420") || l.format == vtwire::cc("xf20"))
+         : (l.format == vtwire::cc("420v") || l.format == vtwire::cc("420f"))) &&
     !(l.yOffset & (sampleBytes-1)) && !(l.uvOffset & (sampleBytes-1)) &&
     extent(l.yOffset,l.stride,l.height,uint64_t(l.width)*sampleBytes,l.bytes) &&
     extent(l.uvOffset,l.stride,l.height/2,uint64_t(l.width)*sampleBytes,l.bytes) &&
@@ -448,7 +461,8 @@ struct Surface {
   uint64_t size = 0; uint32_t id = 0, format = 0, planes = 0; Plane plane[2];
 };
 inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 240, uint32_t format = vtwire::cc("420v")) {
-  const bool ten=format==vtwire::cc("x420");const uint64_t rowBytes=uint64_t(width)*(ten?2:1);
+  const bool ten = format == vtwire::cc("x420") || format == vtwire::cc("xf20");
+  const uint64_t rowBytes = uint64_t(width) * (ten ? 2 : 1);
   const uint32_t maxPlaneW=width+128u;
   const uint32_t maxPlaneH=(height+95u)&~31u;
   return (ten||format==vtwire::cc("420v")||format==vtwire::cc("420f")) && caps::dimensionsSupported(width, height) &&
@@ -468,7 +482,8 @@ inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 24
 inline zerocopy::DirectPlan zeroCopyPlan(const native::Layout &l, const Surface &s, uint64_t allocOffset = 0,
                                          uint32_t maxSlotBytes = 0) {
   zerocopy::DirectPlan p;
-  const bool fmtOk = l.format == vtwire::cc("420v") || l.format == vtwire::cc("420f") || l.format == vtwire::cc("x420");
+  const bool fmtOk = l.format == vtwire::cc("420v") || l.format == vtwire::cc("420f") ||
+                     l.format == vtwire::cc("x420") || l.format == vtwire::cc("xf20");
   if (!fmtOk || s.format != l.format || s.planes != 2 || s.plane[0].nonlinear || s.plane[1].nonlinear) {
     p.refused = "format";
     return p;

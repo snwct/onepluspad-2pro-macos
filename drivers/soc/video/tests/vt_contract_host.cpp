@@ -825,6 +825,188 @@ int main() {
       const uint8_t stillFrame[4] = {0x32, 0x02, 0xff, 0x00};
       CHECK(codec::accessUnit(stillFrame, sizeof stillFrame, av1Still, &p) && p.idr && p.showFrame);
     }
+    // Full-range color info, VP9 bit 25/29, AV1 Sequence Header color_config(), and 420f/xf20 zero-copy.
+    {
+      // VP9 limited vs fullRange: bit 29 (sigPresent) stays set in both; bit 25 (fullRange) tracks p[6]&1.
+      const uint8_t vpccLim[12] = {1, 0, 0, 0, 0, 40, 0x82, 1, 1, 1, 0, 0};
+      const uint8_t vpccFull[12] = {1, 0, 0, 0, 0, 40, 0x83, 1, 1, 1, 0, 0};
+      const uint8_t vpccFull10[12] = {1, 0, 0, 0, 2, 40, 0xa3, 9, 16, 9, 0, 0};
+      codec::Config cLim, cFull, cFull10;
+      CHECK(codec::parseVp9(vpccLim, sizeof vpccLim, 1920, 1080, cLim));
+      CHECK(codec::parseVp9(vpccFull, sizeof vpccFull, 1920, 1080, cFull));
+      CHECK(codec::parseVp9(vpccFull10, sizeof vpccFull10, 1920, 1080, cFull10));
+      CHECK((cLim.s.color & (1u << 29)) && !(cLim.s.color & (1u << 25)) && !cLim.fullRange() && cLim.pixelFormat() == cc("420v"));
+      CHECK((cFull.s.color & (1u << 29)) && (cFull.s.color & (1u << 25)) && cFull.fullRange() && cFull.pixelFormat() == cc("420f"));
+      CHECK((cFull10.s.color & (1u << 29)) && (cFull10.s.color & (1u << 25)) && cFull10.fullRange() && cFull10.pixelFormat() == cc("xf20"));
+
+      // Real SVT-AV1 1080p full-range vs limited-range av1C sequence header OBUs.
+      const uint8_t av1cLim[17] = {0x81,0x08,0x0c,0x00, 0x0a,0x0b,0x00,0x00,0x00,0x42,0xab,0xbf,0xc3,0x77,0x6b,0xe4,0x01};
+      const uint8_t av1cFull[17] = {0x81,0x08,0x0c,0x00, 0x0a,0x0b,0x00,0x00,0x00,0x42,0xab,0xbf,0xc3,0x70,0x0b,0xe0,0x21};
+      codec::Config aLim, aFull;
+      CHECK(codec::parseAv1(av1cLim, sizeof av1cLim, 1920, 1080, aLim) && !aLim.fullRange() && aLim.pixelFormat() == cc("420v"));
+      CHECK(codec::parseAv1(av1cFull, sizeof av1cFull, 1920, 1080, aFull) && aFull.fullRange() && aFull.pixelFormat() == cc("420f"));
+
+      // AV1 parseSeqHdrColor() branches: reducedStill, timing+decModel+uvlc, colorDesc, sRGB 4:4:4 ignored, truncated.
+      auto buildAv1Seq = [](bool reducedStill, bool timing, bool colorDesc, uint8_t pr, uint8_t tr, uint8_t mx, bool fullRange) {
+        BitWriter b;
+        b.put(0, 3); b.put(reducedStill ? 1 : 0, 1); b.put(reducedStill ? 1 : 0, 1);
+        if (reducedStill) {
+          b.put(8, 5);
+        } else {
+          b.put(timing ? 1 : 0, 1);
+          if (timing) {
+            b.put(1, 32); b.put(30, 32);
+            b.put(1, 1); b.put(0, 2); b.put(5, 3); // equal_picture_interval=1 + uvlc(4)
+            b.put(1, 1); b.put(7, 5); b.put(1, 32); b.put(1, 5); b.put(1, 5); // decModel bdl=8
+          }
+          b.put(0, 1); b.put(0, 5); // initDelay=0, opCnt=0
+          b.put(0, 12); b.put(8, 5); b.put(0, 1); // op0: lvl=8 (>7) + tier=0
+          if (timing) { b.put(1, 1); b.put(10, 8); b.put(10, 8); b.put(0, 1); }
+        }
+        b.put(3, 4); b.put(3, 4); b.put(15, 4); b.put(15, 4); // wBits=4, hBits=4
+        if (!reducedStill) b.put(0, 1); // frame_id_numbers_present=0
+        b.put(0, 3);
+        if (!reducedStill) {
+          b.put(0, 4); b.put(0, 1); // orderHint=0
+          b.put(1, 1); b.put(1, 1); // choose_screen=1, choose_integer_mv=1
+        }
+        b.put(0, 3);
+        // color_config(): highBitDepth=0, monoChrome=0, colorDesc, [prim,xfer,mat], fullRange
+        b.put(0, 1); b.put(0, 1); b.put(colorDesc ? 1 : 0, 1);
+        if (colorDesc) { b.put(pr, 8); b.put(tr, 8); b.put(mx, 8); }
+        if (!(colorDesc && pr == 1 && tr == 13 && mx == 0)) b.put(fullRange ? 1 : 0, 1);
+        b.put(1, 1); while (b.bit) b.put(0, 1);
+        std::vector<uint8_t> av1c = {0x81, 0x08, 0x0c, 0x00, 0x0a, uint8_t(b.raw.size())};
+        av1c.insert(av1c.end(), b.raw.begin(), b.raw.end());
+        return av1c;
+      };
+      {
+        codec::Config cStill, cTim, cSrgb, cTrunc;
+        const auto sStill = buildAv1Seq(true, false, true, 1, 1, 1, true);
+        CHECK(codec::parseAv1(sStill.data(), uint32_t(sStill.size()), 320, 240, cStill) &&
+              cStill.fullRange() && cStill.pixelFormat() == cc("420f") && ((cStill.s.color >> 16) & 0xffu) == 1);
+        const auto sTim = buildAv1Seq(false, true, true, 9, 16, 9, true);
+        CHECK(codec::parseAv1(sTim.data(), uint32_t(sTim.size()), 320, 240, cTim) &&
+              cTim.fullRange() && ((cTim.s.color >> 16) & 0xffu) == 9 && (cTim.s.color & 0xffu) == 9);
+        const auto sSrgb = buildAv1Seq(true, false, true, 1, 13, 0, true);
+        CHECK(codec::parseAv1(sSrgb.data(), uint32_t(sSrgb.size()), 320, 240, cSrgb) &&
+              !cSrgb.fullRange() && cSrgb.s.color == 0x14000003u); // sRGB 4:4:4 ignored on 4:2:0 av1C
+        std::vector<uint8_t> sTrunc(sStill.begin(), sStill.begin() + 10);
+        sTrunc[5] = 4; // truncated sequence header leaves default color untouched
+        CHECK(codec::parseAv1(sTrunc.data(), uint32_t(sTrunc.size()), 320, 240, cTrunc) && cTrunc.s.color == 0x14000003u);
+      }
+
+      // AVC SPS VUI video_full_range_flag = 1 vs limited (0) and VUI-over-colr precedence.
+      auto makeAvcVuiSps = [](bool fullRange) {
+        BitWriter b;
+        b.put(77, 8); b.put(0x40, 8); b.put(13, 8); b.ue(0); b.ue(0); b.ue(0); b.ue(1);
+        b.ue(2); b.put(0, 1); b.ue(19); b.ue(14); b.put(1, 1); b.put(1, 1); b.put(0, 1);
+        b.put(1, 1); // vui_parameters_present=1
+        b.put(0, 1); b.put(0, 1); // aspect=0, overscan=0
+        b.put(1, 1); b.put(5, 3); b.put(fullRange ? 1 : 0, 1); // video_signal_type_present=1
+        b.put(1, 1); b.put(1, 8); b.put(1, 8); b.put(1, 8); // colour_description=BT.709
+        b.put(0, 1); b.put(0, 1); b.put(0, 1); b.put(0, 1); b.put(0, 1); b.put(0, 1);
+        return b.nal(0x67);
+      };
+      {
+        const auto pVui = makePps();
+        const auto cFullAvc = avcc(makeAvcVuiSps(true), pVui);
+        const auto cLimAvc = avcc(makeAvcVuiSps(false), pVui);
+        codec::Config avcF, avcL;
+        CHECK(codec::parseAvc(cFullAvc.data(), uint32_t(cFullAvc.size()), avcF) &&
+              avcF.fullRange() && avcF.pixelFormat() == cc("420f"));
+        CHECK(codec::parseAvc(cLimAvc.data(), uint32_t(cLimAvc.size()), avcL) &&
+              !avcL.fullRange() && avcL.pixelFormat() == cc("420v") && (avcL.s.color & (1u << 29)));
+        // VUI limited-range (bit 29 set) must take precedence over container colr nclx full_range=1.
+        const uint8_t colrFullP[] = {'n','c','l','x',0,1,0,1,0,1,0x80};
+        std::vector<uint8_t> fdsPrec(86);
+        appendAtom(fdsPrec, cc("avcC"), cLimAvc.data(), uint32_t(cLimAvc.size()));
+        appendAtom(fdsPrec, cc("colr"), colrFullP, sizeof colrFullP);
+        put32(fdsPrec.data(), uint32_t(fdsPrec.size()));
+        put32(fdsPrec.data() + 4, cc("avc1"));
+        put32(fdsPrec.data() + 32, (320u << 16) | 240u);
+        ImageDescription dPrec;
+        codec::Config cfgPrec;
+        CHECK(imageDescription(fdsPrec.data(), uint32_t(fdsPrec.size()), dPrec));
+        CHECK(vtcontract::format(dPrec, nullptr, &cfgPrec) && !cfgPrec.fullRange() && cfgPrec.pixelFormat() == cc("420v"));
+      }
+
+      // HEVC SPS VUI video_full_range_flag = 1 (8-bit -> 420f, 10-bit -> xf20).
+      for (unsigned depth : {8u, 10u}) {
+        hevcfixture::Fixture hf(depth);
+        hevcfixture::Writer hs;
+        hs.put(0, 4); hs.put(0, 3); hs.put(1, 1); hevcfixture::ptl(hs, depth, 120);
+        hs.ue(0); hs.ue(1); hs.ue(1920); hs.ue(1080); hs.put(0, 1);
+        hs.ue(depth - 8); hs.ue(depth - 8); hs.ue(4); hevcfixture::ordering(hs);
+        hs.ue(0); hs.ue(3); hs.ue(0); hs.ue(3); hs.ue(0); hs.ue(0);
+        hs.put(0, 1); hs.put(1, 1); hs.put(0, 1); hs.put(0, 1); hs.ue(1); hs.ue(1); hs.ue(0); hs.ue(0); hs.put(1, 1);
+        hs.put(0, 1); hs.put(0, 1); hs.put(1, 1);
+        hs.put(1, 1); // vui_parameters_present=1
+        hs.put(0, 1); hs.put(0, 1); // aspect=0, overscan=0
+        hs.put(1, 1); hs.put(5, 3); hs.put(1, 1); // video_signal_type_present=1, full_range=1
+        hs.put(1, 1); hs.put(1, 8); hs.put(1, 8); hs.put(1, 8);
+        hs.put(0, 1); hs.put(0, 1); hs.put(0, 1); hs.put(0, 1); hs.put(0, 1); hs.put(0, 1); hs.put(0, 1);
+        hs.put(0, 1); hs.end();
+        const auto spsF = hs.nal(33);
+        hevcfixture::Bytes hv(hf.hvcc.begin(), hf.hvcc.begin() + 23);
+        for (const auto &nal : {hf.vps, spsF, hf.pps}) {
+          hv.push_back(0x80 | (nal[0] >> 1)); hv.push_back(0); hv.push_back(1);
+          hv.push_back(uint8_t(nal.size() >> 8)); hv.push_back(uint8_t(nal.size()));
+          hv.insert(hv.end(), nal.begin(), nal.end());
+        }
+        codec::Config hcF;
+        CHECK(codec::parseHevc(hv.data(), uint32_t(hv.size()), hcF) &&
+              hcF.fullRange() && hcF.pixelFormat() == (depth == 10 ? cc("xf20") : cc("420f")));
+      }
+
+      // Full-range colr nclx accepted and propagated into pixelFormat() when bitstream omits VUI color;
+      // dcan sameFormat() rejects limited-vs-full mismatch, and >255 16-bit codes clamp to 2 (Unspecified).
+      const uint8_t colrFull[] = {'n','c','l','x',0,1,0,1,0,1,0x80};
+      const uint8_t colrBadCode[] = {'n','c','l','x',1,1,1,1,1,1,0x80}; // 0x0101 > 255 -> must map to 2, not 1
+      const auto sFull = makeSps(), pFull = makePps();
+      const auto confFull = avcc(sFull, pFull);
+      auto buildAvcDesc = [&](const uint8_t *colr, uint32_t colrLen) {
+        std::vector<uint8_t> fds(86);
+        appendAtom(fds, cc("avcC"), confFull.data(), uint32_t(confFull.size()));
+        if (colr) appendAtom(fds, cc("colr"), colr, colrLen);
+        put32(fds.data(), uint32_t(fds.size()));
+        put32(fds.data() + 4, cc("avc1"));
+        put32(fds.data() + 32, (320u << 16) | 240u);
+        return fds;
+      };
+      const auto fdsL = buildAvcDesc(nullptr, 0);
+      const auto fdsF = buildAvcDesc(colrFull, sizeof colrFull);
+      const auto fdsBad = buildAvcDesc(colrBadCode, sizeof colrBadCode);
+      ImageDescription descL, descF, descBad;
+      CHECK(imageDescription(fdsL.data(), uint32_t(fdsL.size()), descL));
+      CHECK(imageDescription(fdsF.data(), uint32_t(fdsF.size()), descF));
+      CHECK(imageDescription(fdsBad.data(), uint32_t(fdsBad.size()), descBad));
+      codec::Config cfgL, cfgF, cfgBad;
+      CHECK(vtcontract::format(descL, nullptr, &cfgL) && !cfgL.fullRange() && cfgL.pixelFormat() == cc("420v"));
+      CHECK(vtcontract::format(descF, nullptr, &cfgF) && cfgF.fullRange() && cfgF.pixelFormat() == cc("420f"));
+      CHECK(cfgL.same(cfgF) && !cfgL.sameFormat(cfgF) && cfgF.sameFormat(cfgF));
+      CHECK(vtcontract::format(descBad, nullptr, &cfgBad) && cfgBad.fullRange() &&
+            (cfgBad.s.color & 0xffu) == 2u && ((cfgBad.s.color >> 8) & 0xffu) == 2u && ((cfgBad.s.color >> 16) & 0xffu) == 2u);
+
+      // 420f and xf20 pass layout(), surface(), and zeroCopyPlan().
+      for (unsigned depth : {8u, 10u}) {
+        const uint32_t fmt = depth == 10 ? cc("xf20") : cc("420f");
+        const uint32_t stride = depth == 10 ? 3840u : 1920u;
+        native::Layout nl;
+        nl.width = 1920; nl.height = 1080; nl.codedWidth = 1920; nl.codedHeight = 1080;
+        nl.stride = stride; nl.scanlines = 1088; nl.uvOffset = stride * 1088u;
+        nl.bytes = ((nl.uvOffset + stride * 544u) + 4095u) & ~4095u;
+        nl.codec = cc("hvc1"); nl.bitdepth = depth; nl.format = fmt;
+        vtcontract::Surface zs;
+        zs.id = 101; zs.format = fmt; zs.planes = 2;
+        zs.plane[0] = {1920, 1088, 4096, stride, 0};
+        zs.plane[1] = {960, 544, 4096 + nl.uvOffset, stride, 0};
+        zs.size = 4096 + nl.bytes;
+        CHECK(vtcontract::layout(nl, nl.bytes));
+        CHECK(vtcontract::surface(zs, 1920, 1080, fmt));
+        CHECK(vtcontract::zeroCopyCompatible(nl, zs, 0, vsmmu::kZeroCopyBytes));
+      }
+    }
   }
   if(failures)return 1;std::puts("Sm8750Video V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PASS");return 0;
 }
