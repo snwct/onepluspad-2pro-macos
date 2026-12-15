@@ -19,6 +19,20 @@ inline FinishDecision finishDecision(bool started, bool invalidating, bool faile
   if(failed)return FinishDecision::Failed;
   return running&&!stopping&&!pending?FinishDecision::Schedule:FinishDecision::BadState;
 }
+struct HeldReplyPlan {
+  bool admit = false;
+  int32_t error = 0;
+  uint32_t info = 0;
+};
+inline HeldReplyPlan heldCleanupPlan(bool invalidated, int32_t decodeError) {
+  // On invalidation the client is tearing down and only needs the blocked
+  // dfrm released with an error (,err + ,inf=0). On decoder failure, however,
+  // an error dfrm reply alone does not retire an async VT frame on macOS 27.3:
+  // publish the deferred dfrm (,err=0, ,inf=1) so cleanup Demt(,err=-12911,
+  // ,inf=3) retires the token cleanly like already-admitted frames.
+  if (invalidated) return {false, decodeError, 0u};
+  return {true, 0, 1u};
+}
 // Synchronous requests own a deferred original reply. They can enter hardware
 // before that reply; asynchronous requests still wait for publication.
 enum class Phase : uint8_t { Free, Admitting, SyncQueued, Queued, Submitted, Picture, Delivering, Emitted };
@@ -49,6 +63,11 @@ struct Record {
   Phase phase = Phase::Free;
   Completion completion;
 };
+inline void completeHeldReply(Record &f, const HeldReplyPlan &plan, bool sent) {
+  // Only leave the token eligible for cleanup Demt when the deferred dfrm
+  // admission reply was both planned and actually delivered on the transport.
+  if (!plan.admit || !sent) f.phase = Phase::Emitted;
+}
 struct Ledger {
   Record frames[Credits] = {};
   bool inputOwned[Inputs] = {}, rawHeld[Raws] = {};

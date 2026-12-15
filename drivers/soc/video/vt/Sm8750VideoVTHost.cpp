@@ -596,12 +596,18 @@ void worker(void *arg,wait_result_t){
   for(auto &f:s->frames.frames)if(f.phase!=sm8750video::stream::Phase::Free&&f.completion.synchronous){
     syncReply(s,f,kDecodeError);f.phase=sm8750video::stream::Phase::Emitted;
   }
-  // A held dfrm never became eligible. Its nonzero reply lets the Apple PV
-  // decoder complete that token itself; do not also send a Demt for it.
+  // A held async dfrm still needs a deferred reply with ,inf to unblock VT's
+  // synchronous RPC. On invalidation reply with error + ,inf=0 and suppress
+  // Demt; on decoder failure admit (,err=0, ,inf=1) and let the cleanup Demt
+  // loop below retire the token so WaitForAsynchronousFrames cannot deadlock.
   for(unsigned i=0;i<sm8750video::stream::Credits;++i)if(s->inputs[i].reply){
-    Header h;h.type=cc("dfrm");h.request=s->inputs[i].reply;memcpy(h.uuid,s->uuid,16);
-    s->inputs[i].reply=s->inputs[i].deadline=0;s->frames.frames[i].phase=sm8750video::stream::Phase::Emitted;
-    IOLockUnlock(s->lock);status(s->client,h,kDecodeError);IOLockLock(s->lock);
+    const uint64_t req=s->inputs[i].reply;
+    s->inputs[i].reply=s->inputs[i].deadline=0;
+    const auto plan=sm8750video::stream::heldCleanupPlan(invalidated,kDecodeError);
+    uint8_t b[128];Writer w(b,sizeof b);w.header(cc("dfrm"),FlagReply,s->uuid,req);
+    w.s32(cc(",err"),plan.error);w.u32(cc(",inf"),plan.info);
+    IOLockUnlock(s->lock);const bool sent=send(s->client,w,b);IOLockLock(s->lock);
+    sm8750video::stream::completeHeldReply(s->frames.frames[i],plan,sent);
   }
   contract::RejectedFrame rejection;
   while(s->rejected.pop(rejection))if(!invalidated){

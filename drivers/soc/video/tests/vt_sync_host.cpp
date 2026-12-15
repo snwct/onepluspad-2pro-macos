@@ -97,5 +97,39 @@ static void asynchronousRegression() {
   stream::Completion syncFailure;syncFailure.begin(0,71,0);assert(syncFailure.claimEmit());syncFailure.sent(false);
   assert(!syncFailure.needsErrorEmit()&&syncFailure.claimReply(false,1)==71&&!syncFailure.claimReply(false,2));
   assert(vtcontract::completionInfo(0,true,0)==0&&vtcontract::completionInfo(2,false,0)==2);
+  // Held async dfrm cleanup: verify wire ,err / ,inf encoding and Demt eligibility across
+  // (a) decoder failure + delivered admission, (b) decoder failure + failed send (no orphan Demt),
+  // and (c) invalidation (error reply + ,inf=0, no Demt).
+  struct HeldCase { bool invalidated; bool sendOk; int32_t wantErr; int32_t wantInf; bool wantHeldDemt; };
+  for (const auto &tc : {
+      HeldCase{false, true, 0, 1, true},
+      HeldCase{false, false, 0, 1, false},
+      HeldCase{true, true, -12911, 0, false},
+  }) {
+    stream::Ledger hl;
+    for(unsigned i=1;i<=stream::PublishedWindow;++i){auto *f=hl.accept(i,1,false);assert(f&&hl.publish(i));f->completion.begin(1,10+i,0);}
+    auto *held5=hl.accept(5,1,false);assert(held5&&held5->phase==stream::Phase::Admitting);
+    held5->completion.begin(1,15,0);
+    const auto plan=stream::heldCleanupPlan(tc.invalidated,-12911);
+    uint8_t b[128]={},uuid[16]={};
+    vtwire::Writer w(b,sizeof b);
+    w.header(vtwire::cc("dfrm"),vtwire::FlagReply,uuid,15);
+    w.s32(vtwire::cc(",err"),plan.error);
+    w.u32(vtwire::cc(",inf"),plan.info);
+    assert(w.ok());
+    int32_t wireErr=99,wireInf=99;
+    assert(vtwire::paramS32(b,w.size(),vtwire::cc(",err"),wireErr)&&wireErr==tc.wantErr);
+    assert(vtwire::paramS32(b,w.size(),vtwire::cc(",inf"),wireInf)&&wireInf==tc.wantInf);
+    stream::completeHeldReply(*held5,plan,tc.sendOk);
+    bool heldDemt=false;
+    unsigned totalDemts=0;
+    if(!tc.invalidated)for(auto &f:hl.frames)if(f.phase!=stream::Phase::Free&&f.phase!=stream::Phase::Emitted&&f.completion.needsErrorEmit()){
+      if(f.token==5)heldDemt=true;
+      ++totalDemts;
+      f.phase=stream::Phase::Emitted;
+    }
+    assert(heldDemt==tc.wantHeldDemt);
+    assert(totalDemts==(tc.invalidated?0u:(tc.wantHeldDemt?5u:4u)));
+  }
 }
 int main(){success(0);success(2);failures();asynchronousRegression();std::puts("V9 sync host PASS selector-release reentry ACK-before-reply single-owner cancel send-failure deadline async-window4");}
