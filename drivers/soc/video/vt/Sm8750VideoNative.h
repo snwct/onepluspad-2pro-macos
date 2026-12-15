@@ -20,7 +20,7 @@ struct Layout {
   uint32_t format = 0x34323076, bitdepth = 8, rawCount = 0; // 420v, linear NV12
 };
 struct Frame {
-  IOMemoryDescriptor *memory = nullptr; // retained until frameRelease
+  IOMemoryDescriptor *memory = nullptr; // retained until frameRelease (null on direct zero-copy)
   const volatile uint8_t *cpu = nullptr; // borrowed cacheable view, valid until release
   uint32_t length = 0, iova = 0;
   uint64_t token = 0;
@@ -28,6 +28,7 @@ struct Frame {
   bool noOutput = false; // explicit firmware NOSHOW, still owns its RAW loan
   int zeroCopySlot = -1;
   Layout layout;
+  bool hasFrame() const { return memory != nullptr || noOutput || zeroCopySlot >= 0; }
 };
 } }
 extern "C" {

@@ -5,6 +5,7 @@
 // V4 supplies the fixture; V5 supplies caller bytes/session/token and retains RAW until the consumer finishes.
 // Protocol facts: Linux iris gen2/VPU35 (iris_hfi_gen2.c, iris_hfi_gen2_command.c, iris_hfi_gen2_response.c).
 #pragma once
+#include <string.h>
 #include "VideoOps.h"
 #include "VideoSmmu.h"
 #include "VideoHfi.h"
@@ -976,8 +977,7 @@ public:
     } else if (!openSent || r.stage != Input) return kErrArgument;
     deadline = o.hw.nowUs() + 5000000;
     Buffer &input = *layout.find(Bitstream, 0);
-    for (unsigned i = 0; i < accessUnitBytes; ++i)
-      o.dma.arena[input.off + i] = accessUnit[i];
+    memcpy(const_cast<uint8_t *>(o.dma.arena) + input.off, accessUnit, accessUnitBytes);
     o.hw.barrier();
     if (streaming && (!ledger.accept(token, inputExpectNoShow ? (1u | stream::kFlagNoShow) : 1u) || !ledger.submit(token, 0))) return fail(kErrHfi);
     ++r.etb;
@@ -1070,7 +1070,7 @@ public:
     if(!ledger.accept(t, expectNoShow ? (1u | stream::kFlagNoShow) : 1u) || !ledger.submit(t, unsigned(index)))return fail(kErrHfi);
     Buffer &b=*layout.find(Bitstream,unsigned(index));
     if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
-    for(unsigned i=0;i<size;++i)o.dma.arena[b.off+i]=bytes[i];
+    memcpy(const_cast<uint8_t *>(o.dma.arena) + b.off, bytes, size);
     o.hw.barrier();token=t;++r.etb;deadline=o.hw.nowUs()+5000000;
     return buffer(b,false,size);
   }

@@ -1003,6 +1003,7 @@ int main()
   testPipelinedTwoSlotWaitAndMixedRange(true);
   testHardwareBusyFallback();
   testForeignSurfaceRefused();
+  sm8750video::vtsurface::releaseSurfaceRoot();
   std::printf("vt_enc_host_session: ALL PASS (AVC+HEVC8+HEVC10 unfragmented + >16KiB fragmented + busy-fallback"
               " + foreign surface refused)\n");
   return 0;

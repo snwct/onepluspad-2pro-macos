@@ -390,7 +390,7 @@ void worker(void *arg,wait_result_t){
       contract::RejectedFrame rejected;
       IOLockLock(s->lock);const bool reject=s->rejected.pop(rejected);IOLockUnlock(s->lock);
       if(reject){progress=true;s->current=true;s->currentToken=uint64_t(rejected.token);s->currentAccepted=false;emitFrame(s,rejected.error);}
-      else if(s->frame.memory||s->frame.noOutput){
+      else if(s->frame.hasFrame()){
         progress=true;
         IOLockLock(s->lock);auto *f=s->frames.find(s->frame.token);
         const bool valid=f&&f->phase==sm8750video::stream::Phase::Submitted;
@@ -461,7 +461,7 @@ void worker(void *arg,wait_result_t){
         }
       }
     }
-    if(s->zcReady&&!s->current&&!s->zcDbufPending&&!s->frame.memory&&!s->frame.noOutput){
+    if(s->zcReady&&!s->current&&!s->zcDbufPending&&!s->frame.hasFrame()){
       const int freeIdx=sm8750_video_native_raw_free_index(s->native);
       if(freeIdx>=0){
         IOLockLock(s->lock);
@@ -498,7 +498,7 @@ void worker(void *arg,wait_result_t){
         const auto &f=s->frames.frames[i];
         if(f.phase!=sm8750video::stream::Phase::Free&&f.serial<queued->serial){earlierInFlight=true;break;}
       }
-      if(earlierInFlight||s->current||s->zcDbufPending||s->frame.memory||s->frame.noOutput){
+      if(earlierInFlight||s->current||s->zcDbufPending||s->frame.hasFrame()){
         chosen=-1;
       }else{
         s->inputs[chosen].dropNoOutput=false;
@@ -532,7 +532,7 @@ void worker(void *arg,wait_result_t){
       }
     }
     IOLockLock(s->lock);const bool finish=s->finishWanted;const bool rejectedPending=s->rejected.count!=0;IOLockUnlock(s->lock);
-    if(finish&&chosen<0&&!s->current&&!s->zcDbufPending&&!s->frame.memory&&!s->frame.noOutput&&!rejectedPending){
+    if(finish&&chosen<0&&!s->current&&!s->zcDbufPending&&!s->frame.hasFrame()&&!rejectedPending){
       // Finish is a join, not EOS: keep pumping pictures and guest ACKs (preroll calls it with its first
       // picture in flight).
       IOLockLock(s->lock);const bool done=s->frames.pending==0;
@@ -623,7 +623,7 @@ void worker(void *arg,wait_result_t){
   }
   s->frames.cancel();IOLockUnlock(s->lock);
   sm8750_video_native_cancel(s->native);
-  if(s->frame.memory||s->frame.noOutput)sm8750_video_native_frame_release(s->native,&s->frame);
+  if(s->frame.hasFrame())sm8750_video_native_frame_release(s->native,&s->frame);
   s->closeError=sm8750_video_native_close(s->native);
   releaseSurfaces(s);
   IOLog("Sm8750VideoVT: surface final lookups %u refused %u\n",s->surfaceLookups,s->surfaceRefusals);
@@ -961,5 +961,14 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
     default:droidvm_vthost_unknown=droidvm_vthost_unknown+1;droidvm_vthost_last_unknown=h.type;if(h.flags&FlagRequest)status(c,h,-12900);break;
   }
   IOLockUnlock(c->lock);return 0;
+}
+#ifdef KERNEL
+IOService **sm8750_video_surface_root_slot(void) {
+  static IOService *gSurfaceRoot = nullptr;
+  return &gSurfaceRoot;
+}
+#endif
+void sm8750_video_vt_release_surface_root(void) {
+  sm8750video::vtsurface::releaseSurfaceRoot();
 }
 }

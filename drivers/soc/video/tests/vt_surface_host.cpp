@@ -268,5 +268,10 @@ static void copyTest(bool ten) {
 int main() {
   copyTest(false);copyTest(true);
   callerTest();
+  // cachedSurfaceRoot() reuses one retained instance and releaseSurfaceRoot() drops it cleanly.
+  IOService *r1 = cachedSurfaceRoot();
+  IOService *r2 = cachedSurfaceRoot();
+  assert(r1 && r1 == r2);
+  releaseSurfaceRoot();
   puts("Sm8750Video VT surface tests: NV12/P010 gradients arbitrary-stride/offset padding 4K/64MiB bounds reused-noncoherent-publication caller-task-only device-lock pass");
 }

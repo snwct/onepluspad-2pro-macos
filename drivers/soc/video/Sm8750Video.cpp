@@ -92,6 +92,7 @@ struct Args {
 };
 Args gArgs;
 extern "C" int sm8750_video_vt_attach(void);
+extern "C" void sm8750_video_vt_release_surface_root(void);
 
 uint32_t bootArg(const char *name, uint32_t fallback)
 {
@@ -938,6 +939,7 @@ struct NativeOwner {
   Bringup<KernelHw> &core;
   session::SelfTest<Bringup<KernelHw>> tx;
   IOMemoryDescriptor *loans[stream::Raws] = {};
+  bool loanActive[stream::Raws] = {};
   codec::Config config;
   diagnostic::History history;
   int error = 0;
@@ -1160,7 +1162,7 @@ extern "C" int sm8750_video_native_poll(uint32_t sid,native::Frame *frame)
     const uint32_t h = hfi::qhdr(hfi::kMsgq);
     if (o.core.mem.ld(h + hfi::kQRead) != o.core.mem.ld(h + hfi::kQWrite)) irisWake();
   }
-  if(frame->memory)return 1;
+  if(frame->hasFrame())return 1;
   session::SelfTest<Bringup<KernelHw>>::OutputFrame f;
   if(!o.tx.popOutput(f))return 1;
   if (f.index == ~0u) {
@@ -1174,11 +1176,15 @@ extern "C" int sm8750_video_native_poll(uint32_t sid,native::Frame *frame)
     return 0;
   }
   auto *b=o.core.layout.find(session::Raw,f.index);
-  if(!b||b->queued||b->pendingRelease||b->readonly||o.loans[f.index])return kErrHfi;
-  auto *loan=IOSubMemoryDescriptor::withSubRange(o.core.hw.arenaMem,b->off,b->size,kIODirectionInOut);
-  if(!loan)return kErrNoMemory;
+  if(!b||b->queued||b->pendingRelease||b->readonly||o.loanActive[f.index])return kErrHfi;
+  IOMemoryDescriptor *loan = nullptr;
+  if (f.zeroCopySlot < 0) {
+    loan=IOSubMemoryDescriptor::withSubRange(o.core.hw.arenaMem,b->off,b->size,kIODirectionInOut);
+    if(!loan)return kErrNoMemory;
+  }
   o.loans[f.index]=loan;
-  frame->memory=loan;frame->cpu=o.core.dma.arena+b->off;frame->length=b->size;
+  o.loanActive[f.index]=true;
+  frame->memory=loan;frame->cpu=loan ? (o.core.dma.arena+b->off) : nullptr;frame->length=b->size;
   frame->iova=b->iova();frame->token=f.token;frame->index=f.index;frame->zeroCopySlot=f.zeroCopySlot;
   const auto &l=o.core.layout;const auto &psc=o.tx.psc;
   const uint32_t width=l.geo.width;
@@ -1343,10 +1349,11 @@ extern "C" int sm8750_video_native_frame_release_ext(uint32_t sid, native::Frame
     const uint64_t tok=frame->token; *frame=native::Frame{};
     return o.tx.ledger.retire(tok)?0:-22;
   }
-  if(!frame->memory||frame->index>=stream::Raws)return -22;
-  if(o.loans[frame->index]!=frame->memory)return -22;
+  if(!frame->hasFrame()||frame->index>=stream::Raws)return -22;
+  if(!o.loanActive[frame->index]||o.loans[frame->index]!=frame->memory)return -22;
   const auto index=frame->index;const auto token=frame->token;const int oldSlot=frame->zeroCopySlot;
-  o.loans[index]->release();o.loans[index]=nullptr;*frame=native::Frame{};
+  if(o.loans[index]){o.loans[index]->release();o.loans[index]=nullptr;}
+  o.loanActive[index]=false;*frame=native::Frame{};
   if(oldSlot>=0 && (!requeue || oldSlot!=nextSlot)) (void)o.core.releaseExternalBufferInFlight(oldSlot);
   return o.tx.releaseOutput(index,token,nextExtIova,nextSlot,requeue);
 }
@@ -1386,7 +1393,7 @@ extern "C" int sm8750_video_native_close(uint32_t sid)
   if (!gNativeLock) return -45;
   IOLockLock(gNativeLock);
   bool loans=false;
-  if(gNativeOwner)for(auto *p:gNativeOwner->loans)loans|=p!=nullptr;
+  if(gNativeOwner)for(unsigned i=0;i<stream::Raws;++i)loans|=(gNativeOwner->loans[i]!=nullptr||gNativeOwner->loanActive[i]);
   const int start = gNativeState.closing(sid,loans);
   IOLockUnlock(gNativeLock);
   if (start) return start; // never free while worker or descriptor consumer owns it
@@ -1802,6 +1809,7 @@ void Sm8750Video::stop(IOService *provider)
     PMstop();
     gPmJoined = false;
   }
+  sm8750_video_vt_release_surface_root();
   IOService::stop(provider);
 }
 

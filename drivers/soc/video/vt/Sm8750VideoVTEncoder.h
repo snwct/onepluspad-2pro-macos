@@ -1443,5 +1443,70 @@ inline bool copySurfaceToRaw(const vtcontract::Surface &s, const uint8_t *src,
   return true;
 }
 
+// Verify every 4 KiB page spanned by [pa, pa + run) uses normal cacheable
+// attributes before reading through a cacheable direct physical aperture.
+template <class AttrFn>
+inline bool cacheablePhysicalRun(uint64_t pa, uint64_t run, AttrFn &&attrFn,
+                                 unsigned wimgMask, unsigned defaultAttr, unsigned copybackAttr)
+{
+  if (!run || run > UINT64_MAX - pa) return false;
+  const uint64_t endPa = pa + run;
+  for (uint64_t page = pa & ~4095ull; page < endPa; page += 4096ull) {
+    const unsigned wimg = attrFn(page) & wimgMask;
+    if (wimg != defaultAttr && wimg != copybackAttr) return false;
+    if (page > UINT64_MAX - 4096ull) break;
+  }
+  return true;
+}
+
+// Copy active Y and UV planes from a physically segmented caller IOSurface
+// (e.g. XNU direct physical aperture via phystokv_range(), avoiding per-frame
+// kernel VA map/unmap and cross-CPU TLB shootdowns) into an HFI RAW buffer.
+template <class WindowFn>
+inline bool copySurfaceSegmentsToRaw(const vtcontract::Surface &s, const session::EncGeometry &g,
+                                     uint8_t *dst, uint32_t dstCap, WindowFn &&window)
+{
+  if (!dst || !validEncodeSurface(s, g.width, g.height, g.bitDepth) || g.raw > dstCap) return false;
+  const bool src10 = (s.format == vtwire::cc("x420") || s.format == vtwire::cc("xf20"));
+  const bool dst10 = (g.bitDepth == 10);
+  const uint32_t srcRowBytes = g.width * (src10 ? 2u : 1u);
+  const uint32_t dstRowBytes = g.width * (dst10 ? 2u : 1u);
+  if (!vtcontract::extent(0, g.stride, g.height, dstRowBytes, g.raw) ||
+      !vtcontract::extent(g.uvOffset, g.stride, g.height / 2, dstRowBytes, g.raw))
+    return false;
+
+  auto copyPlane = [&](uint8_t *planeDst, uint64_t planeOff, uint64_t planeStride, uint32_t rows) -> bool {
+    for (uint32_t y = 0; y < rows; ++y) {
+      uint8_t *d = planeDst + uint64_t(y) * g.stride;
+      const uint64_t rowOff = planeOff + uint64_t(y) * planeStride;
+      uint32_t done = 0;
+      while (done < srcRowBytes) {
+        const uint8_t *va = nullptr;
+        uint64_t segLen = 0;
+        if (!window(rowOff + done, va, segLen) || !va || !segLen) return false;
+        const uint32_t take = segLen < (srcRowBytes - done) ? uint32_t(segLen) : (srcRowBytes - done);
+        if (src10 == dst10) {
+          memcpy(d + done, va, take);
+        } else if (src10) {
+          for (uint32_t k = 0; k < take; ++k) {
+            const uint32_t pos = done + k;
+            if (pos & 1u) d[pos >> 1] = va[k];
+          }
+        } else {
+          for (uint32_t k = 0; k < take; ++k) {
+            const uint32_t px = done + k;
+            d[px * 2u] = 0;
+            d[px * 2u + 1u] = va[k];
+          }
+        }
+        done += take;
+      }
+    }
+    return true;
+  };
+  return copyPlane(dst, s.plane[0].offset, s.plane[0].stride, g.height) &&
+         copyPlane(dst + g.uvOffset, s.plane[1].offset, s.plane[1].stride, g.height / 2);
+}
+
 } // namespace vtenc
 } // namespace sm8750video

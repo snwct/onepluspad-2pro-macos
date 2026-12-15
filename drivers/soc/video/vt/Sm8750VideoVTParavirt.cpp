@@ -61,24 +61,32 @@ int sm8750_video_vt_attach(void);
 }
 
 // The first message of each type and direction, whole, into the capture region.
+// Steady-state calls check the lock-free captureKeys[] snapshot without taking captureLock.
 static IOLock *captureLock;
+struct CaptureKey { uint32_t type, dir; };
+static CaptureKey captureKeys[CaptureEntries];
+static uint32_t captureCount;
 static void captureMessage(const uint8_t *bytes, uint32_t length, uint32_t direction) {
     if (!capture || !captureLock || length < HeaderBytes) return;
     const uint32_t type = big32(bytes + 8);
+    const uint32_t seen = __atomic_load_n(&captureCount, __ATOMIC_ACQUIRE);
+    if (seen >= CaptureEntries) return;
+    for (unsigned i = 0; i < seen; ++i)
+        if (captureKeys[i].dir == direction && captureKeys[i].type == type) return;
     IOLockLock(captureLock);
-    uint8_t *region = static_cast<uint8_t *>(capture->getBytesNoCopy());
-    for (unsigned i = 0; i < CaptureEntries; ++i) {
-        uint8_t *slot = region + i * CaptureBytes;
-        uint32_t used, dir;
-        memcpy(&used, slot, 4);
-        memcpy(&dir, slot + 4, 4);
-        if (used && dir == direction && big32(slot + 8 + 8) == type) break;   // that type is kept already
-        if (used) continue;
+    const uint32_t cur = __atomic_load_n(&captureCount, __ATOMIC_RELAXED);
+    bool dup = false;
+    for (unsigned i = 0; i < cur; ++i)
+        if (captureKeys[i].dir == direction && captureKeys[i].type == type) { dup = true; break; }
+    if (!dup && cur < CaptureEntries) {
+        uint8_t *region = static_cast<uint8_t *>(capture->getBytesNoCopy());
+        uint8_t *slot = region + cur * CaptureBytes;
         const uint32_t kept = length < CaptureBytes - 8 ? length : CaptureBytes - 8;
         memcpy(slot + 4, &direction, 4);
         memcpy(slot + 8, bytes, kept);
         memcpy(slot, &length, 4);
-        break;
+        captureKeys[cur] = {type, direction};
+        __atomic_store_n(&captureCount, cur + 1u, __ATOMIC_RELEASE);
     }
     IOLockUnlock(captureLock);
 }

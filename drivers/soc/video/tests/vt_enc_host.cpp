@@ -875,6 +875,56 @@ void testSurfaceCopy()
       bad10.size = 1 + 640 * 360;
       assert(!validEncodeSurface(bad10, 320, 240, 10));
     }
+
+    // Segmented physical-aperture copy parity across odd/4096-byte page boundaries (NV12, P010, cross-depth).
+    for (uint32_t segStep : {4096u, 333u}) {
+      auto makeWin = [&](const std::vector<uint8_t> &buf) {
+        return [&buf, segStep](uint64_t off, const uint8_t *&va, uint64_t &len) -> bool {
+          if (off >= buf.size()) return false;
+          const uint64_t rem = buf.size() - off;
+          const uint64_t toBoundary = segStep - (off % segStep);
+          va = buf.data() + off;
+          len = rem < toBoundary ? rem : toBoundary;
+          return true;
+        };
+      };
+      // P010 -> P010
+      s.format = cc("x420");
+      s.plane[0] = {320, 240, 0, srcStride, 0};
+      s.plane[1] = {160, 120, uint64_t(srcStride) * 240, srcStride, 0};
+      s.size = uint64_t(srcStride) * 360;
+      std::vector<uint8_t> refRaw(g10.raw, 0), segRaw(g10.raw, 0);
+      assert(copySurfaceToRaw(s, src.data(), g10, refRaw.data(), uint32_t(refRaw.size())));
+      assert(copySurfaceSegmentsToRaw(s, g10, segRaw.data(), uint32_t(segRaw.size()), makeWin(src)));
+      assert(refRaw == segRaw);
+      // P010 -> NV12 (exercises odd-byte cross-segment boundary)
+      std::vector<uint8_t> ref8(g.raw, 0), seg8(g.raw, 0);
+      assert(copySurfaceToRaw(s, src.data(), g, ref8.data(), uint32_t(ref8.size())));
+      assert(copySurfaceSegmentsToRaw(s, g, seg8.data(), uint32_t(seg8.size()), makeWin(src)));
+      assert(ref8 == seg8);
+      // NV12 -> P010
+      s.format = cc("420v");
+      s.plane[0] = {320, 240, 0, 352, 0};
+      s.plane[1] = {160, 120, 352 * 240, 352, 0};
+      s.size = 352 * 360;
+      std::fill(refRaw.begin(), refRaw.end(), 0);
+      std::fill(segRaw.begin(), segRaw.end(), 0);
+      assert(copySurfaceToRaw(s, nvSrc.data(), g10, refRaw.data(), uint32_t(refRaw.size())));
+      assert(copySurfaceSegmentsToRaw(s, g10, segRaw.data(), uint32_t(segRaw.size()), makeWin(nvSrc)));
+      assert(refRaw == segRaw);
+    }
+
+    // Physical-aperture cacheability guard: accept default/copyback runs, reject any WCOMB page in span.
+    {
+      constexpr unsigned kMask = 0x7u, kDef = 0u, kWb = 3u, kWcomb = 4u;
+      auto allWb = [](uint64_t p) { return ((p >> 12) & 1u) ? kWb : kDef; };
+      auto secondWc = [](uint64_t p) { return (p >> 12) == 0x11u ? kWcomb : kDef; };
+      assert(cacheablePhysicalRun(0x10200ull, 8192u, allWb, kMask, kDef, kWb));
+      assert(!cacheablePhysicalRun(0x10200ull, 8192u, secondWc, kMask, kDef, kWb)); // crosses into WC page 0x11
+      assert(cacheablePhysicalRun(0x10200ull, 0x0e00u, secondWc, kMask, kDef, kWb)); // ends cleanly at 0x11000
+      assert(!cacheablePhysicalRun(0x10200ull, 0x0e01u, secondWc, kMask, kDef, kWb)); // 1 byte into WC page 0x11
+      assert(!cacheablePhysicalRun(0x10000ull, 0u, allWb, kMask, kDef, kWb));
+    }
   }
   std::printf("vt_enc_host: NV12 420v/420f & P010 x420/xf20 active-plane copy PASS\n");
 }

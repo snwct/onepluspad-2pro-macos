@@ -63,16 +63,55 @@ inline void release(Caller &c)
   c = Caller();
 }
 
+#ifdef KERNEL
+// Single strong definition in Sm8750VideoVTHost.cpp because kc_native.py does
+// not coalesce weak inline-static definitions across .o files in Sm8750Video.
+extern "C" IOService **sm8750_video_surface_root_slot(void);
+inline IOService **surfaceRootSlot() { return sm8750_video_surface_root_slot(); }
+#else
+inline IOService **surfaceRootSlot()
+{
+  static IOService *sRoot = nullptr;
+  return &sRoot;
+}
+#endif
+
+// Cache the boot-time IOSurfaceRoot service to avoid an IORegistry dictionary
+// allocation and tree walk on every decode/encode frame.
+inline IOService *cachedSurfaceRoot()
+{
+  IOService **slot = surfaceRootSlot();
+  IOService *root = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+  if (root) return root;
+  OSDictionary *matching = IOService::nameMatching("IOSurfaceRoot");
+  IOService *found = matching ? IOService::copyMatchingService(matching) : nullptr;
+  OSSafeReleaseNULL(matching);
+  if (!found) return nullptr;
+  if (!found->metaCast("IOSurfaceRoot")) {
+    found->release();
+    return nullptr;
+  }
+  IOService *expected = nullptr;
+  if (!__atomic_compare_exchange_n(slot, &expected, found, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+    found->release();
+    return expected;
+  }
+  return found;
+}
+
+inline void releaseSurfaceRoot()
+{
+  IOService *old = __atomic_exchange_n(surfaceRootSlot(), nullptr, __ATOMIC_ACQ_REL);
+  OSSafeReleaseNULL(old);
+}
+
 // False with nothing held when IOSurface refuses the task or the allocation lies outside its memory.
 inline bool resolve(task_t task, uint32_t id, Caller &c)
 {
   c = Caller();
   if (!task || !id) return false;
-  OSDictionary *matching = IOService::nameMatching("IOSurfaceRoot");
-  IOService *root = matching ? IOService::copyMatchingService(matching) : nullptr;
-  OSSafeReleaseNULL(matching);
-  OSObject *surface = root && root->metaCast("IOSurfaceRoot") ? rootLookupSurface(root, id, task) : nullptr;
-  OSSafeReleaseNULL(root);
+  IOService *root = cachedSurfaceRoot();
+  OSObject *surface = root ? rootLookupSurface(root, id, task) : nullptr;
   if (!surface) return false;
   c.surface = surface;
   c.memory = surfaceMemory(surface);
