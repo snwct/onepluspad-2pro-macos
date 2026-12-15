@@ -525,15 +525,24 @@ static void testKeys()
   CHECK(oddCmd && wmiGet(oddCmd, 20) == 13);
   const uint8_t *oddBytes = fixedOf(oddBuffer, oddLength, kWmiTagArrayByte, &size);
   CHECK(oddBytes && size == 16 && oddBytes[13] == 0 && oddBytes[15] == 0);
-  // Its completion.
+  // Its completion: full 6-word event carries flags and status; truncated 5-word event lacks status.
   uint8_t event[64] = {};
   put32(event, (6 * 4) | uint32_t(kWmiTagVdevInstallKeyCompleteEvent) << kWmiTlvTagShift);
   std::memcpy(event + 4 + 4, ap, 6);
   put32(event + 4 + 4 * 3, 1);
+  put32(event + 4 + 4 * 4, kWmiKeyGroup);
   put32(event + 4 + 4 * 5, 0);
   KeyComplete done;
   CHECK(assocParseKeyComplete(done, event, 4 + 6 * 4));
-  CHECK(done.seen && done.index == 1 && done.status == 0 && std::memcmp(done.peer, ap, 6) == 0);
+  CHECK(done.seen && done.hasStatus && done.index == 1 && done.flags == kWmiKeyGroup && done.status == 0 &&
+        std::memcmp(done.peer, ap, 6) == 0);
+  uint8_t shortEvent[64] = {};
+  put32(shortEvent, (5 * 4) | uint32_t(kWmiTagVdevInstallKeyCompleteEvent) << kWmiTlvTagShift);
+  std::memcpy(shortEvent + 4 + 4, ap, 6);
+  put32(shortEvent + 4 + 4 * 3, 0);
+  put32(shortEvent + 4 + 4 * 4, kWmiKeyPairwise);
+  CHECK(assocParseKeyComplete(done, shortEvent, 4 + 5 * 4));
+  CHECK(done.seen && !done.hasStatus && done.index == 0 && done.flags == kWmiKeyPairwise && done.status == 0);
 }
 
 static void testMgmtTx()

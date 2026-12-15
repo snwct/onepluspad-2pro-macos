@@ -479,6 +479,11 @@ struct NetKeys {
   uint8_t inFlightPeer[6] = {};
   uint64_t inFlightAt = 0;
   bool pairwiseDone = false, groupDone = false, igtkDone = false, keyFailed = false;
+  // Set if a firmware key command timed out or was still in flight across teardown:
+  // WMI_VDEV_INSTALL_KEY_COMPLETE_EVENT carries no generation number, so a late reply from
+  // a previous association could otherwise match a new association to the same BSSID.
+  // Cleared only by netKeysRadioReset() after the chip is powered down and firmware reloads.
+  bool completionUncertain = false;
   uint32_t installed = 0, refused = 0;
 };
 
@@ -488,6 +493,20 @@ inline bool netKeysIsIgtk(const sm8750_wifi_8021x_key &key)
 }
 
 inline void netKeysReset(NetKeys &k)
+{
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.pairwise), sizeof k.pairwise);
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.group), sizeof k.group);
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.igtk), sizeof k.igtk);
+  const uint32_t installed = k.installed, refused = k.refused;
+  const bool uncertain = k.completionUncertain || k.inFlight;
+  renew(k);
+  k.completionUncertain = uncertain;
+  k.installed = installed;
+  k.refused = refused;
+}
+
+// Called only after the radio has been powered down and before firmware reloads on a fresh pass.
+inline void netKeysRadioReset(NetKeys &k)
 {
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.pairwise), sizeof k.pairwise);
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.group), sizeof k.group);
@@ -511,14 +530,16 @@ inline void netKeysClientDisconnect(NetKeys &k)
   k.inFlightSeq = 0;
 }
 
-// A key of the client's. False (EBUSY) when one of the same kind is already waiting.
+// A key of the client's. False (EBUSY / uncertain firmware state) when refused.
 inline bool netKeysOffer(NetKeys &k, const sm8750_wifi_8021x_key &key, uint32_t seq)
 {
+  if (k.completionUncertain) return false;
   if (netKeysIsIgtk(key)) {
     if (k.igtkWaiting) return false;
     netdetail::copy(reinterpret_cast<uint8_t *>(&k.igtk), reinterpret_cast<const uint8_t *>(&key), sizeof key);
     k.igtkSeq = seq;
     k.igtkWaiting = true;
+    k.igtkDone = false;
     k.keyFailed = false;
     return true;
   }
@@ -527,6 +548,7 @@ inline bool netKeysOffer(NetKeys &k, const sm8750_wifi_8021x_key &key, uint32_t 
     netdetail::copy(reinterpret_cast<uint8_t *>(&k.group), reinterpret_cast<const uint8_t *>(&key), sizeof key);
     k.groupSeq = seq;
     k.groupWaiting = true;
+    k.groupDone = false;
     k.keyFailed = false;
     return true;
   }
@@ -534,6 +556,7 @@ inline bool netKeysOffer(NetKeys &k, const sm8750_wifi_8021x_key &key, uint32_t 
   netdetail::copy(reinterpret_cast<uint8_t *>(&k.pairwise), reinterpret_cast<const uint8_t *>(&key), sizeof key);
   k.pairwiseSeq = seq;
   k.pairwiseWaiting = true;
+  k.pairwiseDone = false;
   k.keyFailed = false;
   return true;
 }
@@ -541,7 +564,7 @@ inline bool netKeysOffer(NetKeys &k, const sm8750_wifi_8021x_key &key, uint32_t 
 // The next firmware key to send now, if any: pairwise first, group only after pairwise completes.
 inline const sm8750_wifi_8021x_key *netKeysNext(const NetKeys &k, uint32_t *seq)
 {
-  if (k.inFlight) return nullptr;
+  if (k.completionUncertain || k.inFlight) return nullptr;
   if (k.pairwiseWaiting) {
     if (seq) *seq = k.pairwiseSeq;
     return &k.pairwise;
@@ -574,9 +597,14 @@ inline void netKeysSent(NetKeys &k, bool group, uint64_t nowMs, uint32_t vdevId 
   }
 }
 
-inline bool netKeysMatches(const NetKeys &k, uint32_t vdevId, uint32_t index, const uint8_t *peer)
+inline bool netKeysMatches(const NetKeys &k, uint32_t vdevId, uint32_t index, uint32_t flags, const uint8_t *peer,
+                           bool hasStatus)
 {
-  if (!k.inFlight || vdevId != k.inFlightVdev || index != k.inFlightIndex) return false;
+  if (k.completionUncertain || !k.inFlight || !hasStatus) return false;
+  if (vdevId != k.inFlightVdev || index != k.inFlightIndex) return false;
+  // Qualcomm WMI key_flags (ath12k/wmi.h): bit 0 selects group (WMI_KEY_GROUP=1) vs pairwise (0);
+  // higher bits carry optional usage flags (e.g. TX_USAGE), so match bit 0 rather than the full word.
+  if ((flags & kWmiKeyGroup) != (k.inFlightGroup ? kWmiKeyGroup : 0u)) return false;
   if (!k.inFlightPeerSet) return true;
   if (!peer) return false;
   for (unsigned i = 0; i < 6; ++i)
@@ -585,7 +613,7 @@ inline bool netKeysMatches(const NetKeys &k, uint32_t vdevId, uint32_t index, co
 }
 
 // Its completion (status 0: installed). Returns the client's seq of the key it answers (0 if orphaned).
-inline uint32_t netKeysDone(NetKeys &k, bool ok)
+inline uint32_t netKeysDone(NetKeys &k, bool ok, bool timedOut = false)
 {
   if (!k.inFlight) return 0;
   k.inFlight = false;
@@ -596,7 +624,10 @@ inline uint32_t netKeysDone(NetKeys &k, bool ok)
     else k.pairwiseDone = true;
   } else {
     ++k.refused;
+    if (k.inFlightGroup) k.groupDone = false;
+    else k.pairwiseDone = false;
     k.keyFailed = true;
+    if (timedOut) k.completionUncertain = true;
   }
   return k.inFlightSeq;
 }
@@ -631,14 +662,15 @@ inline void netKeysIgtkDone(NetKeys &k, bool ok)
     k.igtkDone = true;
   } else {
     ++k.refused;
+    k.igtkDone = false;
     k.keyFailed = true;
   }
 }
 
 inline bool netKeysReady(const NetKeys &k, bool needIgtk)
 {
-  return !k.inFlight && !k.pairwiseWaiting && !k.groupWaiting && !k.igtkWaiting && k.pairwiseDone && k.groupDone &&
-         (!needIgtk || k.igtkDone);
+  return !k.completionUncertain && !k.keyFailed && !k.inFlight && !k.pairwiseWaiting && !k.groupWaiting &&
+         !k.igtkWaiting && k.pairwiseDone && k.groupDone && (!needIgtk || k.igtkDone);
 }
 
 // Bounded FIFO for pre-association WPA3-SAE AUTH_TX messages: an AP may send Commit and Confirm back-to-back, causing the

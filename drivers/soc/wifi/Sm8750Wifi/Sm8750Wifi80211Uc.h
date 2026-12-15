@@ -144,7 +144,7 @@ IOReturn Sm8750Wifi80211Uc::registerNotificationPort(mach_port_t port, UInt32 ty
   if (fOwner) fOwner->noteUserClient("asked for a notification port", fTask, uint32_t(type), fCalls);
   const IOReturn result = IOUserClient::registerNotificationPort(port, type, refCon);
   if (fOwner && result != kIOReturnSuccess)
-    fOwner->noteUcFailure("notification port registration failed", nullptr, ~0u, 0, 0, ~0u, 0, nullptr, 0, result);
+    fOwner->noteUcFailure("notification port registration failed", nullptr, ~0u, 0, 0, ~0u, 0, result);
   return result;
 }
 
@@ -154,7 +154,7 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
   using namespace sm8750wifi::a80211;
   if (!fOwner) return kIOReturnNotReady;
   if (!args) {
-    fOwner->noteUcFailure("externalMethod arguments are null", nullptr, ~0u, 0, 0, ~0u, 0, nullptr, 0, kIOReturnNotReady);
+    fOwner->noteUcFailure("externalMethod arguments are null", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnNotReady);
     return kIOReturnNotReady;
   }
   ++fCalls;
@@ -198,12 +198,12 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
       result = kIOReturnSuccess;
     } else {
       result = kIOReturnBadArgument;
-      fOwner->noteUcFailure("selector byte output is missing", args, ~0u, 0, 0, requestType, 0, nullptr, 0, result);
+      fOwner->noteUcFailure("selector byte output is missing", args, ~0u, 0, 0, requestType, 0, result);
     }
     break;
   }
   default:
-    fOwner->noteUcFailure("unsupported user-client selector", args, ~0u, 0, 0, requestType, 0, nullptr, 0, result);
+    fOwner->noteUcFailure("unsupported user-client selector", args, ~0u, 0, 0, requestType, 0, result);
     break;
   }
   const bool first = selector < kUcSelMax && !(fSeen & (1u << selector));

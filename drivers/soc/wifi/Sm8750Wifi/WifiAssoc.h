@@ -885,7 +885,7 @@ inline uint32_t assocBuildInstallKey(WmiWriter &w, uint8_t *buffer, uint32_t cap
 }
 
 struct KeyComplete {
-  bool seen = false;
+  bool seen = false, hasStatus = false;
   uint32_t vdevId = 0, index = 0, flags = 0, status = 0;
   uint8_t peer[6] = {};
 };
@@ -895,12 +895,16 @@ inline bool assocParseKeyComplete(KeyComplete &out, const uint8_t *payload, uint
   uint32_t size = 0;
   const uint8_t *ev = wmiFind(payload, length, kWmiTagVdevInstallKeyCompleteEvent, &size);
   if (!ev || size < 4 * 4) return false;
+  renew(out);
   out.seen = true;
   out.vdevId = wmiGet(ev, 0);
   for (unsigned i = 0; i < 6; ++i) out.peer[i] = ev[4 + i];
   out.index = wmiGet(ev, 3);
   if (size >= 5 * 4) out.flags = wmiGet(ev, 4);
-  if (size >= 6 * 4) out.status = wmiGet(ev, 5);
+  if (size >= 6 * 4) {
+    out.hasStatus = true;
+    out.status = wmiGet(ev, 5);
+  }
   return true;
 }
 

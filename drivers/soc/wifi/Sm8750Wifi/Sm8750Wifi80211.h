@@ -183,7 +183,7 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
                     uint32_t outDescriptorBytes, uint32_t scalarIn, uint32_t scalarOut, uint32_t requestType, uint32_t answered,
                     IOReturn result, uint64_t calls);
   void noteUcFailure(const char *reason, const IOExternalMethodArguments *args, uint32_t cmd, uint32_t length, uint64_t data,
-                     uint32_t type, int32_t value, const uint8_t *raw, uint32_t rawBytes, IOReturn result);
+                     uint32_t type, int32_t value, IOReturn result);
   static int sysctlUc(struct sysctl_oid *, void *, int, struct sysctl_req *req);
   static int sysctlGaps(struct sysctl_oid *, void *, int, struct sysctl_req *req);
   void setUcMode(uint32_t mode, const char *why);
@@ -1393,7 +1393,7 @@ IOReturn Sm8750Wifi80211::newUserClient(task_t owningTask, void *security, UInt3
 {
   const uint32_t mode = ucMode();
   if (!handler) {
-    noteUcFailure("newUserClient handler pointer is null", nullptr, ~0u, 0, 0, ~0u, 0, nullptr, 0, kIOReturnBadArgument);
+    noteUcFailure("newUserClient handler pointer is null", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnBadArgument);
     return kIOReturnBadArgument;
   }
   if (!(mode & sm8750wifi::a80211::kUcOffer)) {
@@ -1401,7 +1401,7 @@ IOReturn Sm8750Wifi80211::newUserClient(task_t owningTask, void *security, UInt3
     ++fUcRefused;
     IOLockUnlock(fLock);
     noteUserClient("refused (no client offered: mode 0x1 is off)", owningTask, uint32_t(type), 0);
-    noteUcFailure("newUserClient offer is disabled", nullptr, ~0u, 0, 0, ~0u, 0, nullptr, 0, kIOReturnUnsupported);
+    noteUcFailure("newUserClient offer is disabled", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnUnsupported);
     return Sm8750WifiEthernet::newUserClient(owningTask, security, type, properties, handler);
   }
   if (!sm8750wifi::a80211::mayOpenClient(wifiCaller(owningTask, false))) {
@@ -1416,7 +1416,7 @@ IOReturn Sm8750Wifi80211::newUserClient(task_t owningTask, void *security, UInt3
     ++fUcRefused;
     IOLockUnlock(fLock);
     noteUserClient("refused (only IOServiceOpen type 0 is supported)", owningTask, uint32_t(type), 0);
-    noteUcFailure("newUserClient type is not zero", nullptr, ~0u, 0, 0, ~0u, 0, nullptr, 0, kIOReturnUnsupported);
+    noteUcFailure("newUserClient type is not zero", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnUnsupported);
     return kIOReturnUnsupported;
   }
   Sm8750Wifi80211Uc *client = OSTypeAlloc(Sm8750Wifi80211Uc);
@@ -1426,7 +1426,7 @@ IOReturn Sm8750Wifi80211::newUserClient(task_t owningTask, void *security, UInt3
     ++fUcRefused;
     IOLockUnlock(fLock);
     noteUserClient("refused (no memory)", owningTask, uint32_t(type), 0);
-    noteUcFailure("newUserClient allocation or init failed", nullptr, ~0u, 0, 0, ~0u, 0, nullptr, 0, kIOReturnNoMemory);
+    noteUcFailure("newUserClient allocation or init failed", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnNoMemory);
     return kIOReturnNoMemory;
   }
   if (!client->attach(this) || !client->start(this)) {
@@ -1436,7 +1436,7 @@ IOReturn Sm8750Wifi80211::newUserClient(task_t owningTask, void *security, UInt3
     ++fUcRefused;
     IOLockUnlock(fLock);
     noteUserClient("refused (the client did not start)", owningTask, uint32_t(type), 0);
-    noteUcFailure("newUserClient start failed", nullptr, ~0u, 0, 0, ~0u, 0, nullptr, 0, kIOReturnError);
+    noteUcFailure("newUserClient start failed", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnError);
     return kIOReturnError;
   }
   IOLockLock(fLock);
@@ -1457,22 +1457,23 @@ IOReturn Sm8750Wifi80211::ucRequest(IOExternalMethodArguments *args, bool large,
   uint32_t cmd = ~0u, length = ~0u, type = ~0u;
   int32_t val = 0;
   uint64_t data = 0;
-  uint8_t rawSnapshot[32] = {};
-  uint32_t rawSnapshotBytes = 0;
-  uint8_t *stagedInput = nullptr;
+  const uint32_t want = large ? kUcLargeBytes : kUcSmallBytes;
+  struct StagedInputGuard {
+    uint8_t *buf = nullptr;
+    uint32_t bytes = 0;
+    ~StagedInputGuard()
+    {
+      if (!buf) return;
+      for (volatile uint8_t *p = buf; p < buf + bytes; ++p) *p = 0;
+      IOFreeData(buf, bytes);
+    }
+  } staged{nullptr, want};
   const uint8_t *in = static_cast<const uint8_t *>(args->structureInput);
   uint32_t inputBytes = args->structureInputSize;
-  auto snapshot = [&]() {
-    rawSnapshotBytes = inputBytes < sizeof rawSnapshot ? inputBytes : uint32_t(sizeof rawSnapshot);
-    if (in && rawSnapshotBytes) memcpy(rawSnapshot, in, rawSnapshotBytes);
-  };
   auto fail = [&](const char *reason, IOReturn result) -> IOReturn {
-    noteUcFailure(reason, args, cmd, length, data, type, val, rawSnapshot, rawSnapshotBytes, result);
-    if (stagedInput) IOFreeData(stagedInput, large ? kUcLargeBytes : kUcSmallBytes);
-    stagedInput = nullptr;
+    noteUcFailure(reason, args, cmd, length, data, type, val, result);
     return result;
   };
-  const uint32_t want = large ? kUcLargeBytes : kUcSmallBytes;
   const uint32_t offset = large ? kUcLargeBytes - kUcSmallBytes : 0;
   IOMemoryDescriptor *inputDescriptor = args->structureInputDescriptor;
   const IOByteCount inputDescriptorLength = inputDescriptor ? inputDescriptor->getLength() : 0;
@@ -1487,17 +1488,16 @@ IOReturn Sm8750Wifi80211::ucRequest(IOExternalMethodArguments *args, bool large,
     return fail("input descriptor prepare refused", kIOReturnBadArgument);
   }
   if (inputDescriptor) {
-    stagedInput = static_cast<uint8_t *>(IOMallocData(want));
-    if (!stagedInput || !sm8750wifi::a80211::readDescriptor(inputDescriptor, inputDescriptorLength, stagedInput, want)) {
+    staged.buf = static_cast<uint8_t *>(IOMallocData(want));
+    if (!staged.buf || !sm8750wifi::a80211::readDescriptor(inputDescriptor, inputDescriptorLength, staged.buf, want)) {
       return fail("input descriptor allocation or read failed", kIOReturnBadArgument);
     }
-    in = stagedInput;
+    in = staged.buf;
     inputBytes = want;
   }
   if (!in || inputBytes < want) {
     return fail("inline input structure is shorter than the selected structure", kIOReturnBadArgument);
   }
-  snapshot();
   // Keep the field reads below inside the structure supplied by IOUserClient.
   // The selector-6 size/offset pair is a host-derived ABI fact and must not be
   // trusted until the 40-byte request fits; a stale large-layout constant must
@@ -1621,7 +1621,6 @@ IOReturn Sm8750Wifi80211::ucRequest(IOExternalMethodArguments *args, bool large,
   ++fUcSelectors;
   IOLockUnlock(fLock);
   // The driver's own errno reaches user space here (which the ioctl path cannot do): 5 ends a scan's result list.
-  if (stagedInput) IOFreeData(stagedInput, want);
   if (e == EJUSTRETURN || e == 0) {
     if (cmd == kUcGetCmd && type == kScanResult) {
       IOLockLock(fLock);
@@ -1645,7 +1644,7 @@ IOReturn Sm8750Wifi80211::ucRequest(IOExternalMethodArguments *args, bool large,
   }
   const IOReturn result = e > 0 ? IOReturn(e) : kIOReturnError;
   if (!(cmd == kUcGetCmd && type == kScanResult && e == kErrEndOfResults))
-    noteUcFailure("apple80211 returned an unhandled error", args, cmd, length, data, type, val, rawSnapshot, rawSnapshotBytes, result);
+    noteUcFailure("apple80211 returned an unhandled error", args, cmd, length, data, type, val, result);
   return result;
 }
 
@@ -1679,11 +1678,10 @@ void Sm8750Wifi80211::noteSelector(uint32_t selector, uint32_t inBytes, uint32_t
 }
 
 void Sm8750Wifi80211::noteUcFailure(const char *reason, const IOExternalMethodArguments *args, uint32_t cmd, uint32_t length,
-                                   uint64_t data, uint32_t type, int32_t value, const uint8_t *raw, uint32_t rawBytes,
-                                   IOReturn result)
+                                   uint64_t data, uint32_t type, int32_t value, IOReturn result)
 {
   // A malformed caller can hit this path repeatedly while CoreWLAN retries. Keep enough evidence for the next boot without
-  // turning a retry loop into a console flood.
+  // turning a retry loop into a console flood or logging raw payload bytes (inline SET 20/SET 3 carry credentials).
   const uint32_t serial = __atomic_fetch_add(&fUcFailureLogs, 1u, __ATOMIC_RELAXED);
   if (serial >= 32) return;
   auto contains = [](uint64_t pointer, const void *base, uint32_t bytes) {
@@ -1694,16 +1692,8 @@ void Sm8750Wifi80211::noteUcFailure(const char *reason, const IOExternalMethodAr
   const char *where = data == 0 ? "null" : "user address";
   if (args && contains(data, args->structureInput, args->structureInputSize)) where = "inside input";
   else if (args && contains(data, args->structureOutput, args->structureOutputSize)) where = "inside output";
-  char bytes[65] = {};
-  const char *hex = "0123456789abcdef";
-  const uint32_t count = rawBytes < 32 ? rawBytes : 32;
-  for (uint32_t i = 0; i < count; ++i) {
-    bytes[i * 2] = hex[raw[i] >> 4];
-    bytes[i * 2 + 1] = hex[raw[i] & 0xf];
-  }
-  note80211("%s: IOUC failure (%s) result %#x cmd %#x len %u data %s type %#x val %d request[0..31]=%s", fIfName, reason,
-            unsigned(result), unsigned(cmd), unsigned(length), where, unsigned(type), int(value),
-            count ? bytes : "(unavailable)");
+  note80211("%s: IOUC failure (%s) result %#x cmd %#x len %u data %s type %#x val %d", fIfName, reason,
+            unsigned(result), unsigned(cmd), unsigned(length), where, unsigned(type), int(value));
 }
 
 int Sm8750Wifi80211::sysctlUc(struct sysctl_oid *, void *, int, struct sysctl_req *req)

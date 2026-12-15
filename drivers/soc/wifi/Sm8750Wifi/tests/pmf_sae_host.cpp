@@ -420,10 +420,12 @@ static void testHostSwIgtkKeys()
   const sm8750_wifi_8021x_key *next = netKeysNext(k, &seq);
   CHECK(next && !next->group && seq == 1);
   netKeysSent(k, false, 100, 0, kAp);
-  CHECK(netKeysMatches(k, 0, 0, kAp));
-  CHECK(!netKeysMatches(k, 1, 0, kAp));
-  CHECK(!netKeysMatches(k, 0, 1, kAp));
-  CHECK(!netKeysMatches(k, 0, 0, kOwn));
+  CHECK(netKeysMatches(k, 0, 0, kWmiKeyPairwise, kAp, true));
+  CHECK(!netKeysMatches(k, 0, 0, kWmiKeyGroup, kAp, true));
+  CHECK(!netKeysMatches(k, 0, 0, kWmiKeyPairwise, kAp, false));
+  CHECK(!netKeysMatches(k, 1, 0, kWmiKeyPairwise, kAp, true));
+  CHECK(!netKeysMatches(k, 0, 1, kWmiKeyPairwise, kAp, true));
+  CHECK(!netKeysMatches(k, 0, 0, kWmiKeyPairwise, kOwn, true));
   CHECK(netKeysDone(k, true) == 1 && k.pairwiseDone);
 
   // Now IGTK can be installed in host software without touching firmware
@@ -436,7 +438,8 @@ static void testHostSwIgtkKeys()
   next = netKeysNext(k, &seq);
   CHECK(next && next->group && next->index == 1 && seq == 2);
   netKeysSent(k, true, 200, 0, kAp);
-  CHECK(netKeysMatches(k, 0, 1, kAp));
+  CHECK(netKeysMatches(k, 0, 1, kWmiKeyGroup, kAp, true));
+  CHECK(!netKeysMatches(k, 0, 1, kWmiKeyPairwise, kAp, true));
   CHECK(netKeysDone(k, false) == 2 && !k.groupDone && k.keyFailed && !netKeysReady(k, true));
 
   // Retry GTK succeeds -> netKeysReady(k, true) becomes true

@@ -4650,12 +4650,14 @@ errno_t portSend(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
   case kNetReqKey:
     if (!live) status = ENOTCONN;
     else if (stale) status = ESTALE;
+    else if (gKeys.completionUncertain) status = EIO;
     else if (!netKeysOffer(gKeys, r.key, r.seq)) status = EBUSY;
     else answerNow = false;   // the firmware's completion answers it
     break;
   case kNetReqAuthorize:
     if (!live) status = ENOTCONN;
     else if (stale) status = ESTALE;
+    else if (gKeys.completionUncertain) status = EIO;
     else if (gPortAuthorizeWanted) status = EBUSY;
     else {
       gPortAuthorizeWanted = true;
@@ -4695,7 +4697,7 @@ errno_t portSend(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
     break;
   }
   netWipeRequest(r);
-  for (uint32_t i = 0; i < sizeof buffer; ++i) buffer[i] = 0;   // a key's bytes do not stay in it
+  netdetail::wipe(buffer, sizeof buffer);   // a key's bytes do not stay in it
   IOLockUnlock(gPortLock);
   // EAPOL_TX is answered only when it was refused (a client sends four of them per handshake)
   if (answerNow && !(r.kind == kNetReqEapol && status == 0)) portResult(r.seq, r.type, status, 0, link.generation);
@@ -5377,10 +5379,8 @@ void portSendProfile(uint32_t generation)
   uint8_t m[kNetHdrBytes + sizeof p];
   const uint32_t n = netBuildProfile(m, sizeof m, ++gL8.portSeq, p);
   if (n) portEnqueue(m, n);
-  for (volatile uint8_t *at = reinterpret_cast<volatile uint8_t *>(&p);
-       at < reinterpret_cast<volatile uint8_t *>(&p) + sizeof p; ++at)
-    *at = 0;
-  for (unsigned i = 0; i < sizeof m; ++i) m[i] = 0;
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&p), sizeof p);
+  netdetail::wipe(m, sizeof m);
 }
 
 void portSendLink(uint32_t state)
@@ -5986,20 +5986,33 @@ void level8Requests(uint64_t now)
   }
   if (!gL8.txUp || gSta.outLength) return;   // keys and the authorization once the station is up; the join's own command first
   // a key's completion, or its time running out
-  if (gKeys.inFlight && (gL8.keyAnswered || now > gKeys.inFlightAt + 2000)) {
+  bool keyInFlight = false;
+  uint64_t keyInFlightAt = 0;
+  IOLockLock(gPortLock);
+  keyInFlight = gKeys.inFlight;
+  keyInFlightAt = gKeys.inFlightAt;
+  IOLockUnlock(gPortLock);
+  if (keyInFlight && (gL8.keyAnswered || now > keyInFlightAt + 2000)) {
     const bool answered = gL8.keyAnswered;
     const bool ok = answered && gL8.key.status == 0;
     gL8.keyAnswered = false;
     IOLockLock(gPortLock);
     const bool group = gKeys.inFlightGroup;
-    const uint32_t seq = netKeysDone(gKeys, ok);
+    const uint32_t seq = netKeysDone(gKeys, ok, !answered);
+    const bool uncertain = gKeys.completionUncertain;
     IOLockUnlock(gPortLock);
     if (!answered) ++gL8.keyTimeouts;
     if (ok && !group && staPmfActive(gSta)) gSta.pmf.txProtected = true;
     note("level 8: the %s key: %s", group ? "group" : "pairwise",
-         ok ? "installed" : answered ? "refused by the firmware" : "not answered within 2 s");
+         ok ? "installed"
+            : answered ? "refused by the firmware"
+                       : "not answered within 2 s (firmware key state uncertain; restarting radio after teardown)");
     if (seq)
       portResult(seq, SM8750_WIFI_8021X_KEY, ok ? 0 : answered ? EIO : ETIMEDOUT, answered ? gL8.key.status : 0, generation);
+    if (uncertain) {
+      staStop(gSta, now);
+      return;
+    }
   }
   // host-software IGTK (ath12k/mac.c:6258-6260: keyidx 4/5 are never sent to WCN7860 firmware)
   {
@@ -6054,8 +6067,8 @@ void level8Requests(uint64_t now)
     WmiWriter w;
     const uint32_t n = assocBuildInstallKey(w, gL8Out, sizeof gL8Out, k);
     const int rc = n ? linkSendWmi(gLink, gL8Out, n) : -1;
-    for (uint32_t i = 0; i < sizeof gL8Out; ++i) gL8Out[i] = 0;   // the key's bytes do not stay in our buffers
-    for (unsigned i = 0; i < sizeof keyBytes; ++i) keyBytes[i] = 0;
+    netdetail::wipe(gL8Out, sizeof gL8Out);   // the key's bytes do not stay in our buffers
+    netdetail::wipe(keyBytes, sizeof keyBytes);
     if (rc == 1) {
       const bool group = k.group;
       netKeysSent(gKeys, group, now, k.vdevId, k.peer);
@@ -6072,11 +6085,12 @@ void level8Requests(uint64_t now)
   }
   const bool needIgtk = staPmfActive(gSta);
   const bool keysReady = netKeysReady(gKeys, needIgtk);
-  const bool keysBusy = gKeys.inFlight || gKeys.pairwiseWaiting || (gKeys.groupWaiting && gKeys.pairwiseDone) ||
-                        (gKeys.igtkWaiting && (!needIgtk || gKeys.pairwiseDone));
+  const bool keysBusy = !gKeys.completionUncertain &&
+                        (gKeys.inFlight || gKeys.pairwiseWaiting || (gKeys.groupWaiting && gKeys.pairwiseDone) ||
+                         (gKeys.igtkWaiting && (!needIgtk || gKeys.pairwiseDone)));
   const bool authorize = gPortAuthorizeWanted && keysReady;
   const bool authorizeFail = gPortAuthorizeWanted && !keysReady && !keysBusy;
-  const int authorizeErr = gKeys.keyFailed ? EIO : EINVAL;
+  const int authorizeErr = (gKeys.keyFailed || gKeys.completionUncertain) ? EIO : EINVAL;
   const uint32_t authorizeSeq = gPortAuthorizeSeq;
   if (authorizeFail) gPortAuthorizeWanted = false;
   const bool leave = gPortLeaveWanted;
@@ -6314,12 +6328,17 @@ bool level8Event(uint32_t id, const uint8_t *payload, uint32_t length)
   bool match = false;
   if (gPortLock) {
     IOLockLock(gPortLock);
-    match = netKeysMatches(gKeys, k.vdevId, k.index, k.peer);
+    match = !gL8.keyAnswered && netKeysMatches(gKeys, k.vdevId, k.index, k.flags, k.peer, k.hasStatus);
     IOLockUnlock(gPortLock);
   }
   if (match) {
     gL8.key = k;
     gL8.keyAnswered = true;
+  } else {
+    static uint32_t unmatchedKeyEvents = 0;
+    if (++unmatchedKeyEvents <= 8)
+      note("level 8: ignored unmatched key completion (vdev %u, index %u, flags %#x, hasStatus %u, status %u)",
+           k.vdevId, k.index, k.flags, k.hasStatus ? 1u : 0u, k.status);
   }
   return true;
 }
@@ -6811,6 +6830,11 @@ __attribute__((noinline)) void ladderReset()
   gStaPlanned = false;
   gL7EndedOnRequest = false;
   renew(gL8);
+  if (gPortLock) {
+    IOLockLock(gPortLock);
+    netKeysRadioReset(gKeys);
+    IOLockUnlock(gPortLock);
+  }
   if (gAwdlBridge) gAwdlBridge->resetRadioPass();
   renew(gRates);
   renew(gVdevCounters);
@@ -7308,6 +7332,13 @@ int level7(IOService *owner)
          gArgs.bgScanS > kBgScanQuickS ? kBgScanQuickS : gArgs.bgScanS, kBgScanQuickMs / 60000);
   }
   if (gArgs.level >= 8) level8Follow(nowMs());
+  bool keyUncertain = false;
+  if (gPortLock) {
+    IOLockLock(gPortLock);
+    if (gKeys.inFlight) netKeysReset(gKeys);
+    keyUncertain = gKeys.completionUncertain;
+    IOLockUnlock(gPortLock);
+  }
   if (userStopped) {
     if (gUserControl.radioStop()) stoppedOnRequest = true;
     // A power cycle is acknowledged only after physical power down. A
@@ -7316,10 +7347,15 @@ int level7(IOService *owner)
     note("Sm8750WifiPowerLifecycleV1 station stopped serial %u: down %u, peer %u, stop %u",
          WifiUserControl::serial(userStop), gSta.downSent ? 1u : 0u, gSta.peerDeleted ? 1u : 0u,
          gSta.vdevStopped ? 1u : 0u);
-    if (!stoppedOnRequest) {
+    if (!stoppedOnRequest && !keyUncertain) {
       if (!joinRequest().canStart(nowMs())) note("Sm8750WifiAppleJoinV1 station idle: waiting for another SET20");
       continue;
     }
+  }
+  if (keyUncertain && !why && !stoppedOnRequest) {
+    note("level 7: a firmware key install stayed unanswered across teardown: restarting the radio to clear firmware state");
+    why = "an unanswered firmware key install requires a radio restart";
+    break;
   }
   // Keep AWDL WMI event delivery active across rejoinWait() and awdlShutdownBounded() without touching finished gSta.
   gLink.hook = gArgs.level >= 8 ? awdlOnlyHook : nullptr;
@@ -7366,8 +7402,8 @@ int level7(IOService *owner)
   }   // the rejoin's loop
   nameScanStop(ENXIO, "level 7 ends");
   if (why) note("level 7: the loop ended early: %s (step %d: %s)", why, gSta.step, staStepName(gSta.step));
-  const bool done = gSta.step == kStaDone;
-  const int at = done ? gSta.step : gSta.failedStep;
+  const bool done = gSta.step == kStaDone && !why;
+  const int at = (done || !gSta.error) ? gSta.step : gSta.failedStep;
   note("level 7: %s after %llu ms (step %d: %s%s%s); %s; %u join(s)", done ? "done" : stoppedOnRequest ? "stopped on request" : "stopped",
        (unsigned long long)(nowMs() - started), at, staStepName(at), done ? "" : ", ", done ? "" : staErrorName(gSta.error),
        gSta.saeActive ? "WPA3-SAE (CCMP, SAE)"

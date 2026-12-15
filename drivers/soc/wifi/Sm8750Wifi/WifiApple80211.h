@@ -813,6 +813,10 @@ inline void zero(uint8_t *p, uint32_t n)
 {
   for (uint32_t i = 0; i < n; ++i) p[i] = 0;
 }
+inline void wipe(volatile uint8_t *p, uint32_t n)
+{
+  for (uint32_t i = 0; i < n; ++i) p[i] = 0;
+}
 inline uint32_t clip(uint32_t a, uint32_t b) { return a < b ? a : b; }
 // The answer copied into the caller's buffer, as much as fits (sheng's copy_out): a request without a buffer is refused.
 inline int copyOut(Req &rq, const UserIo &io, const void *src, uint32_t size, Answer &a)
@@ -925,7 +929,7 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
                              (version == 1 || (version == 0 && a.associationHeader8 == 1));
   if (!modernVersion && version != 1) {
     associateProblem(a, kAssociateProblemVersion, layout);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
   // Associate2's selector is open-system (1); the upper word is the upper
@@ -939,17 +943,17 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   const bool saeFlags = flags == 0x1000;
   if (selector != 1 || (network->key_length ? (!wpa2Flags && !saeFlags) : flags != 0)) {
     associateProblem(a, kAssociateProblemAuth, layout);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
   if (network->ssid_length < 1 || network->ssid_length > kSsidMax) {
     associateProblem(a, kAssociateProblemSsid, layout);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
   if (network->key_length > sizeof network->key) {
     associateProblem(a, kAssociateProblemKeyLength, layout);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
   if (network->key_length) {
@@ -958,7 +962,7 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
                                       (network->key_cipher == 10 && network->key_length >= 8 && network->key_length <= 63));
     if (!saeOk && !wpa2Ok) {
       associateProblem(a, kAssociateProblemCipher, layout);
-      zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+      wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
       return false;
     }
   }
@@ -989,13 +993,13 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   if (problem) {
     associateProblem(a, kAssociateProblemProfile, layout);
     sm8750_wifi_profile_wipe(&p);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
   a.associationProfile = true;
   a.associationProblem = kAssociateProblemNone;
   a.associationLayout = layout;
-  zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+  wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
   return true;
 }
 }  // namespace detail

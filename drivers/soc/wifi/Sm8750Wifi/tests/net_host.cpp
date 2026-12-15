@@ -267,7 +267,84 @@ int main()
     // a new association: nothing of the old one waits, the counters stay
     CHECK(netKeysOffer(k, gk, 40));
     netKeysReset(k);
-    CHECK(!k.groupWaiting && !k.pairwiseDone && k.group.key[0] == 0 && k.installed == 1);
+    CHECK(!k.groupWaiting && !k.pairwiseDone && !k.completionUncertain && k.group.key[0] == 0 && k.installed == 1);
+
+    // Late firmware key-completion protection across same-BSSID reassociation:
+    // 1. Key-type bit 0 and explicit status word are enforced by netKeysMatches(); higher WMI usage bits are tolerated.
+    const uint8_t bssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    CHECK(netKeysOffer(k, pk, 50));
+    CHECK(netKeysNext(k, &seq) && seq == 50);
+    netKeysSent(k, false, 2000, 0, bssid);
+    CHECK(netKeysMatches(k, 0, 0, kWmiKeyPairwise, bssid, true));
+    CHECK(netKeysMatches(k, 0, 0, kWmiKeyPairwise | 0x08u, bssid, true));  // higher WMI usage bit tolerated
+    CHECK(!netKeysMatches(k, 0, 0, kWmiKeyGroup, bssid, true));            // wrong key kind (bit 0)
+    CHECK(!netKeysMatches(k, 0, 0, kWmiKeyGroup | 0x08u, bssid, true));
+    CHECK(!netKeysMatches(k, 0, 0, kWmiKeyPairwise, bssid, false));        // missing status word
+    // 2. Teardown while a key is still in flight promotes completionUncertain so a late reply on
+    //    the same BSSID cannot match or authorize a new association until radio reset clears it.
+    netKeysReset(k);
+    CHECK(k.completionUncertain && !k.inFlight);
+    CHECK(!netKeysOffer(k, pk, 51));  // refused directly inside NetKeys while completionUncertain
+    CHECK(netKeysNext(k, &seq) == nullptr);
+    CHECK(!netKeysMatches(k, 0, 0, kWmiKeyPairwise, bssid, true));
+    CHECK(!netKeysReady(k, false));
+    // Clean radio pass reset (power-down + fresh firmware) clears completionUncertain.
+    netKeysRadioReset(k);
+    CHECK(!k.completionUncertain && k.installed == 1 && k.refused == 1);
+    // 3. Key install timeout also marks completionUncertain until radio reset.
+    CHECK(netKeysOffer(k, pk, 52));
+    CHECK(netKeysNext(k, &seq) && seq == 52);
+    netKeysSent(k, false, 3000, 0, bssid);
+    CHECK(netKeysDone(k, false, true) == 52 && k.completionUncertain && k.keyFailed);
+    CHECK(!netKeysReady(k, false));
+    netKeysReset(k);
+    CHECK(k.completionUncertain);  // persists across association reset on the same firmware instance
+    netKeysRadioReset(k);
+    CHECK(!k.completionUncertain);
+    // 4. Re-authentication PTK/GTK/IGTK clear their done flags so a failed rotated GTK or IGTK
+    //    cannot be masked by stale completion from the prior handshake.
+    sm8750_wifi_8021x_key ik = {};
+    ik.group = 1;
+    ik.index = 4;
+    ik.cipher = 7;
+    ik.key_len = 16;
+    ik.key[0] = 0x33;
+    CHECK(netKeysOffer(k, pk, 60));
+    CHECK(netKeysNext(k, &seq) && seq == 60);
+    netKeysSent(k, false, 4000, 0, bssid);
+    CHECK(netKeysDone(k, true) == 60 && k.pairwiseDone);
+    CHECK(netKeysOffer(k, gk, 61));
+    CHECK(netKeysNext(k, &seq) && seq == 61);
+    netKeysSent(k, true, 4010, 0, bssid);
+    CHECK(netKeysDone(k, true) == 61 && k.groupDone);
+    CHECK(netKeysOffer(k, ik, 62));
+    sm8750_wifi_8021x_key ikOut = {};
+    CHECK(netKeysTakeIgtk(k, ikOut, seq) && seq == 62);
+    netKeysIgtkDone(k, true);
+    CHECK(netKeysReady(k, true));
+    // Re-auth: rotated PTK succeeds, rotated GTK is refused -> netKeysReady must be false.
+    CHECK(netKeysOffer(k, pk, 63));
+    CHECK(!k.pairwiseDone);
+    CHECK(netKeysOffer(k, gk, 64));
+    CHECK(!k.groupDone);
+    next = netKeysNext(k, &seq);
+    CHECK(next && !next->group && seq == 63);
+    netKeysSent(k, false, 4100, 0, bssid);
+    CHECK(netKeysDone(k, true) == 63 && k.pairwiseDone);
+    next = netKeysNext(k, &seq);
+    CHECK(next && next->group && seq == 64);
+    netKeysSent(k, true, 4110, 0, bssid);
+    CHECK(netKeysDone(k, false) == 64 && !k.groupDone && k.keyFailed);
+    CHECK(!netKeysReady(k, false));
+    // Re-auth: rotated GTK succeeds, rotated IGTK fails -> netKeysReady(needIgtk=true) must be false.
+    CHECK(netKeysOffer(k, gk, 65));
+    CHECK(netKeysNext(k, &seq) && seq == 65);
+    netKeysSent(k, true, 4200, 0, bssid);
+    CHECK(netKeysDone(k, true) == 65 && k.groupDone);
+    CHECK(netKeysOffer(k, ik, 66) && !k.igtkDone);
+    CHECK(netKeysTakeIgtk(k, ikOut, seq) && seq == 66);
+    netKeysIgtkDone(k, false);
+    CHECK(!k.igtkDone && k.keyFailed && !netKeysReady(k, true) && !netKeysReady(k, false));
   }
   if (failures) {
     std::printf("net_host: %d failure(s)\n", failures);
