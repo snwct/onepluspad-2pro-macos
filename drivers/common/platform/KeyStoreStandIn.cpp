@@ -13,6 +13,9 @@
 // allowed for every client in AppleSEPKeyStore's handle check).
 // The device keybag locks with the screen (DeviceLock): loginwindow skips the password on wake when a
 // password-less unlock succeeds. The configuration (30, 31) holds only the screen-lock grace period.
+// Software FileVault / SecureToken operations (selectors 74..78, 84, 85) wrap per-user verifiers and volume
+// access tokens using PBKDF2-HMAC-SHA512 and HMAC-SHA256 keyed from /chosen/unique-chip-id, gated on
+// com.apple.keystore.filevault (root); device ownership queries return kIOReturnUnsupportedMode (no SEP LocalPolicy).
 // Key wrapping, the keybag lifecycle and the system bag's handle, UUID and generation stay behind the
 // capability whitelist (kClientPolicy). Unauthorized -uid device-state queries return kIOReturnNotFound
 // (matching upstream AppleKeyStoreState) so LocalAuthentication stays on OpenDirectory / acm_fastsim=1.
@@ -34,6 +37,7 @@
 #include <sys/dirent.h>
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
+#include <sys/random.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 
@@ -43,6 +47,8 @@ constexpr uint32_t kSelLockState = 7, kSelWrapKey = 10, kSelUnwrapKey = 11, kSel
 constexpr uint32_t kSelGetSystem = 14, kSelDeviceState = 17, kSelBagUuid = 23, kSelExtendedDeviceState = 35;
 constexpr uint32_t kSelSetConfig = 30, kSelGetConfig = 31, kSelGeneration = 40, kSelCacheFlow = 160;
 constexpr uint32_t kSelLockDevice = 8, kSelUnlockDevice = 9, kSelChangeSecret = 15, kSelLockDeviceNow = 32;
+constexpr uint32_t kSelFvNewVek = 74, kSelFvVerify = 75, kSelFvNewKek = 76;
+constexpr uint32_t kSelFvRewrap = 77, kSelFvGetSize = 78, kSelFvSetProtection = 84, kSelFvGetBlobState = 85;
 
 constexpr size_t kMinChipIdBytes = 8, kTagBytes = 8, kMaxKeyBytes = 256, kUserBlobBytes = 24;
 constexpr size_t kMaxConfigBytes = 1024;  // a configuration DER: the grace period plus a passcode or ACM handle
@@ -53,6 +59,8 @@ constexpr uint32_t kStateFlags = 4, kUnlockedState = 0, kMinUserUid = 500;
 constexpr int64_t kLockingState = 2;  // MobileKeyBag's "locking": a lock requested, its grace period running
 constexpr int32_t kStagingHandle = 1, kSessionHandle = -2, kDeviceHandle = -3;
 constexpr IOReturn kAksError = static_cast<IOReturn>(0xe00002bc);
+constexpr IOReturn kAksAuthError = static_cast<IOReturn>(0xe00002ce);  // kIOReturnNotReadable -> PlistFile invalid credentials
+constexpr IOReturn kAksUnsupported = static_cast<IOReturn>(0xe00002e6);  // kIOReturnUnsupportedMode -> ownership not supported
 constexpr IOReturn kAksNotFound = static_cast<IOReturn>(0xe00002f0);  // kIOReturnNotFound -> MobileKeyBag -8
 
 // Capabilities granted by kClientPolicy on open(). Lock state needs none.
@@ -61,6 +69,8 @@ constexpr uint32_t kCapKeys  = 1u << 1;  // wrap/unwrap keys and own session/use
 constexpr uint32_t kCapBags  = 1u << 2;  // create/save/load/set_system/unlock/lock/unload user keybags
 constexpr uint32_t kCapDevice = 1u << 3;  // lock and unlock the device keybag, change its password (8, 9, 15, 32)
 constexpr uint32_t kCapConfig = 1u << 4;  // change the configuration without a passcode (30)
+constexpr uint32_t kCapFileVault = 1u << 5;     // software FileVault / SecureToken operations (74..78, 84, 85)
+constexpr uint32_t kCapDomainSelect = 1u << 6;  // console-domain selection in aks_fv_verify_user_opts (opts & 2)
 
 struct ClientRule {
     const char *entitlement;
@@ -77,12 +87,16 @@ struct ClientRule {
 //   - BluetoothServices (root): bluetoothd
 //   - device: the tasks AppleSEPKeyStore lets lock and unlock the device keybag (client flag 0x10)
 //   - config.set: loginwindow
+//   - filevault (root): opendirectoryd, storagekitd, authd, coreauthd, keybagd, applekeystored, syspolicyd
+//   - domain.select (root): opendirectoryd, applekeystored (console domain opts & 2 in aks_fv_verify_user_opts)
 constexpr ClientRule kClientPolicy[] = {
     {"com.apple.keystore.access-keychain-keys", nullptr, false, kCapState | kCapKeys},
     {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid", true, kCapState | kCapBags},
     {"com.apple.BluetoothServices", nullptr, true, kCapState},
     {"com.apple.keystore.device", nullptr, false, kCapDevice},
     {"com.apple.keystore.config.set", nullptr, false, kCapConfig},
+    {"com.apple.keystore.filevault", nullptr, true, kCapFileVault},
+    {"com.apple.keystore.domain.select", nullptr, true, kCapDomainSelect},
 };
 
 void wipe(void *buf, size_t n)
@@ -90,6 +104,14 @@ void wipe(void *buf, size_t n)
     volatile uint8_t *p = static_cast<volatile uint8_t *>(buf);
     for (size_t i = 0; i < n; ++i)
         p[i] = 0;
+}
+
+bool ctEqual(const uint8_t *a, const uint8_t *b, size_t n)
+{
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < n; ++i)
+        diff = static_cast<uint8_t>(diff | static_cast<uint8_t>(a[i] ^ b[i]));
+    return diff == 0;
 }
 
 void putLe32(uint8_t out[4], uint32_t v)
@@ -792,17 +814,18 @@ void hmacBlock(const SHA512_CTX &inner, const SHA512_CTX &outer, uint8_t block[S
     wipe(&ctx, sizeof(ctx));
 }
 
-// PBKDF2-HMAC-SHA512 (RFC 8018 5.2), compared in constant time.
-bool passwordMatches(const uint8_t *password, size_t len, const ShadowHash &hash)
+// PBKDF2-HMAC-SHA512 (RFC 8018 5.2).
+void pbkdf2Sha512(const uint8_t *password, size_t len, const uint8_t *salt, size_t saltLen, int64_t iterations,
+                  uint8_t *out, size_t outLen)
 {
     uint8_t key[SHA512_BLOCK_LENGTH] = {}, pad[SHA512_BLOCK_LENGTH], u[SHA512_DIGEST_LENGTH];
-    uint8_t t[SHA512_DIGEST_LENGTH], diff = 0;
+    uint8_t t[SHA512_DIGEST_LENGTH];
     SHA512_CTX inner, outer, ctx;
     if (len > SHA512_BLOCK_LENGTH) {
         SHA512_Init(&ctx);
         SHA512_Update(&ctx, password, len);
         SHA512_Final(key, &ctx);
-    } else {
+    } else if (len) {
         memcpy(key, password, len);
     }
     for (size_t i = 0; i < sizeof(pad); ++i)
@@ -813,23 +836,28 @@ bool passwordMatches(const uint8_t *password, size_t len, const ShadowHash &hash
         pad[i] = key[i] ^ 0x5c;
     SHA512_Init(&outer);
     SHA512_Update(&outer, pad, sizeof(pad));
-    for (uint8_t block = 1; block <= kEntropyBytes / SHA512_DIGEST_LENGTH; ++block) {
-        const uint8_t index[4] = {0, 0, 0, block};
+    uint32_t block = 1;
+    for (size_t off = 0; off < outLen; off += SHA512_DIGEST_LENGTH, ++block) {
+        const uint8_t index[4] = {
+            static_cast<uint8_t>(block >> 24), static_cast<uint8_t>(block >> 16),
+            static_cast<uint8_t>(block >> 8), static_cast<uint8_t>(block),
+        };
         ctx = inner;
-        SHA512_Update(&ctx, hash.salt, kSaltBytes);
+        if (saltLen)
+            SHA512_Update(&ctx, salt, saltLen);
         SHA512_Update(&ctx, index, sizeof(index));
         SHA512_Final(u, &ctx);
         ctx = outer;
         SHA512_Update(&ctx, u, sizeof(u));
         SHA512_Final(u, &ctx);
         memcpy(t, u, sizeof(t));
-        for (int64_t round = 1; round < hash.iterations; ++round) {
+        for (int64_t round = 1; round < iterations; ++round) {
             hmacBlock(inner, outer, u);
             for (size_t i = 0; i < sizeof(t); ++i)
                 t[i] ^= u[i];
         }
-        for (size_t i = 0; i < sizeof(t); ++i)
-            diff |= static_cast<uint8_t>(t[i] ^ hash.entropy[(block - 1) * SHA512_DIGEST_LENGTH + i]);
+        const size_t take = outLen - off < SHA512_DIGEST_LENGTH ? outLen - off : SHA512_DIGEST_LENGTH;
+        memcpy(out + off, t, take);
     }
     wipe(key, sizeof(key));
     wipe(pad, sizeof(pad));
@@ -838,7 +866,56 @@ bool passwordMatches(const uint8_t *password, size_t len, const ShadowHash &hash
     wipe(&inner, sizeof(inner));
     wipe(&outer, sizeof(outer));
     wipe(&ctx, sizeof(ctx));
-    return !diff;
+}
+
+// PBKDF2-HMAC-SHA512 (RFC 8018 5.2), compared in constant time.
+bool passwordMatches(const uint8_t *password, size_t len, const ShadowHash &hash)
+{
+    uint8_t derived[kEntropyBytes];
+    pbkdf2Sha512(password, len, hash.salt, kSaltBytes, hash.iterations, derived, sizeof(derived));
+    const bool ok = ctEqual(derived, hash.entropy, sizeof(derived));
+    wipe(derived, sizeof(derived));
+    return ok;
+}
+
+constexpr size_t kSha256BlockBytes = 64;
+
+struct ByteSpan {
+    const uint8_t *data;
+    size_t len;
+};
+
+void hmacSha256(const uint8_t *key, size_t keyLen, const ByteSpan *chunks, size_t count,
+                uint8_t out[SHA256_DIGEST_LENGTH])
+{
+    uint8_t k[kSha256BlockBytes] = {}, pad[kSha256BlockBytes], inner[SHA256_DIGEST_LENGTH];
+    SHA256_CTX ctx;
+    if (keyLen > sizeof(k)) {
+        SHA256_Init(&ctx);
+        SHA256_Update(&ctx, key, keyLen);
+        SHA256_Final(k, &ctx);
+    } else if (keyLen) {
+        memcpy(k, key, keyLen);
+    }
+    for (size_t i = 0; i < sizeof(pad); ++i)
+        pad[i] = k[i] ^ 0x36;
+    SHA256_Init(&ctx);
+    SHA256_Update(&ctx, pad, sizeof(pad));
+    for (size_t i = 0; i < count; ++i) {
+        if (chunks[i].len)
+            SHA256_Update(&ctx, chunks[i].data, chunks[i].len);
+    }
+    SHA256_Final(inner, &ctx);
+    for (size_t i = 0; i < sizeof(pad); ++i)
+        pad[i] = k[i] ^ 0x5c;
+    SHA256_Init(&ctx);
+    SHA256_Update(&ctx, pad, sizeof(pad));
+    SHA256_Update(&ctx, inner, sizeof(inner));
+    SHA256_Final(out, &ctx);
+    wipe(k, sizeof(k));
+    wipe(pad, sizeof(pad));
+    wipe(inner, sizeof(inner));
+    wipe(&ctx, sizeof(ctx));
 }
 
 // The grace period runs on the continuous clock, which counts sleep; its expiry timer runs on the absolute clock,
@@ -1181,7 +1258,19 @@ struct DerWriter {
     size_t cap, n = 0;
     bool ok = true;
     void put(uint8_t b) { if (n < cap) p[n++] = b; else ok = false; }
-    void len(size_t l) { if (l < 0x80) put(static_cast<uint8_t>(l)); else { put(0x81); put(static_cast<uint8_t>(l)); } }
+    void putBytes(const uint8_t *s, size_t l) { for (size_t i = 0; i < l; ++i) put(s[i]); }
+    static size_t lenWidth(size_t l) { return l < 0x80 ? 1 : 2; }
+    void len(size_t l)
+    {
+        if (l < 0x80) {
+            put(static_cast<uint8_t>(l));
+        } else if (l < 0x100) {
+            put(0x81);
+            put(static_cast<uint8_t>(l));
+        } else {
+            ok = false;
+        }
+    }
 };
 
 // Minimal big-endian two's-complement ASN.1 DER INTEGER content for signed 64-bit values (including negative -uid handles).
@@ -1212,34 +1301,39 @@ size_t derIntegerContent(int64_t v, uint8_t out[9])
 
 struct DerEntry {
     const char *key;
-    int64_t value;
+    int64_t value = 0;
+    const uint8_t *bytes = nullptr;
+    size_t len = 0;
 };
 
-// libaks dictionary: SET { SEQUENCE { UTF8String key, INTEGER value } ... }.
+// libaks dictionary: SET { SEQUENCE { UTF8String key, INTEGER | OCTET STRING value } ... }.
 template <size_t N>
 size_t encodeDerDict(const DerEntry (&entries)[N], uint8_t *out, size_t capacity)
 {
     size_t total = 0;
     for (const DerEntry &e : entries) {
         uint8_t c[9];
-        total += 2 + (2 + strlen(e.key)) + (2 + derIntegerContent(e.value, c));
+        const size_t kl = strlen(e.key);
+        const size_t vl = e.bytes ? e.len : derIntegerContent(e.value, c);
+        const size_t body = (1 + DerWriter::lenWidth(kl) + kl) + (1 + DerWriter::lenWidth(vl) + vl);
+        total += 1 + DerWriter::lenWidth(body) + body;
     }
     DerWriter w{out, capacity};
     w.put(0x31);
     w.len(total);
     for (const DerEntry &e : entries) {
         uint8_t c[9];
-        size_t kl = strlen(e.key), il = derIntegerContent(e.value, c);
+        const size_t kl = strlen(e.key);
+        const size_t vl = e.bytes ? e.len : derIntegerContent(e.value, c);
+        const size_t body = (1 + DerWriter::lenWidth(kl) + kl) + (1 + DerWriter::lenWidth(vl) + vl);
         w.put(0x30);
-        w.len((2 + kl) + (2 + il));
+        w.len(body);
         w.put(0x0c);
-        w.put(static_cast<uint8_t>(kl));
-        for (size_t i = 0; i < kl; ++i)
-            w.put(static_cast<uint8_t>(e.key[i]));
-        w.put(0x02);
-        w.put(static_cast<uint8_t>(il));
-        for (size_t i = 0; i < il; ++i)
-            w.put(c[i]);
+        w.len(kl);
+        w.putBytes(reinterpret_cast<const uint8_t *>(e.key), kl);
+        w.put(e.bytes ? 0x04 : 0x02);
+        w.len(vl);
+        w.putBytes(e.bytes ? e.bytes : c, vl);
     }
     return w.ok ? w.n : 0;
 }
@@ -1251,7 +1345,7 @@ size_t encodeDeviceState(uint8_t *out, size_t capacity, int64_t ss, int64_t sls,
     return encodeDerDict(entries, out, capacity);
 }
 
-// One DER tag and length at p[at], short form or one/two length bytes; at moves to the contents.
+// One canonical DER tag and length at p[at], short form or 1/2-byte definite length; at moves to the contents.
 bool derHeader(const uint8_t *p, size_t end, size_t &at, uint8_t &tag, size_t &len)
 {
     if (end - at < 2)
@@ -1262,9 +1356,13 @@ bool derHeader(const uint8_t *p, size_t end, size_t &at, uint8_t &tag, size_t &l
         len = first;
     } else if (first == 0x81 && end - at >= 1) {
         len = p[at++];
+        if (len < 0x80)
+            return false;
     } else if (first == 0x82 && end - at >= 2) {
         len = (static_cast<size_t>(p[at]) << 8) | p[at + 1];
         at += 2;
+        if (len < 0x100)
+            return false;
     } else {
         return false;
     }
@@ -1328,6 +1426,302 @@ bool parseConfigChange(const uint8_t *p, size_t n, ConfigChange &change)
     }
     return true;
 }
+
+// Software FileVault / SecureToken verifier (KEK) and access token (VEK) blobs, 128 bytes fixed:
+//   [0..3]     magic ("EFV1" verifier, "EFT1" access token)
+//   [4..7]     key type (1 = access token, 2 = verifier)
+//   [8..11]    flags (bit 27 = unbound on an unbound access token; 0 otherwise)
+//   [12..15]   version (1)
+//   [16..31]   id (user UUID or access-token UUID)
+//   [32..47]   kid (random key UUID)
+//   [48..63]   salt (16-byte random salt; first 8 bytes reported as "sr")
+//   [64..95]   wrapped 32-byte key (KEK in verifier, VEK in access token)
+//   [96..111]  16-byte Encrypt-then-MAC inner HMAC-SHA256 over [0..95] (under PBKDF2 password key or token binding key)
+//   [112..127] 16-byte outer device HMAC-SHA256 over [0..111] (under deviceKey for passwordless blob validation)
+constexpr uint32_t kFvTypeAccessToken = 1, kFvTypeVerifier = 2;
+constexpr uint32_t kFvOpBindAccessToken = 3, kFvOpGrantOwnership = 16, kFvOpOwnersExist = 17;
+constexpr uint32_t kFvFlagUnbound = 1u << 27;
+constexpr uint32_t kFvVerifyOptConsoleDomain = 1u << 1;
+constexpr uint32_t kFvBlobVersion = 1;
+constexpr size_t kFvUuidBytes = 16, kFvSaltBytes = 16, kFvSrBytes = 8, kFvKeyBytes = 32, kFvMacBytes = 16;
+constexpr size_t kFvIdOff = 16, kFvKidOff = 32, kFvSaltOff = 48, kFvWrappedOff = 64;
+constexpr size_t kFvInnerTagOff = 96, kFvDevTagOff = 112, kFvBlobBytes = 128;
+constexpr size_t kFvParamsBytes = 24;   // sizeof(aks_fv_param_s)
+constexpr size_t kMaxFvDerBytes = 4096;  // AppleKeyStore.framework aks_fv_* DER buffer cap
+constexpr int64_t kFvPbkdf2Iterations = 100000;  // matches image/seed_settings.py ShadowHash rounds
+
+struct DerSlice {
+    const uint8_t *data = nullptr;
+    size_t len = 0;
+};
+
+// Parses SEQUENCE { OCTET_STRING[0], ..., OCTET_STRING[count - 1] } consuming all n bytes.
+bool parseDerOctetSeq(const uint8_t *p, size_t n, DerSlice *items, size_t count)
+{
+    size_t at = 0, seqLen = 0;
+    uint8_t tag = 0;
+    if (!p || !derHeader(p, n, at, tag, seqLen) || tag != 0x30 || at + seqLen != n)
+        return false;
+    for (size_t i = 0; i < count; ++i) {
+        size_t len = 0;
+        if (!derHeader(p, n, at, tag, len) || tag != 0x04)
+            return false;
+        items[i] = DerSlice{p + at, len};
+        at += len;
+    }
+    return at == n;
+}
+
+// AppleSEPKeyStore::_der_utils_decode_fv_params accepts <= sizeof(aks_fv_param_s) and zero-pads shorter inputs.
+bool validFvParams(const DerSlice &params)
+{
+    return params.len <= kFvParamsBytes;
+}
+
+size_t encodeDerOctetSeq1(const uint8_t *item, size_t itemLen, uint8_t *out, size_t cap)
+{
+    const size_t inner = 1 + DerWriter::lenWidth(itemLen) + itemLen;
+    DerWriter w{out, cap};
+    w.put(0x30);
+    w.len(inner);
+    w.put(0x04);
+    w.len(itemLen);
+    w.putBytes(item, itemLen);
+    return w.ok ? w.n : 0;
+}
+
+void fvXorKey(const uint8_t key[SHA256_DIGEST_LENGTH], const uint8_t salt[kFvSaltBytes],
+              const uint8_t in[kFvKeyBytes], uint8_t out[kFvKeyBytes])
+{
+    static const uint8_t kDomain[] = "FV-XOR";
+    const ByteSpan chunks[] = {{kDomain, sizeof(kDomain) - 1}, {salt, kFvSaltBytes}};
+    uint8_t mask[SHA256_DIGEST_LENGTH];
+    hmacSha256(key, SHA256_DIGEST_LENGTH, chunks, 2, mask);
+    for (size_t i = 0; i < kFvKeyBytes; ++i)
+        out[i] = in[i] ^ mask[i];
+    wipe(mask, sizeof(mask));
+}
+
+void fvDeviceMac(const uint8_t devKey[SHA256_DIGEST_LENGTH], const uint8_t blob[kFvDevTagOff],
+                 uint8_t tagOut[kFvMacBytes])
+{
+    static const uint8_t kDomain[] = "FV-DMAC";
+    const ByteSpan chunks[] = {{kDomain, sizeof(kDomain) - 1}, {blob, kFvDevTagOff}};
+    uint8_t digest[SHA256_DIGEST_LENGTH];
+    hmacSha256(devKey, SHA256_DIGEST_LENGTH, chunks, 2, digest);
+    memcpy(tagOut, digest, kFvMacBytes);
+    wipe(digest, sizeof(digest));
+}
+
+void fvDerivePasswordKey(const uint8_t devKey[SHA256_DIGEST_LENGTH], const uint8_t uuid[kFvUuidBytes],
+                         const uint8_t salt[kFvSaltBytes], const uint8_t *passcode, size_t pwLen,
+                         uint8_t outKey[SHA256_DIGEST_LENGTH])
+{
+    static const uint8_t kDomain[] = "FV-SALT";
+    const ByteSpan chunks[] = {{kDomain, sizeof(kDomain) - 1}, {uuid, kFvUuidBytes}, {salt, kFvSaltBytes}};
+    uint8_t salted[SHA256_DIGEST_LENGTH];
+    hmacSha256(devKey, SHA256_DIGEST_LENGTH, chunks, 3, salted);
+    pbkdf2Sha512(passcode, pwLen, salted, sizeof(salted), kFvPbkdf2Iterations, outKey, SHA256_DIGEST_LENGTH);
+    wipe(salted, sizeof(salted));
+}
+
+void fvDeriveTokenKey(const uint8_t devKey[SHA256_DIGEST_LENGTH], const uint8_t *kek,
+                      const uint8_t uuid[kFvUuidBytes], const uint8_t kid[kFvUuidBytes],
+                      uint8_t outKey[SHA256_DIGEST_LENGTH])
+{
+    if (kek) {
+        static const uint8_t kDomain[] = "FV-BIND";
+        const ByteSpan chunks[] = {{kDomain, sizeof(kDomain) - 1}, {kek, kFvKeyBytes},
+                                   {uuid, kFvUuidBytes}, {kid, kFvUuidBytes}};
+        hmacSha256(devKey, SHA256_DIGEST_LENGTH, chunks, 4, outKey);
+    } else {
+        static const uint8_t kDomain[] = "FV-UNBD";
+        const ByteSpan chunks[] = {{kDomain, sizeof(kDomain) - 1}, {uuid, kFvUuidBytes}, {kid, kFvUuidBytes}};
+        hmacSha256(devKey, SHA256_DIGEST_LENGTH, chunks, 3, outKey);
+    }
+}
+
+void fvInnerMac(const uint8_t key[SHA256_DIGEST_LENGTH], const char *domain, const uint8_t blob[kFvInnerTagOff],
+                uint8_t tagOut[kFvMacBytes])
+{
+    const ByteSpan chunks[] = {{reinterpret_cast<const uint8_t *>(domain), strlen(domain)}, {blob, kFvInnerTagOff}};
+    uint8_t digest[SHA256_DIGEST_LENGTH];
+    hmacSha256(key, SHA256_DIGEST_LENGTH, chunks, 2, digest);
+    memcpy(tagOut, digest, kFvMacBytes);
+    wipe(digest, sizeof(digest));
+}
+
+bool fvValidateBlob(const uint8_t devKey[SHA256_DIGEST_LENGTH], const uint8_t *blob, size_t len, uint32_t expectedType)
+{
+    if (!blob || len != kFvBlobBytes)
+        return false;
+    const uint32_t type = getLe32(blob + 4);
+    const uint32_t flags = getLe32(blob + 8);
+    const uint32_t version = getLe32(blob + 12);
+    if (version != kFvBlobVersion || (expectedType && type != expectedType))
+        return false;
+    if (type == kFvTypeVerifier) {
+        if (memcmp(blob, "EFV1", 4) != 0 || flags != 0)
+            return false;
+    } else if (type == kFvTypeAccessToken) {
+        if (memcmp(blob, "EFT1", 4) != 0 || (flags != 0 && flags != kFvFlagUnbound))
+            return false;
+    } else {
+        return false;
+    }
+    uint8_t expected[kFvMacBytes];
+    fvDeviceMac(devKey, blob, expected);
+    const bool ok = ctEqual(expected, blob + kFvDevTagOff, kFvMacBytes);
+    wipe(expected, sizeof(expected));
+    return ok;
+}
+
+void fvEncodeVerifier(const uint8_t devKey[SHA256_DIGEST_LENGTH], const uint8_t uuid[kFvUuidBytes],
+                      const uint8_t kid[kFvUuidBytes], const uint8_t *passcode, size_t pwLen,
+                      const uint8_t kek[kFvKeyBytes], uint8_t out[kFvBlobBytes])
+{
+    memcpy(out, "EFV1", 4);
+    putLe32(out + 4, kFvTypeVerifier);
+    putLe32(out + 8, 0);
+    putLe32(out + 12, kFvBlobVersion);
+    memcpy(out + kFvIdOff, uuid, kFvUuidBytes);
+    memcpy(out + kFvKidOff, kid, kFvUuidBytes);
+    read_random(out + kFvSaltOff, static_cast<unsigned int>(kFvSaltBytes));
+    uint8_t pwKey[SHA256_DIGEST_LENGTH];
+    fvDerivePasswordKey(devKey, uuid, out + kFvSaltOff, passcode, pwLen, pwKey);
+    fvXorKey(pwKey, out + kFvSaltOff, kek, out + kFvWrappedOff);
+    fvInnerMac(pwKey, "FV-VTAG", out, out + kFvInnerTagOff);
+    wipe(pwKey, sizeof(pwKey));
+    fvDeviceMac(devKey, out, out + kFvDevTagOff);
+}
+
+IOReturn fvUnwrapVerifier(const uint8_t devKey[SHA256_DIGEST_LENGTH], const uint8_t *blob, size_t len,
+                          const uint8_t *passcode, size_t pwLen, uint8_t kekOut[kFvKeyBytes])
+{
+    if (!fvValidateBlob(devKey, blob, len, kFvTypeVerifier))
+        return kAksError;
+    uint8_t pwKey[SHA256_DIGEST_LENGTH], tag[kFvMacBytes];
+    fvDerivePasswordKey(devKey, blob + kFvIdOff, blob + kFvSaltOff, passcode, pwLen, pwKey);
+    fvInnerMac(pwKey, "FV-VTAG", blob, tag);
+    const bool ok = ctEqual(tag, blob + kFvInnerTagOff, kFvMacBytes);
+    if (ok)
+        fvXorKey(pwKey, blob + kFvSaltOff, blob + kFvWrappedOff, kekOut);
+    wipe(pwKey, sizeof(pwKey));
+    wipe(tag, sizeof(tag));
+    return ok ? kIOReturnSuccess : kAksAuthError;
+}
+
+void fvEncodeAccessToken(const uint8_t devKey[SHA256_DIGEST_LENGTH], const uint8_t uuid[kFvUuidBytes],
+                         const uint8_t kid[kFvUuidBytes], const uint8_t *kek, const uint8_t vek[kFvKeyBytes],
+                         uint8_t out[kFvBlobBytes])
+{
+    memcpy(out, "EFT1", 4);
+    putLe32(out + 4, kFvTypeAccessToken);
+    putLe32(out + 8, kek ? 0 : kFvFlagUnbound);
+    putLe32(out + 12, kFvBlobVersion);
+    memcpy(out + kFvIdOff, uuid, kFvUuidBytes);
+    memcpy(out + kFvKidOff, kid, kFvUuidBytes);
+    read_random(out + kFvSaltOff, static_cast<unsigned int>(kFvSaltBytes));
+    uint8_t bindKey[SHA256_DIGEST_LENGTH];
+    fvDeriveTokenKey(devKey, kek, uuid, kid, bindKey);
+    fvXorKey(bindKey, out + kFvSaltOff, vek, out + kFvWrappedOff);
+    fvInnerMac(bindKey, kek ? "FV-BTAG" : "FV-UTAG", out, out + kFvInnerTagOff);
+    wipe(bindKey, sizeof(bindKey));
+    fvDeviceMac(devKey, out, out + kFvDevTagOff);
+}
+
+// Verifies (and when vekOut != nullptr, unwraps) a bound (kek != nullptr) or unbound (kek == nullptr) access token.
+IOReturn fvUnwrapAccessToken(const uint8_t devKey[SHA256_DIGEST_LENGTH], const uint8_t *blob, size_t len,
+                             const uint8_t *kek, uint8_t *vekOut)
+{
+    if (!fvValidateBlob(devKey, blob, len, kFvTypeAccessToken))
+        return kAksError;
+    const uint32_t wantFlags = kek ? 0 : kFvFlagUnbound;
+    const IOReturn mismatchErr = kek ? kAksAuthError : kAksError;
+    if (getLe32(blob + 8) != wantFlags)
+        return mismatchErr;
+    uint8_t tokKey[SHA256_DIGEST_LENGTH], tag[kFvMacBytes];
+    fvDeriveTokenKey(devKey, kek, blob + kFvIdOff, blob + kFvKidOff, tokKey);
+    fvInnerMac(tokKey, kek ? "FV-BTAG" : "FV-UTAG", blob, tag);
+    const bool ok = ctEqual(tag, blob + kFvInnerTagOff, kFvMacBytes);
+    if (ok && vekOut)
+        fvXorKey(tokKey, blob + kFvSaltOff, blob + kFvWrappedOff, vekOut);
+    wipe(tokKey, sizeof(tokKey));
+    wipe(tag, sizeof(tag));
+    return ok ? kIOReturnSuccess : mismatchErr;
+}
+
+IOReturn fvBindAccessToken(const uint8_t devKey[SHA256_DIGEST_LENGTH], const uint8_t *unboundBlob, size_t len,
+                           const uint8_t kek[kFvKeyBytes], uint8_t boundOut[kFvBlobBytes])
+{
+    uint8_t vek[kFvKeyBytes];
+    const IOReturn rc = fvUnwrapAccessToken(devKey, unboundBlob, len, nullptr, vek);
+    if (rc == kIOReturnSuccess)
+        fvEncodeAccessToken(devKey, unboundBlob + kFvIdOff, unboundBlob + kFvKidOff, kek, vek, boundOut);
+    wipe(vek, sizeof(vek));
+    return rc;
+}
+
+// Encodes decode_fv_blob_state's DER SET dictionary for a validated FileVault blob.
+size_t encodeFvBlobState(const uint8_t blob[kFvBlobBytes], uint8_t *out, size_t cap)
+{
+    const DerEntry entries[] = {
+        {"kt", static_cast<int64_t>(getLe32(blob + 4))},
+        {"kid", 0, blob + kFvKidOff, kFvUuidBytes},
+        {"id", 0, blob + kFvIdOff, kFvUuidBytes},
+        {"f", static_cast<int64_t>(getLe32(blob + 8))},
+        {"kv", static_cast<int64_t>(getLe32(blob + 12))},
+        {"sr", 0, blob + kFvSaltOff, kFvSrBytes},
+        {"sfa", 0}, {"sfao", 0}, {"mua", 0}, {"sb", 0}, {"sbo", 0}, {"vgsg", 0},
+    };
+    return encodeDerDict(entries, out, cap);
+}
+
+struct FvDerBuf {
+    uint8_t *data = nullptr;
+    size_t len = 0;
+
+    FvDerBuf() = default;
+    FvDerBuf(const FvDerBuf &) = delete;
+    FvDerBuf &operator=(const FvDerBuf &) = delete;
+    ~FvDerBuf()
+    {
+        if (data) {
+            wipe(data, len);
+            IOFreeData(data, len);
+        }
+    }
+
+    IOReturn copyinFrom(uint64_t addr, uint64_t ulen)
+    {
+        if (!ulen || ulen > kMaxFvDerBytes)
+            return kIOReturnBadArgument;
+        data = static_cast<uint8_t *>(IOMallocData(static_cast<size_t>(ulen)));
+        if (!data)
+            return kIOReturnNoMemory;
+        len = static_cast<size_t>(ulen);
+        if (copyin(static_cast<user_addr_t>(addr), data, len) != 0)
+            return kIOReturnBadArgument;
+        return kIOReturnSuccess;
+    }
+
+    IOReturn readFromArgs(IOExternalMethodArguments *args)
+    {
+        const size_t n = args->structureInputDescriptor ? args->structureInputDescriptor->getLength()
+                                                        : args->structureInputSize;
+        if (!n || n > kMaxFvDerBytes)
+            return kIOReturnBadArgument;
+        data = static_cast<uint8_t *>(IOMallocData(n));
+        if (!data)
+            return kIOReturnNoMemory;
+        len = n;
+        size_t got = 0;
+        const IOReturn rc = readInput(args, data, len, got);
+        if (rc != kIOReturnSuccess || got != len)
+            return rc != kIOReturnSuccess ? rc : kIOReturnBadArgument;
+        return kIOReturnSuccess;
+    }
+};
 
 bool hasEntitlement(task_t task, const char *name)
 {
@@ -1715,6 +2109,256 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         return n ? writeOutput(args, der, n) : kIOReturnNoSpace;
     }
 
+    static IOReturn writeFvBlobOut(IOExternalMethodArguments *args, const uint8_t blob[kFvBlobBytes])
+    {
+        uint8_t der[kFvBlobBytes + 16];
+        const size_t n = encodeDerOctetSeq1(blob, kFvBlobBytes, der, sizeof(der));
+        const IOReturn rc = n ? writeOutput(args, der, n) : kIOReturnNoSpace;
+        wipe(der, sizeof(der));
+        return rc;
+    }
+
+    // aks_fv_get_size (78): scalar type (1 = access token, 2 = verifier); struct in: SEQUENCE { params }; scalar out: size.
+    IOReturn fvGetSize(IOExternalMethodArguments *args) const
+    {
+        if (!hasCap(kCapFileVault))
+            return kIOReturnNotPermitted;
+        if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 1 || !args->scalarOutput)
+            return kIOReturnBadArgument;
+        uint8_t inBuf[64];
+        size_t inLen = 0;
+        IOReturn rc = readInput(args, inBuf, sizeof(inBuf), inLen);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        DerSlice items[1];
+        if (!parseDerOctetSeq(inBuf, inLen, items, 1) || !validFvParams(items[0]))
+            return kIOReturnBadArgument;
+        const uint64_t type = args->scalarInput[0];
+        if (type != kFvTypeAccessToken && type != kFvTypeVerifier)
+            return kIOReturnBadArgument;
+        args->scalarOutput[0] = kFvBlobBytes;
+        return kIOReturnSuccess;
+    }
+
+    // aks_fv_new_kek / aks_fv_new_verifier (76): scalars (opts, der_addr, der_len);
+    // DER: SEQUENCE { params, passcode, uuid(16) }; struct out: SEQUENCE { verifier_blob }.
+    // Low 32 bits of opts (key options such as protection class) are not enforced on unencrypted volumes.
+    IOReturn fvNewKek(IOExternalMethodArguments *args) const
+    {
+        if (!hasCap(kCapFileVault))
+            return kIOReturnNotPermitted;
+        if (args->scalarInputCount != 3 || !args->scalarInput || args->scalarOutputCount != 0 ||
+            (args->scalarInput[0] >> 32) != 0)
+            return kIOReturnBadArgument;
+        FvDerBuf der;
+        IOReturn rc = der.copyinFrom(args->scalarInput[1], args->scalarInput[2]);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        DerSlice items[3];
+        uint8_t dev[SHA256_DIGEST_LENGTH], kek[kFvKeyBytes], kid[kFvUuidBytes], blob[kFvBlobBytes];
+        if (!parseDerOctetSeq(der.data, der.len, items, 3) || !validFvParams(items[0]) ||
+            items[1].len > kMaxSecretBytes || items[2].len != kFvUuidBytes) {
+            rc = kIOReturnBadArgument;
+        } else if (!deviceKey(dev)) {
+            rc = kAksError;
+        } else {
+            read_random(kek, static_cast<unsigned int>(sizeof(kek)));
+            read_random(kid, static_cast<unsigned int>(sizeof(kid)));
+            fvEncodeVerifier(dev, items[2].data, kid, items[1].data, items[1].len, kek, blob);
+            rc = writeFvBlobOut(args, blob);
+        }
+        wipe(dev, sizeof(dev));
+        wipe(kek, sizeof(kek));
+        wipe(kid, sizeof(kid));
+        wipe(blob, sizeof(blob));
+        return rc;
+    }
+
+    // aks_fv_new_vek / aks_fv_new_access_token (74): scalars (der_addr, der_len);
+    // DER: SEQUENCE { params, passcode, verifier_or_empty, token_uuid(16) }; struct out: SEQUENCE { token_blob }.
+    // Raw VEK key bytes are intentionally omitted (FileVault volume encryption is unsupported; SecureToken callers pass key_out == NULL).
+    IOReturn fvNewVek(IOExternalMethodArguments *args) const
+    {
+        if (!hasCap(kCapFileVault))
+            return kIOReturnNotPermitted;
+        if (args->scalarInputCount != 2 || !args->scalarInput || args->scalarOutputCount != 0)
+            return kIOReturnBadArgument;
+        FvDerBuf der;
+        IOReturn rc = der.copyinFrom(args->scalarInput[0], args->scalarInput[1]);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        DerSlice items[4];
+        uint8_t dev[SHA256_DIGEST_LENGTH], kek[kFvKeyBytes], vek[kFvKeyBytes], kid[kFvUuidBytes], blob[kFvBlobBytes];
+        if (!parseDerOctetSeq(der.data, der.len, items, 4) || !validFvParams(items[0]) ||
+            items[1].len > kMaxSecretBytes || items[3].len != kFvUuidBytes ||
+            (items[2].len == 0 && items[1].len != 0)) {
+            rc = kIOReturnBadArgument;
+        } else if (!deviceKey(dev)) {
+            rc = kAksError;
+        } else {
+            const uint8_t *bindKek = nullptr;
+            rc = kIOReturnSuccess;
+            if (items[2].len != 0) {
+                rc = fvUnwrapVerifier(dev, items[2].data, items[2].len, items[1].data, items[1].len, kek);
+                bindKek = kek;
+            }
+            if (rc == kIOReturnSuccess) {
+                read_random(vek, static_cast<unsigned int>(sizeof(vek)));
+                read_random(kid, static_cast<unsigned int>(sizeof(kid)));
+                fvEncodeAccessToken(dev, items[3].data, kid, bindKek, vek, blob);
+                rc = writeFvBlobOut(args, blob);
+            }
+        }
+        wipe(dev, sizeof(dev));
+        wipe(kek, sizeof(kek));
+        wipe(vek, sizeof(vek));
+        wipe(kid, sizeof(kid));
+        wipe(blob, sizeof(blob));
+        return rc;
+    }
+
+    // aks_fv_rewrap_verifier (77): scalars (der_addr, der_len);
+    // DER: SEQUENCE { params, old_passcode, old_verifier, new_uuid(16), new_passcode }; struct out: SEQUENCE { new_verifier }.
+    IOReturn fvRewrap(IOExternalMethodArguments *args) const
+    {
+        if (!hasCap(kCapFileVault))
+            return kIOReturnNotPermitted;
+        if (args->scalarInputCount != 2 || !args->scalarInput || args->scalarOutputCount != 0)
+            return kIOReturnBadArgument;
+        FvDerBuf der;
+        IOReturn rc = der.copyinFrom(args->scalarInput[0], args->scalarInput[1]);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        DerSlice items[5];
+        uint8_t dev[SHA256_DIGEST_LENGTH], kek[kFvKeyBytes], kid[kFvUuidBytes], blob[kFvBlobBytes];
+        if (!parseDerOctetSeq(der.data, der.len, items, 5) || !validFvParams(items[0]) ||
+            items[1].len > kMaxSecretBytes || items[3].len != kFvUuidBytes || items[4].len > kMaxSecretBytes) {
+            rc = kIOReturnBadArgument;
+        } else if (!deviceKey(dev)) {
+            rc = kAksError;
+        } else {
+            rc = fvUnwrapVerifier(dev, items[2].data, items[2].len, items[1].data, items[1].len, kek);
+            if (rc == kIOReturnSuccess) {
+                read_random(kid, static_cast<unsigned int>(sizeof(kid)));
+                fvEncodeVerifier(dev, items[3].data, kid, items[4].data, items[4].len, kek, blob);
+                rc = writeFvBlobOut(args, blob);
+            }
+        }
+        wipe(dev, sizeof(dev));
+        wipe(kek, sizeof(kek));
+        wipe(kid, sizeof(kid));
+        wipe(blob, sizeof(blob));
+        return rc;
+    }
+
+    // aks_fv_verify_user_opts (75): scalars (der_addr, der_len, opts);
+    // DER: SEQUENCE { params, passcode, verifier, access_token, acm_data }; struct out: empty SEQUENCE {} (no raw VEK export).
+    IOReturn fvVerify(IOExternalMethodArguments *args) const
+    {
+        if (!hasCap(kCapFileVault))
+            return kIOReturnNotPermitted;
+        if (args->scalarInputCount != 3 || !args->scalarInput || args->scalarOutputCount != 0 ||
+            (args->scalarInput[2] >> 32) != 0)
+            return kIOReturnBadArgument;
+        if ((args->scalarInput[2] & kFvVerifyOptConsoleDomain) != 0 && !hasCap(kCapDomainSelect))
+            return kIOReturnNotPermitted;
+        FvDerBuf der;
+        IOReturn rc = der.copyinFrom(args->scalarInput[0], args->scalarInput[1]);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        DerSlice items[5];
+        uint8_t dev[SHA256_DIGEST_LENGTH], kek[kFvKeyBytes];
+        if (!parseDerOctetSeq(der.data, der.len, items, 5) || !validFvParams(items[0]) ||
+            items[1].len > kMaxSecretBytes) {
+            rc = kIOReturnBadArgument;
+        } else if (items[4].len != 0) {
+            // Only the Secure Enclave can validate an ACM context (matches unlockDevice).
+            rc = kIOReturnNotPermitted;
+        } else if (!deviceKey(dev)) {
+            rc = kAksError;
+        } else {
+            rc = fvUnwrapVerifier(dev, items[2].data, items[2].len, items[1].data, items[1].len, kek);
+            if (rc == kIOReturnSuccess)
+                rc = fvUnwrapAccessToken(dev, items[3].data, items[3].len, kek, nullptr);
+            if (rc == kIOReturnSuccess) {
+                static const uint8_t kEmptySeq[2] = {0x30, 0x00};
+                rc = writeOutput(args, kEmptySeq, sizeof(kEmptySeq));
+            }
+        }
+        wipe(dev, sizeof(dev));
+        wipe(kek, sizeof(kek));
+        return rc;
+    }
+
+    // aks_fv_set_protection (84): scalars (op, flags, der_addr, der_len);
+    // DER: SEQUENCE { params, arg3, arg4, arg5 }.
+    // op 3 (aks_fv_bind_access_token, flags=0): arg3 = passcode, arg4 = verifier, arg5 = unbound access token.
+    // op 16/17 (aks_fv_grant_ownership / aks_fv_owners_exist): return kAksUnsupported (no SEP LocalPolicy).
+    IOReturn fvSetProtection(IOExternalMethodArguments *args) const
+    {
+        if (!hasCap(kCapFileVault))
+            return kIOReturnNotPermitted;
+        if (args->scalarInputCount != 4 || !args->scalarInput || args->scalarOutputCount != 0 ||
+            (args->scalarInput[0] >> 32) != 0 || (args->scalarInput[1] >> 32) != 0)
+            return kIOReturnBadArgument;
+        FvDerBuf der;
+        IOReturn rc = der.copyinFrom(args->scalarInput[2], args->scalarInput[3]);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        DerSlice items[4];
+        uint8_t dev[SHA256_DIGEST_LENGTH], kek[kFvKeyBytes], bound[kFvBlobBytes];
+        const uint64_t op = args->scalarInput[0], flags = args->scalarInput[1];
+        if (!parseDerOctetSeq(der.data, der.len, items, 4) || !validFvParams(items[0])) {
+            rc = kIOReturnBadArgument;
+        } else if (op == kFvOpBindAccessToken) {
+            if (flags != 0 || items[1].len > kMaxSecretBytes) {
+                rc = kIOReturnBadArgument;
+            } else if (!deviceKey(dev)) {
+                rc = kAksError;
+            } else {
+                rc = fvUnwrapVerifier(dev, items[2].data, items[2].len, items[1].data, items[1].len, kek);
+                if (rc == kIOReturnSuccess)
+                    rc = fvBindAccessToken(dev, items[3].data, items[3].len, kek, bound);
+                if (rc == kIOReturnSuccess)
+                    rc = writeFvBlobOut(args, bound);
+            }
+        } else if (op == kFvOpGrantOwnership || op == kFvOpOwnersExist) {
+            rc = kAksUnsupported;
+        } else {
+            rc = kAksError;
+        }
+        wipe(dev, sizeof(dev));
+        wipe(kek, sizeof(kek));
+        wipe(bound, sizeof(bound));
+        return rc;
+    }
+
+    // aks_fv_get_blob_state (85): no scalars; struct in: SEQUENCE { params, blob }; struct out: libaks DER SET dict.
+    IOReturn fvGetBlobState(IOExternalMethodArguments *args) const
+    {
+        if (!hasCap(kCapFileVault))
+            return kIOReturnNotPermitted;
+        if (args->scalarInputCount != 0 || args->scalarOutputCount != 0)
+            return kIOReturnBadArgument;
+        FvDerBuf inDer;
+        IOReturn rc = inDer.readFromArgs(args);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        DerSlice items[2];
+        uint8_t dev[SHA256_DIGEST_LENGTH], outDer[256];
+        if (!parseDerOctetSeq(inDer.data, inDer.len, items, 2) || !validFvParams(items[0])) {
+            rc = kIOReturnBadArgument;
+        } else if (!deviceKey(dev) || !fvValidateBlob(dev, items[1].data, items[1].len, 0)) {
+            rc = kAksError;
+        } else {
+            const size_t n = encodeFvBlobState(items[1].data, outDer, sizeof(outDer));
+            rc = n ? writeOutput(args, outDer, n) : kIOReturnNoSpace;
+        }
+        wipe(dev, sizeof(dev));
+        wipe(outDer, sizeof(outDer));
+        return rc;
+    }
+
 public:
     void configure(UserBagStore *store, DeviceLock *device, GracePeriodStore *grace, uint32_t caps, uint32_t uid)
     {
@@ -1922,6 +2566,20 @@ public:
             return setConfiguration(args);
         case kSelGetConfig:
             return getConfiguration(args);
+        case kSelFvNewVek:
+            return fvNewVek(args);
+        case kSelFvVerify:
+            return fvVerify(args);
+        case kSelFvNewKek:
+            return fvNewKek(args);
+        case kSelFvRewrap:
+            return fvRewrap(args);
+        case kSelFvGetSize:
+            return fvGetSize(args);
+        case kSelFvSetProtection:
+            return fvSetProtection(args);
+        case kSelFvGetBlobState:
+            return fvGetBlobState(args);
         case kSelGeneration: {
             if (!hasCap(kCapState))
                 return kIOReturnNotPermitted;

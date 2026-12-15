@@ -110,7 +110,7 @@ name = "platform-keystore"
 paths = ["drivers/common/platform/"]
 run = '''
 mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/host/libkern/c++" "$OUT/host/libkern/crypto" "$OUT/host/mach" "$OUT/host/sys"
-for h in IOKit/IODeviceTreeSupport.h IOKit/IOLib.h IOKit/IOLocks.h IOKit/IOMemoryDescriptor.h IOKit/IOService.h IOKit/IOUserClient.h kern/clock.h kern/thread_call.h libkern/c++/OSBoolean.h libkern/c++/OSData.h libkern/copyio.h libkern/crypto/sha2.h mach/mach_time.h sys/codesign.h sys/dirent.h sys/fcntl.h sys/kauth.h sys/uio.h sys/vnode.h; do
+for h in IOKit/IODeviceTreeSupport.h IOKit/IOLib.h IOKit/IOLocks.h IOKit/IOMemoryDescriptor.h IOKit/IOService.h IOKit/IOUserClient.h kern/clock.h kern/thread_call.h libkern/c++/OSBoolean.h libkern/c++/OSData.h libkern/copyio.h libkern/crypto/sha2.h mach/mach_time.h sys/codesign.h sys/dirent.h sys/fcntl.h sys/kauth.h sys/random.h sys/uio.h sys/vnode.h; do
   echo '#include "KeyStoreHostFixture.h"' > "$OUT/host/$h"
 done
 c++ -std=c++17 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/host" -Idrivers/common/platform/tests drivers/common/platform/tests/keystore.cpp -lcrypto -o "$OUT/t"

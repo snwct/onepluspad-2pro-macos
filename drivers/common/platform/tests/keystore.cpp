@@ -23,40 +23,45 @@ std::string hex(const uint8_t *p, size_t n)
     return out;
 }
 
-bool decodeDerState(const uint8_t *p, size_t n, std::map<std::string, int64_t> &out)
+bool decodeDerDict(const uint8_t *p, size_t n, std::map<std::string, int64_t> &ints,
+                   std::map<std::string, std::vector<uint8_t>> *octs = nullptr)
 {
-    size_t i = 0;
-    auto readLen = [&](size_t &l) {
-        if (i >= n)
-            return false;
-        uint8_t b = p[i++];
-        if (b < 0x80) { l = b; return true; }
-        if (b != 0x81 || i >= n)
-            return false;
-        l = p[i++];
-        return true;
-    };
-    size_t total = 0;
-    if (n < 2 || p[i++] != 0x31 || !readLen(total) || i + total != n)
+    size_t at = 0, total = 0;
+    uint8_t tag = 0;
+    if (!derHeader(p, n, at, tag, total) || tag != 0x31 || at + total != n)
         return false;
-    while (i < n) {
-        size_t sl = 0, kl = 0, il = 0;
-        if (p[i++] != 0x30 || !readLen(sl) || i + sl > n)
+    while (at < n) {
+        size_t sl = 0, kl = 0, vl = 0;
+        uint8_t vtag = 0;
+        if (!derHeader(p, n, at, tag, sl) || tag != 0x30)
             return false;
-        size_t end = i + sl;
-        if (p[i++] != 0x0c || !readLen(kl) || i + kl > end)
+        const size_t end = at + sl;
+        if (!derHeader(p, end, at, tag, kl) || tag != 0x0c)
             return false;
-        std::string key(reinterpret_cast<const char *>(p + i), kl);
-        i += kl;
-        if (p[i++] != 0x02 || !readLen(il) || i + il != end || il == 0 || il > 8)
+        std::string key(reinterpret_cast<const char *>(p + at), kl);
+        at += kl;
+        if (!derHeader(p, end, at, vtag, vl) || at + vl != end)
             return false;
-        uint64_t v = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(p[i])));
-        for (size_t k = 1; k < il; ++k)
-            v = (v << 8) | p[i + k];
-        i = end;
-        out[key] = static_cast<int64_t>(v);
+        if (vtag == 0x02) {
+            if (!vl || vl > 8)
+                return false;
+            uint64_t v = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(p[at])));
+            for (size_t k = 1; k < vl; ++k)
+                v = (v << 8) | p[at + k];
+            ints[key] = static_cast<int64_t>(v);
+        } else if (vtag == 0x04 && octs) {
+            (*octs)[key].assign(p + at, p + at + vl);
+        } else {
+            return false;
+        }
+        at = end;
     }
     return true;
+}
+
+bool decodeDerState(const uint8_t *p, size_t n, std::map<std::string, int64_t> &out)
+{
+    return decodeDerDict(p, n, out);
 }
 
 IOUserClient *openAs(AppleKeyStore *service, MockTask &task, uid_t uid)
@@ -801,9 +806,13 @@ int main()
         IOExternalMethodArguments genArgs{userWrap, 2, &genOut, 1};
         assert(secd->externalMethod(40, &genArgs) == kAksError);
     }
-    for (uint32_t sel : {1u, 16u, 18u, 36u, 43u, 73u, 74u, 78u, 142u, 1000u}) {
+    for (uint32_t sel : {1u, 16u, 18u, 36u, 43u, 73u, 79u, 83u, 86u, 142u, 1000u}) {
         IOExternalMethodArguments x{wrapIn, 2, &wrapOut, 1, stateBuf, sizeof(stateBuf)};
         assert(secd->externalMethod(sel, &x) == kAksError);
+    }
+    for (uint32_t fvSel : {74u, 75u, 76u, 77u, 78u, 84u, 85u}) {
+        IOExternalMethodArguments x{wrapIn, 2, &wrapOut, 1, stateBuf, sizeof(stateBuf)};
+        assert(secd->externalMethod(fvSel, &x) == kIOReturnNotPermitted);
     }
 
     // 4. Per-user session secd (UID 501 & UID 502): deterministic single bag per UID, class & UID isolation.
@@ -1041,6 +1050,433 @@ int main()
         uint64_t crossSet[4] = {h2, 502, 0, 0};
         IOExternalMethodArguments cs{crossSet, 4};
         assert(aksd2->externalMethod(5, &cs) == kAksError);
+    }
+
+    // 7. FileVault / SecureToken (selectors 74..78, 84, 85): gated on root + com.apple.keystore.filevault
+    //    (plus com.apple.keystore.domain.select for selector 75 console-domain verification opts & 2).
+    {
+        auto fvSeq = [](std::initializer_list<std::vector<uint8_t>> items) {
+            std::vector<uint8_t> body;
+            for (const auto &it : items)
+                derTlv(body, 0x04, it);
+            std::vector<uint8_t> seq;
+            derTlv(seq, 0x30, body);
+            return seq;
+        };
+        auto decodeOneOctet = [](const uint8_t *p, size_t n, std::vector<uint8_t> &out) {
+            DerSlice s[1];
+            if (!parseDerOctetSeq(p, n, s, 1))
+                return false;
+            out.assign(s[0].data, s[0].data + s[0].len);
+            return true;
+        };
+        auto bytesOf = [](const char *s) {
+            return std::vector<uint8_t>(reinterpret_cast<const uint8_t *>(s),
+                                        reinterpret_cast<const uint8_t *>(s) + std::strlen(s));
+        };
+
+        const std::vector<uint8_t> noParams;
+        const std::vector<uint8_t> shortParams(16, 0);
+        const std::vector<uint8_t> zeroParams(24, 0);
+        const std::vector<uint8_t> overParams(25, 0);
+        const std::vector<uint8_t> uuidA{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        const std::vector<uint8_t> uuidB{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+        const std::vector<uint8_t> uuidTok{0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2};
+        const std::vector<uint8_t> pwA = bytesOf("user-alpha-pass");
+        const std::vector<uint8_t> pwA2 = bytesOf("user-alpha-rotated");
+        const std::vector<uint8_t> pwB = bytesOf("user-beta-pass");
+        const std::vector<uint8_t> pwWrong = bytesOf("wrong-password");
+
+        // Non-root laRemote has com.apple.keystore.filevault without admin privilege -> refused on all 7 selectors.
+        IOUserClient *nonRootFv = openAs(rebooted, laRemote, 501);
+        IOUserClient *noEntFv = openAs(rebooted, loginwindow, 0);
+        for (IOUserClient *denied : {nonRootFv, noEntFv}) {
+            uint64_t sIn[4]{}, sOut = 0;
+            uint8_t oBuf[256]{};
+            for (uint32_t sel : {74u, 75u, 76u, 77u, 78u, 84u, 85u}) {
+                IOExternalMethodArguments a{sIn, 4, &sOut, 1, oBuf, sizeof(oBuf)};
+                assert(denied->externalMethod(sel, &a) == kIOReturnNotPermitted);
+            }
+        }
+        nonRootFv->release();
+        noEntFv->release();
+
+        IOUserClient *od = openAs(rebooted, opendirectoryd, 0);
+        IOUserClient *apfsClient = openAs(rebooted, apfs, 0);
+        IOUserClient *authdClient = openAs(rebooted, authd, 0);
+
+        // opendirectoryd (domain.select + filevault, no config.set.user_uuid) must stay denied on bag/key/state selectors.
+        {
+            uint64_t sIn[2] = {0, 7}, sOut = 0;
+            uint8_t oBuf[64]{};
+            for (uint32_t deniedSel : {2u, 10u, 14u}) {
+                IOExternalMethodArguments da{sIn, 2, &sOut, 1, oBuf, sizeof(oBuf)};
+                assert(od->externalMethod(deniedSel, &da) == kIOReturnNotPermitted);
+            }
+        }
+
+        // aks_fv_get_size (78): verifier (2) and access token (1) return kFvBlobBytes via inline or descriptor input;
+        // accepts params <= 24B, rejects > 24B, type 0/3, or high-32-bit garbage.
+        {
+            for (const auto &prm : {noParams, shortParams, zeroParams}) {
+                const std::vector<uint8_t> inDer = fvSeq({prm});
+                for (uint64_t type : {uint64_t(1), uint64_t(2)}) {
+                    uint64_t sz = 0;
+                    IOExternalMethodArguments a{&type, 1, &sz, 1, nullptr, 0, nullptr, 0,
+                                                inDer.data(), static_cast<uint32_t>(inDer.size())};
+                    assert(od->externalMethod(78, &a) == kIOReturnSuccess && sz == kFvBlobBytes);
+                }
+            }
+            const std::vector<uint8_t> inDer = fvSeq({zeroParams});
+            IOMemoryDescriptor inDesc;
+            std::memcpy(inDesc.bytes, inDer.data(), inDer.size());
+            inDesc.length = inDer.size();
+            uint64_t t2 = 2, sz = 0;
+            IOExternalMethodArguments da{&t2, 1, &sz, 1, nullptr, 0, nullptr, 0, nullptr, 0, &inDesc};
+            assert(od->externalMethod(78, &da) == kIOReturnSuccess && sz == kFvBlobBytes &&
+                   inDesc.prepared == 1 && inDesc.completed == 1);
+            for (uint64_t badType : {uint64_t(0), uint64_t(3), (uint64_t(1) << 32) | 1}) {
+                IOExternalMethodArguments bad{&badType, 1, &sz, 1, nullptr, 0, nullptr, 0,
+                                              inDer.data(), static_cast<uint32_t>(inDer.size())};
+                assert(od->externalMethod(78, &bad) == kIOReturnBadArgument);
+            }
+            const std::vector<uint8_t> badPrmDer = fvSeq({overParams});
+            IOExternalMethodArguments bp{&t2, 1, &sz, 1, nullptr, 0, nullptr, 0,
+                                         badPrmDer.data(), static_cast<uint32_t>(badPrmDer.size())};
+            assert(od->externalMethod(78, &bp) == kIOReturnBadArgument);
+        }
+
+        // aks_fv_set_protection (84): ownership ops (16, 17) return kIOReturnUnsupportedMode (0xe00002e6);
+        // unknown/non-ownership ops return kAksError; high-32-bit scalar garbage or op=3 non-zero flags -> BadArgument.
+        {
+            const std::vector<uint8_t> inDer = fvSeq({zeroParams, {}, {}, {}});
+            for (uint64_t op : {uint64_t(16), uint64_t(17)}) {
+                uint64_t sIn[4] = {op, 0, reinterpret_cast<uintptr_t>(inDer.data()), inDer.size()};
+                IOExternalMethodArguments a{sIn, 4};
+                assert(od->externalMethod(84, &a) == kIOReturnUnsupportedMode);
+            }
+            for (uint64_t op : {uint64_t(0), uint64_t(11), uint64_t(18), uint64_t(25), uint64_t(0xffffffffu)}) {
+                uint64_t sIn[4] = {op, 0, reinterpret_cast<uintptr_t>(inDer.data()), inDer.size()};
+                IOExternalMethodArguments a{sIn, 4};
+                assert(od->externalMethod(84, &a) == kAksError);
+            }
+            uint64_t hiOp[4] = {(uint64_t(1) << 32) | 3, 0, reinterpret_cast<uintptr_t>(inDer.data()), inDer.size()};
+            IOExternalMethodArguments aHiOp{hiOp, 4};
+            assert(od->externalMethod(84, &aHiOp) == kIOReturnBadArgument);
+            uint64_t hiFlags[4] = {17, uint64_t(1) << 32, reinterpret_cast<uintptr_t>(inDer.data()), inDer.size()};
+            IOExternalMethodArguments aHiFlags{hiFlags, 4};
+            assert(od->externalMethod(84, &aHiFlags) == kIOReturnBadArgument);
+            uint64_t badFlags[4] = {3, 1, reinterpret_cast<uintptr_t>(inDer.data()), inDer.size()};
+            IOExternalMethodArguments aBadFlags{badFlags, 4};
+            assert(od->externalMethod(84, &aBadFlags) == kIOReturnBadArgument);
+        }
+
+        // aks_fv_new_verifier (76) -> verifierA for uuidA / pwA, empty-password verifier, and >128B / 1024B passwords.
+        std::vector<uint8_t> verifierA, verifierEmpty;
+        {
+            const std::vector<uint8_t> inDer = fvSeq({noParams, pwA, uuidA});
+            uint64_t sIn[3] = {0, reinterpret_cast<uintptr_t>(inDer.data()), inDer.size()};
+            uint8_t outBuf[256]{};
+            IOExternalMethodArguments a{sIn, 3, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(76, &a) == kIOReturnSuccess);
+            assert(decodeOneOctet(outBuf, a.structureOutputSize, verifierA) && verifierA.size() == kFvBlobBytes);
+
+            const std::vector<uint8_t> emptyDer = fvSeq({noParams, {}, uuidA});
+            uint64_t eIn[3] = {0, reinterpret_cast<uintptr_t>(emptyDer.data()), emptyDer.size()};
+            IOExternalMethodArguments ea{eIn, 3, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(76, &ea) == kIOReturnSuccess);
+            assert(decodeOneOctet(outBuf, ea.structureOutputSize, verifierEmpty) && verifierEmpty.size() == kFvBlobBytes);
+
+            // Password > SHA512_BLOCK_LENGTH (128) and at kMaxSecretBytes (1024) succeed; 1025 fails.
+            const std::vector<uint8_t> pw1024(kMaxSecretBytes, 'Z');
+            const std::vector<uint8_t> maxDer = fvSeq({shortParams, pw1024, uuidA});
+            uint64_t mIn[3] = {0, reinterpret_cast<uintptr_t>(maxDer.data()), maxDer.size()};
+            IOExternalMethodArguments ma{mIn, 3, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(76, &ma) == kIOReturnSuccess);
+            const std::vector<uint8_t> pw1025(kMaxSecretBytes + 1, 'Z');
+            const std::vector<uint8_t> overDer = fvSeq({noParams, pw1025, uuidA});
+            uint64_t oIn[3] = {0, reinterpret_cast<uintptr_t>(overDer.data()), overDer.size()};
+            IOExternalMethodArguments oa{oIn, 3, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(76, &oa) == kIOReturnBadArgument);
+        }
+
+        // aks_fv_new_access_token (74): bound token with verifierA+pwA, wrong password -> 0xe00002ce,
+        // non-empty passcode with empty verifier rejected (no silent unbound downgrade), and unbound token.
+        std::vector<uint8_t> boundToken, unboundToken, emptyBoundToken;
+        {
+            const std::vector<uint8_t> badDer = fvSeq({zeroParams, pwWrong, verifierA, uuidTok});
+            uint64_t bIn[2] = {reinterpret_cast<uintptr_t>(badDer.data()), badDer.size()};
+            uint8_t outBuf[256]{};
+            IOExternalMethodArguments ba{bIn, 2, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(74, &ba) == kIOReturnNotReadable);
+
+            const std::vector<uint8_t> downgradeDer = fvSeq({zeroParams, pwA, {}, uuidTok});
+            uint64_t dIn[2] = {reinterpret_cast<uintptr_t>(downgradeDer.data()), downgradeDer.size()};
+            IOExternalMethodArguments da{dIn, 2, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(74, &da) == kIOReturnBadArgument);
+
+            const std::vector<uint8_t> inDer = fvSeq({zeroParams, pwA, verifierA, uuidTok});
+            uint64_t sIn[2] = {reinterpret_cast<uintptr_t>(inDer.data()), inDer.size()};
+            IOExternalMethodArguments a{sIn, 2, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(74, &a) == kIOReturnSuccess);
+            assert(decodeOneOctet(outBuf, a.structureOutputSize, boundToken) && boundToken.size() == kFvBlobBytes);
+
+            const std::vector<uint8_t> eTokDer = fvSeq({zeroParams, {}, verifierEmpty, uuidTok});
+            uint64_t eIn[2] = {reinterpret_cast<uintptr_t>(eTokDer.data()), eTokDer.size()};
+            IOExternalMethodArguments ea{eIn, 2, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(74, &ea) == kIOReturnSuccess);
+            assert(decodeOneOctet(outBuf, ea.structureOutputSize, emptyBoundToken) &&
+                   emptyBoundToken.size() == kFvBlobBytes);
+
+            const std::vector<uint8_t> uDer = fvSeq({zeroParams, {}, {}, uuidTok});
+            uint64_t uIn[2] = {reinterpret_cast<uintptr_t>(uDer.data()), uDer.size()};
+            IOExternalMethodArguments ua{uIn, 2, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(74, &ua) == kIOReturnSuccess);
+            assert(decodeOneOctet(outBuf, ua.structureOutputSize, unboundToken) && unboundToken.size() == kFvBlobBytes);
+
+            // Cross-type swap: passing an access token as verifier must fail with kAksError.
+            const std::vector<uint8_t> swapDer = fvSeq({zeroParams, pwA, boundToken, uuidTok});
+            uint64_t swIn[2] = {reinterpret_cast<uintptr_t>(swapDer.data()), swapDer.size()};
+            IOExternalMethodArguments swa{swIn, 2, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(74, &swa) == kAksError);
+        }
+
+        // aks_fv_get_blob_state (85): verify kt, id, kid(16), sr(8), flags (unbound bit 27), lockout=0,
+        // descriptor I/O, and foreign >256B SEP blob rejection with kAksError (not BadArgument).
+        auto checkBlobState = [&](IOUserClient *c, const std::vector<uint8_t> &b, int64_t wantKt, int64_t wantFlags,
+                                  const std::vector<uint8_t> &wantId) {
+            const std::vector<uint8_t> inDer = fvSeq({zeroParams, b});
+            uint8_t outBuf[256]{};
+            IOExternalMethodArguments a{nullptr, 0, nullptr, 0, outBuf, sizeof(outBuf), nullptr, 0,
+                                        inDer.data(), static_cast<uint32_t>(inDer.size())};
+            assert(c->externalMethod(85, &a) == kIOReturnSuccess);
+            std::map<std::string, int64_t> ints;
+            std::map<std::string, std::vector<uint8_t>> octs;
+            assert(decodeDerDict(outBuf, a.structureOutputSize, ints, &octs));
+            assert(ints["kt"] == wantKt && ints["f"] == wantFlags && ints["kv"] == 1);
+            assert(ints["sfa"] == 0 && ints["sfao"] == 0 && ints["mua"] == 0 && ints["sb"] == 0 &&
+                   ints["sbo"] == 0 && ints["vgsg"] == 0);
+            assert(octs["id"] == wantId && octs["kid"].size() == 16 && octs["sr"].size() == 8);
+            assert(std::memcmp(octs["sr"].data(), b.data() + kFvSaltOff, kFvSrBytes) == 0);
+        };
+        checkBlobState(od, verifierA, 2, 0, uuidA);
+        checkBlobState(od, boundToken, 1, 0, uuidTok);
+        checkBlobState(od, unboundToken, 1, static_cast<int64_t>(kFvFlagUnbound), uuidTok);
+        {
+            const std::vector<uint8_t> inDer = fvSeq({zeroParams, verifierA});
+            IOMemoryDescriptor inDesc, outDesc;
+            std::memcpy(inDesc.bytes, inDer.data(), inDer.size());
+            inDesc.length = inDer.size();
+            IOExternalMethodArguments da{nullptr, 0, nullptr, 0, nullptr, 0, &outDesc, 0, nullptr, 0, &inDesc};
+            assert(od->externalMethod(85, &da) == kIOReturnSuccess && inDesc.prepared == 1 &&
+                   inDesc.completed == 1 && outDesc.prepared == 1 && outDesc.completed == 1);
+            std::map<std::string, int64_t> ints;
+            std::map<std::string, std::vector<uint8_t>> octs;
+            assert(decodeDerDict(outDesc.bytes, da.structureOutputDescriptorSize, ints, &octs) &&
+                   ints["kt"] == 2);
+
+            // Real Apple Silicon SEP blobs (~400B) exceed 256B and must fail with kAksError, not BadArgument.
+            const std::vector<uint8_t> foreignSep(400, 0x5a);
+            const std::vector<uint8_t> foreignDer = fvSeq({zeroParams, foreignSep});
+            uint8_t outBuf[256]{};
+            IOExternalMethodArguments fa{nullptr, 0, nullptr, 0, outBuf, sizeof(outBuf), nullptr, 0,
+                                         foreignDer.data(), static_cast<uint32_t>(foreignDer.size())};
+            assert(od->externalMethod(85, &fa) == kAksError);
+        }
+
+        // aks_fv_bind_access_token (84, op 3): bind unboundToken to verifierA's KEK; re-binding and swaps fail.
+        std::vector<uint8_t> newlyBoundToken;
+        {
+            const std::vector<uint8_t> badPwDer = fvSeq({noParams, pwWrong, verifierA, unboundToken});
+            uint64_t badIn[4] = {3, 0, reinterpret_cast<uintptr_t>(badPwDer.data()), badPwDer.size()};
+            uint8_t outBuf[256]{};
+            IOExternalMethodArguments ba{badIn, 4, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(84, &ba) == kIOReturnNotReadable);
+
+            const std::vector<uint8_t> bindDer = fvSeq({noParams, pwA, verifierA, unboundToken});
+            uint64_t bIn[4] = {3, 0, reinterpret_cast<uintptr_t>(bindDer.data()), bindDer.size()};
+            IOExternalMethodArguments a{bIn, 4, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(84, &a) == kIOReturnSuccess);
+            assert(decodeOneOctet(outBuf, a.structureOutputSize, newlyBoundToken) && newlyBoundToken.size() == kFvBlobBytes);
+            checkBlobState(od, newlyBoundToken, 1, 0, uuidTok);
+
+            const std::vector<uint8_t> rebindDer = fvSeq({noParams, pwA, verifierA, newlyBoundToken});
+            uint64_t rbIn[4] = {3, 0, reinterpret_cast<uintptr_t>(rebindDer.data()), rebindDer.size()};
+            IOExternalMethodArguments rba{rbIn, 4, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(84, &rba) == kAksError);
+
+            const std::vector<uint8_t> swapTokDer = fvSeq({noParams, pwA, verifierA, verifierA});
+            uint64_t stIn[4] = {3, 0, reinterpret_cast<uintptr_t>(swapTokDer.data()), swapTokDer.size()};
+            IOExternalMethodArguments sta{stIn, 4, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(84, &sta) == kAksError);
+
+            const std::vector<uint8_t> swapVerDer = fvSeq({noParams, pwA, boundToken, unboundToken});
+            uint64_t svIn[4] = {3, 0, reinterpret_cast<uintptr_t>(swapVerDer.data()), swapVerDer.size()};
+            IOExternalMethodArguments sva{svIn, 4, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(84, &sva) == kAksError);
+        }
+
+        // aks_fv_verify_user_opts (75): right password, blank password, domain.select gating on opts & 2,
+        // ACM rejection, wrong password, unbound token, cross-type swaps, and unrelated KEK verifier.
+        auto verifyUser = [&](IOUserClient *c, const std::vector<uint8_t> &pw, const std::vector<uint8_t> &ver,
+                              const std::vector<uint8_t> &tok, uint64_t opts = 2,
+                              const std::vector<uint8_t> &acm = {}) {
+            const std::vector<uint8_t> inDer = fvSeq({noParams, pw, ver, tok, acm});
+            uint64_t sIn[3] = {reinterpret_cast<uintptr_t>(inDer.data()), inDer.size(), opts};
+            uint8_t outBuf[64]{};
+            IOExternalMethodArguments a{sIn, 3, nullptr, 0, outBuf, sizeof(outBuf)};
+            const IOReturn rc = c->externalMethod(75, &a);
+            if (rc == kIOReturnSuccess)
+                assert(a.structureOutputSize == 2 && outBuf[0] == 0x30 && outBuf[1] == 0x00);
+            return rc;
+        };
+        assert(verifyUser(od, pwA, verifierA, boundToken, 2) == kIOReturnSuccess);
+        assert(verifyUser(od, pwA, verifierA, newlyBoundToken, 0) == kIOReturnSuccess);
+        assert(verifyUser(od, {}, verifierEmpty, emptyBoundToken, 2) == kIOReturnSuccess);
+        assert(verifyUser(od, pwWrong, verifierEmpty, emptyBoundToken, 2) == kIOReturnNotReadable);
+        // Root + filevault without domain.select (apfs, authd): opts=0 allowed, console-domain opts=2 refused.
+        assert(verifyUser(apfsClient, pwA, verifierA, boundToken, 0) == kIOReturnSuccess);
+        assert(verifyUser(apfsClient, pwA, verifierA, boundToken, 2) == kIOReturnNotPermitted);
+        assert(verifyUser(authdClient, pwA, verifierA, boundToken, 2) == kIOReturnNotPermitted);
+        // Non-empty ACM context is refused even on a blank-password verifier (no SEP to validate ACM).
+        assert(verifyUser(od, pwA, verifierA, boundToken, 2, {1, 2, 3, 4}) == kIOReturnNotPermitted);
+        assert(verifyUser(od, {}, verifierEmpty, emptyBoundToken, 2, {1, 2, 3, 4}) == kIOReturnNotPermitted);
+        assert(verifyUser(od, pwWrong, verifierA, boundToken) == kIOReturnNotReadable);
+        assert(verifyUser(od, pwA, verifierA, unboundToken) == kIOReturnNotReadable);
+        assert(verifyUser(od, {}, verifierEmpty, boundToken) == kIOReturnNotReadable);  // unrelated KEK
+        assert(verifyUser(od, pwA, boundToken, verifierA) == kAksError);  // cross-type swap
+        assert(verifyUser(od, pwA, verifierA, verifierA) == kAksError);   // verifier in token slot
+        assert(verifyUser(od, pwA, verifierA, boundToken, (uint64_t(1) << 32) | 2) == kIOReturnBadArgument);
+        apfsClient->release();
+        authdClient->release();
+
+        // aks_fv_rewrap_verifier (77): rotate user A password AND mint user B verifier sharing the same KEK.
+        std::vector<uint8_t> verifierA2, verifierB;
+        {
+            const std::vector<uint8_t> badDer = fvSeq({noParams, pwWrong, verifierA, uuidA, pwA2});
+            uint64_t bIn[2] = {reinterpret_cast<uintptr_t>(badDer.data()), badDer.size()};
+            uint8_t outBuf[256]{};
+            IOExternalMethodArguments ba{bIn, 2, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(77, &ba) == kIOReturnNotReadable);
+
+            const std::vector<uint8_t> swapDer = fvSeq({noParams, pwA, boundToken, uuidA, pwA2});
+            uint64_t swIn[2] = {reinterpret_cast<uintptr_t>(swapDer.data()), swapDer.size()};
+            IOExternalMethodArguments swa{swIn, 2, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(77, &swa) == kAksError);
+
+            const std::vector<uint8_t> rotDer = fvSeq({noParams, pwA, verifierA, uuidA, pwA2});
+            uint64_t rIn[2] = {reinterpret_cast<uintptr_t>(rotDer.data()), rotDer.size()};
+            IOExternalMethodArguments ra{rIn, 2, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(77, &ra) == kIOReturnSuccess);
+            assert(decodeOneOctet(outBuf, ra.structureOutputSize, verifierA2) && verifierA2.size() == kFvBlobBytes);
+
+            const std::vector<uint8_t> bUserDer = fvSeq({noParams, pwA2, verifierA2, uuidB, pwB});
+            uint64_t uIn[2] = {reinterpret_cast<uintptr_t>(bUserDer.data()), bUserDer.size()};
+            IOExternalMethodArguments ua{uIn, 2, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(77, &ua) == kIOReturnSuccess);
+            assert(decodeOneOctet(outBuf, ua.structureOutputSize, verifierB) && verifierB.size() == kFvBlobBytes);
+        }
+        assert(verifyUser(od, pwA, verifierA2, boundToken) == kIOReturnNotReadable);
+        assert(verifyUser(od, pwA2, verifierA2, boundToken) == kIOReturnSuccess);
+        assert(verifyUser(od, pwB, verifierB, boundToken) == kIOReturnSuccess);
+        assert(verifyUser(od, pwWrong, verifierB, boundToken) == kIOReturnNotReadable);
+        checkBlobState(od, verifierB, 2, 0, uuidB);
+
+        // Tampering any byte of verifier or access token is rejected; even if an attacker recomputes the outer
+        // device MAC using public unique-chip-id, the Encrypt-then-MAC inner tag still rejects tampered ciphertext.
+        for (size_t pos : {size_t(0), size_t(4), size_t(8), size_t(16), size_t(48), size_t(64), size_t(96), size_t(127)}) {
+            verifierB[pos] ^= 1;
+            const std::vector<uint8_t> stDer = fvSeq({zeroParams, verifierB});
+            uint8_t outBuf[256]{};
+            IOExternalMethodArguments st{nullptr, 0, nullptr, 0, outBuf, sizeof(outBuf), nullptr, 0,
+                                         stDer.data(), static_cast<uint32_t>(stDer.size())};
+            assert(od->externalMethod(85, &st) == kAksError);
+            assert(verifyUser(od, pwB, verifierB, boundToken) == kAksError);
+            verifierB[pos] ^= 1;
+
+            boundToken[pos] ^= 1;
+            assert(verifyUser(od, pwB, verifierB, boundToken) == kAksError);
+            boundToken[pos] ^= 1;
+        }
+        {
+            std::vector<uint8_t> forged = verifierB;
+            forged[kFvWrappedOff] ^= 1;
+            uint8_t dev[SHA256_DIGEST_LENGTH];
+            assert(deviceKey(dev));
+            fvDeviceMac(dev, forged.data(), forged.data() + kFvDevTagOff);
+            assert(verifyUser(od, pwB, forged, boundToken) == kIOReturnNotReadable);
+        }
+
+        // Malformed / non-canonical / trailing / oversized DER, copyin fault, small outBuf, and missing chip-id.
+        {
+            const std::vector<uint8_t> truncDer{0x30, 0x05, 0x04, 0x01, 0xaa};
+            uint64_t tIn[3] = {0, reinterpret_cast<uintptr_t>(truncDer.data()), truncDer.size()};
+            uint8_t outBuf[256]{};
+            IOExternalMethodArguments ta{tIn, 3, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(76, &ta) == kIOReturnBadArgument);
+
+            // Non-canonical DER lengths (0x81 0x06 and 0x82 0x00 0x80) rejected by derHeader.
+            const std::vector<uint8_t> nonCanon{0x30, 0x81, 0x06, 0x04, 0x00, 0x04, 0x00, 0x04, 0x00};
+            uint64_t ncIn[3] = {0, reinterpret_cast<uintptr_t>(nonCanon.data()), nonCanon.size()};
+            IOExternalMethodArguments nca{ncIn, 3, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(76, &nca) == kIOReturnBadArgument);
+            std::vector<uint8_t> nonCanon82{0x30, 0x82, 0x00, 0x80};
+            nonCanon82.resize(4 + 0x80, 0);
+            uint64_t nc82In[3] = {0, reinterpret_cast<uintptr_t>(nonCanon82.data()), nonCanon82.size()};
+            IOExternalMethodArguments nca82{nc82In, 3, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(76, &nca82) == kIOReturnBadArgument);
+
+            // Trailing byte after valid DER sequence rejected.
+            std::vector<uint8_t> trailing = fvSeq({noParams, pwA, uuidA});
+            trailing.push_back(0x00);
+            uint64_t trIn[3] = {0, reinterpret_cast<uintptr_t>(trailing.data()), trailing.size()};
+            IOExternalMethodArguments tra{trIn, 3, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(76, &tra) == kIOReturnBadArgument);
+
+            uint64_t overIn[3] = {0, reinterpret_cast<uintptr_t>(truncDer.data()), kMaxFvDerBytes + 1};
+            IOExternalMethodArguments oa{overIn, 3, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(76, &oa) == kIOReturnBadArgument);
+
+            uint64_t faultIn[3] = {0, 0, 16};
+            IOExternalMethodArguments fa{faultIn, 3, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(76, &fa) == kIOReturnBadArgument);
+
+            const std::vector<uint8_t> badUuid = fvSeq({noParams, pwA, {1, 2, 3}});
+            uint64_t buIn[3] = {0, reinterpret_cast<uintptr_t>(badUuid.data()), badUuid.size()};
+            IOExternalMethodArguments bua{buIn, 3, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(76, &bua) == kIOReturnBadArgument);
+
+            const std::vector<uint8_t> badParams = fvSeq({overParams, pwA, uuidA});
+            uint64_t bpIn[3] = {0, reinterpret_cast<uintptr_t>(badParams.data()), badParams.size()};
+            IOExternalMethodArguments bpa{bpIn, 3, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(76, &bpa) == kIOReturnBadArgument);
+
+            // Output buffer too small -> kIOReturnNoSpace; missing /chosen/unique-chip-id -> kAksError.
+            const std::vector<uint8_t> validDer = fvSeq({noParams, pwA, uuidA});
+            uint64_t vIn[3] = {0, reinterpret_cast<uintptr_t>(validDer.data()), validDer.size()};
+            uint8_t tinyOut[8]{};
+            IOExternalMethodArguments smallA{vIn, 3, nullptr, 0, tinyOut, sizeof(tinyOut)};
+            assert(od->externalMethod(76, &smallA) == kIOReturnNoSpace);
+
+            gHasChosen = false;
+            IOExternalMethodArguments noChipA{vIn, 3, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(od->externalMethod(76, &noChipA) == kAksError);
+            gHasChosen = true;
+        }
+
+        // Persistence across service restart (same unique-chip-id succeeds; changed chip-id fails).
+        od->release();
+        auto *afterBoot = new AppleKeyStore;
+        assert(afterBoot->init() && afterBoot->start(nullptr));
+        IOUserClient *od2 = openAs(afterBoot, opendirectoryd, 0);
+        assert(verifyUser(od2, pwA2, verifierA2, boundToken) == kIOReturnSuccess);
+        assert(verifyUser(od2, pwB, verifierB, boundToken) == kIOReturnSuccess);
+        checkBlobState(od2, boundToken, 1, 0, uuidTok);
+        gChosenChipId.data[0] ^= 1;
+        assert(verifyUser(od2, pwB, verifierB, boundToken) == kAksError);
+        gChosenChipId.data[0] ^= 1;
+        od2->release();
+        destroyService(afterBoot);
     }
 
     secd501r->release();

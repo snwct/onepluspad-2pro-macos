@@ -30,6 +30,8 @@ constexpr IOReturn kIOReturnBadArgument = static_cast<IOReturn>(0xe00002c2);
 constexpr IOReturn kIOReturnNoSpace = static_cast<IOReturn>(0xe00002d6);
 constexpr IOReturn kIOReturnNotReady = static_cast<IOReturn>(0xe00002d8);
 constexpr IOReturn kIOReturnNotPermitted = static_cast<IOReturn>(0xe00002e2);
+constexpr IOReturn kIOReturnNotReadable = static_cast<IOReturn>(0xe00002ce);
+constexpr IOReturn kIOReturnUnsupportedMode = static_cast<IOReturn>(0xe00002e6);
 constexpr IOReturn kIOReturnNotFound = static_cast<IOReturn>(0xe00002f0);
 constexpr const char *kIOClientPrivilegeAdministrator = "root";
 
@@ -41,6 +43,20 @@ using task_t = MockTask *;
 
 inline uid_t gCurrentUid = 0;
 inline uid_t kauth_getuid() { return gCurrentUid; }
+
+inline std::mutex gRandomMutex;
+inline uint64_t gRandomState = 0x243f6a8885a308d3ULL;
+inline void read_random(void *buf, unsigned int n)
+{
+    std::lock_guard<std::mutex> lock(gRandomMutex);
+    auto *p = static_cast<uint8_t *>(buf);
+    for (unsigned int i = 0; i < n; ++i) {
+        gRandomState ^= gRandomState >> 12;
+        gRandomState ^= gRandomState << 25;
+        gRandomState ^= gRandomState >> 27;
+        p[i] = static_cast<uint8_t>((gRandomState * 0x2545f4914f6cdd1dULL) >> 56);
+    }
+}
 
 // The tests run caller and service in one address space, so a user address is a host pointer.
 using user_addr_t = uint64_t;
