@@ -2278,6 +2278,50 @@ static void testPeriodTracker()
 
     tracker.reset();
     CHECK(!tracker.calibrated() && tracker.effective(nominal) == nominal);
+
+    // Coupled vblank-gate calibration simulation (models DpuFlip.cpp::vsyncFunction + onVsyncIrq + vsyncAction):
+    // 1. Before calibration, a single activity request keeps hardware vsync armed for exact 65 edges
+    //    (1 anchor + 64 intervals), completing calibration on the exact final edge before turning off.
+    CHECK(vsyncActivityIdleFrames(false) == VblankPeriodTracker::kCalibrationWindow + 1u);
+    CHECK(vsyncActivityIdleFrames(true) == 0u);
+    constexpr uint32_t kDefaultOffFrames = kSm8750DpuVsyncOffDelayMs * 120u / 1000u;
+    CHECK(kDefaultOffFrames == 12u);
+
+    auto runGate = [&](uint32_t idleFrames, VblankPeriodTracker &tr, uint64_t &nowAbs) {
+        uint32_t left = idleFrames ? idleFrames : kDefaultOffFrames;
+        uint32_t edges = 0;
+        while (left > 0) {
+            nowAbs += actual;
+            --left; // matches VblankGate::onVsyncIrq() running right before gVsyncCallback
+            tr.record(nowAbs, nominal);
+            ++edges;
+        }
+        return edges;
+    };
+
+    // Proves kCalibrationWindow (64) alone is 1 edge too short while vsyncActivityIdleFrames(false) (65) succeeds.
+    VblankPeriodTracker shortTracker;
+    uint64_t now = 5000000;
+    CHECK(runGate(VblankPeriodTracker::kCalibrationWindow, shortTracker, now) == 64u);
+    CHECK(!shortTracker.calibrated());
+
+    VblankPeriodTracker gateTracker;
+    uint64_t calibratedPeriodAbs = 0;
+    uint32_t edges = runGate(vsyncActivityIdleFrames(calibratedPeriodAbs != 0), gateTracker, now);
+    CHECK(edges == 65u && gateTracker.calibrated() && gateTracker.periodAbs == actual);
+    calibratedPeriodAbs = gateTracker.periodAbs;
+
+    // 2. Once calibrated, activity hands off to default 100 ms (12 frames at 120 Hz) and preserves calibration.
+    now += 20 * nominal;
+    edges = runGate(vsyncActivityIdleFrames(calibratedPeriodAbs != 0), gateTracker, now);
+    CHECK(edges == kDefaultOffFrames && gateTracker.calibrated() && gateTracker.periodAbs == actual);
+
+    // 3. Display off resets both tracker and published calibratedPeriodAbs so wake recalibrates for 65 edges.
+    gateTracker.reset();
+    calibratedPeriodAbs = 0;
+    CHECK(vsyncActivityIdleFrames(calibratedPeriodAbs != 0) == 65u);
+    edges = runGate(vsyncActivityIdleFrames(calibratedPeriodAbs != 0), gateTracker, now);
+    CHECK(edges == 65u && gateTracker.calibrated() && gateTracker.periodAbs == actual);
 }
 
 static void testTimedPresent()

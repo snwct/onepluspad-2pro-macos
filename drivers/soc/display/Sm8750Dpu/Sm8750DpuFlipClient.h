@@ -28,8 +28,12 @@
 // work loop or swap path while a flip waits. Callback runs in primary interrupt context with Sm8750Dpu's IRQ lock held.
 #define kSm8750DpuVsyncFunction "Sm8750DpuVsync"
 #define kSm8750DpuVsyncVersion 1u
-// Linux drm_vblank.c drm_vblank_offdelay: the vsync interrupt stays on this long after the last activity.
-constexpr uint32_t kSm8750DpuVsyncOffDelayMs = 5000;
+// Linux drivers/gpu/drm/msm/ sets vblank_disable_immediate = true (0 ms off-delay) using hardware line-counter
+// readback, whereas legacy drm_vblank.c defaults to 5000 ms. NativeGopDisplay timestamps fVsyncAbs from INTF1
+// IRQs and re-arms on the work loop, so departing from 0 ms to 100 ms (12 frames at 120 Hz, matching DpuFlip.h
+// Cadence::kGapUs) keeps active 24-120 Hz cadences free of TOP_INTR_EN churn while gating off between 0.5-1 Hz
+// idle repaints once calibrated.
+constexpr uint32_t kSm8750DpuVsyncOffDelayMs = 100;
 
 enum Sm8750DpuVsyncOp : uint32_t {
   kSm8750DpuVsyncRegister = 0,   // set/clear primary-IRQ callback and query state

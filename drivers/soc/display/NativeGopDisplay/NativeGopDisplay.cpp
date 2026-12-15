@@ -1637,7 +1637,8 @@ void NativeGopDisplay::dpuVsyncActivity()
     req.size = sizeof(req);
     req.version = kSm8750DpuVsyncVersion;
     req.op = kSm8750DpuVsyncActivity;
-    req.idleFrames = 0;   // Sm8750Dpu's off delay
+    const bool calibrated = __atomic_load_n(&fCalibratedPeriodAbs, __ATOMIC_ACQUIRE) != 0;
+    req.idleFrames = goprefresh::vsyncActivityIdleFrames(calibrated);
     if (dpu->callPlatformFunction(fDpuVsyncSymbol, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess)
         fHwVsyncLive = req.irqLive != 0;
 }

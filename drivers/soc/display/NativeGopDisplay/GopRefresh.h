@@ -170,6 +170,14 @@ struct VblankPeriodTracker {
     constexpr bool calibrated() const { return periodAbs != 0; }
 };
 
+// Keep hardware vsync armed across VblankPeriodTracker's exact calibration span (1 anchor edge +
+// kCalibrationWindow intervals = 65 edges); once calibrated, return 0 so Sm8750Dpu applies its
+// default off-delay (kSm8750DpuVsyncOffDelayMs).
+constexpr uint32_t vsyncActivityIdleFrames(bool calibrated)
+{
+    return calibrated ? 0u : VblankPeriodTracker::kCalibrationWindow + 1u;
+}
+
 enum class PresentVerdict : uint8_t {
     Due = 0,
     DueUnphased = 1,
