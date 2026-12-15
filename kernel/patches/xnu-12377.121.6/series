@@ -145,8 +145,8 @@ local/makedefs-pass-assembler-with-cpp-in-SFLAGS_GEN.patch
 local/config-strip-DEVELOPMENT-sanitizer-and-debug-tracking-overhe.patch
 local/vm-scale-4-KiB-macOS-free-page-reserve-limits-to-16-KiB-pari.patch
 local/arm64-keep-shared-region-TLB-global-on-bare-metal-and-gate-i.patch
-local/vm-macos-pageout-balance.patch
 local/arm64-ccidx-cache-info.patch
 local/arm64-hotpath-cache-idle.patch
 local/arm64-pmap-remove-batch.patch
 local/host-vm-stats-count-ratelimit.patch
+local/config-adopt-macos-vm-options-and-encrypted-swap.patch
