@@ -104,6 +104,7 @@ class NativeAdrenoUserClient final {
         bool unreleasable=false;
         bool imported=false;
         bool scanout=false;           /* imported from the hand-off scanout (GPU writes it non-cacheable, never coherent) */
+        bool cached=false;            /* allocated with NativeAdrenoBoAllocCached under proven full IO coherence */
         uint32_t metadata_bytes=0;
         uint32_t token=0;
         uint32_t mapping_leases=0;

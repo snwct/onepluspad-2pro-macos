@@ -513,6 +513,15 @@ static inline bool NativeAdrenoIsHandoffMethod(uint32_t method)
 {
     return method>=NativeAdrenoHandoffBase && method<=NativeAdrenoHandoffLast;
 }
+/* Cache-mode selection for AGXDeviceUserClient::clientMemoryForType on a BO token: write-combined BOs always map
+ * WriteCombineCache; unmapped user BOs that are not write-combined map DefaultCache; mapped physical-span BOs use the
+ * device cache mode (DefaultCache when NativeAdrenoDeviceCachedCoherent is published, else InhibitCache). */
+static inline IOOptionBits NativeAdrenoClientMapCacheOption(bool writeCombined,bool unmapped,IOOptionBits deviceCache,
+    IOOptionBits defaultCache,IOOptionBits writeCombineCache)
+{
+    if(writeCombined)return writeCombineCache;
+    return unmapped?defaultCache:deviceCache;
+}
 
 #ifdef ADRENO830_MACOS
 /* UniXNU-piano (macOS 27): the GPU events of a session on the console (NativeAdrenoPublish.cpp through boot_progress_gpu_event, which

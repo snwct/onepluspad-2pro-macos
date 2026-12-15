@@ -44,11 +44,14 @@ enum {
     NativeAdrenoParamsHostImport = 1, /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
     NativeAdrenoParamsGpuPrivate = 4  /* a qualified R1 tier accepts GPU-private BoAlloc requests */
 };
-enum { NativeAdrenoBoAllocGpuPrivate = 4 };
+enum {
+    NativeAdrenoBoAllocGpuPrivate = 4,
+    NativeAdrenoBoAllocCached = 8   /* CPU-cached, IO-coherent own BO when device proves full IO coherence */
+};
 struct NativeAdrenoAbiBoAlloc {
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
     uint32_t align_log2;          /* 12..24 */
-    uint32_t contiguous;          /* 0 ordinary, 1 contiguous, or NativeAdrenoBoAllocGpuPrivate (no CPU access, import or sharing) */
+    uint32_t contiguous;          /* 0 ordinary, 1 contiguous, NativeAdrenoBoAllocGpuPrivate, or NativeAdrenoBoAllocCached (|1) */
 };
 struct NativeAdrenoAbiBoAllocReply {
     uint64_t handle;              /* opaque to userspace, nonzero */
@@ -130,7 +133,7 @@ struct NativeAdrenoAbiStatus {
  * them from the pinned sources (a6xx catalog, UBWC config, the programmed UCHE ranges), never from a guess. */
 enum {
     NativeAdrenoDeviceClientIova = 1,      /* flags: the client chooses BO addresses (BoMap iova) */
-    NativeAdrenoDeviceCachedCoherent = 2,  /* flags: unused until IO-coherent BO memory exists */
+    NativeAdrenoDeviceCachedCoherent = 2,  /* flags: full IO coherence proven; NativeAdrenoBoAllocCached supported */
     NativeAdrenoDeviceRenderServer = 4,    /* flags: this connection belongs to the render server */
     NativeAdrenoDeviceLargeClient = 8      /* flags: this connection holds a large or decoder client slot */
 };

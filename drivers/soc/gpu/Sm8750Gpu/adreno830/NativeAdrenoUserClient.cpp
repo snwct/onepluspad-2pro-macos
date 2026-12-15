@@ -213,7 +213,7 @@ void NativeAdrenoUserClient::clear(Entry &entry)
     if(entry.used && live_)--live_;
     index_.erase(entry.handle);
     entry.handle=0;entry.mapped=0;entry.iova=0;entry.used=false;
-    entry.mapped_state=false;entry.unreleasable=false;entry.imported=false;entry.scanout=false;entry.metadata_bytes=0;
+    entry.mapped_state=false;entry.unreleasable=false;entry.imported=false;entry.scanout=false;entry.cached=false;entry.metadata_bytes=0;
     entry.token=0;entry.mapping_leases=0;entry.freed_at=allocations_;
     fifo_[(fifo_head_+fifo_count_)%entry_count_]=(uint32_t)(&entry-entries_);++fifo_count_;
 }
@@ -413,11 +413,14 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     if(allocation_cancel_ && __atomic_load_n(allocation_cancel_,__ATOMIC_ACQUIRE))return kIOReturnAborted;
     const uint64_t limit=maxObjectBytes();
     const bool gpuPrivate=request->contiguous==NativeAdrenoBoAllocGpuPrivate;
-    const bool contiguous=request->contiguous==1;
-    if(!request->bytes || (request->bytes&4095) || request->align_log2<12 || request->align_log2>24 ||
-        (request->contiguous>1 && !gpuPrivate))
+    const bool wantCached=!gpuPrivate && (request->contiguous&NativeAdrenoBoAllocCached)!=0;
+    const bool contiguous=!gpuPrivate && (request->contiguous&1u)!=0;
+    const bool validMode=gpuPrivate || (request->contiguous&~(1u|NativeAdrenoBoAllocCached))==0;
+    if(!request->bytes || (request->bytes&4095) || request->align_log2<12 || request->align_log2>24 || !validMode)
         return ALLOC_REFUSE(Request,BoAlloc,kIOReturnBadArgument,request->bytes,request->align_log2,request->contiguous);
     if(request->bytes>limit)return ALLOC_REFUSE(Limit,BoAlloc,kIOReturnBadArgument,request->bytes,limit,window_bytes_);
+    const bool cached=wantCached && NativeAdrenoVm::coherence()>=NativeAdrenoCoherenceCached;
+    const bool wantWc=native_adreno_wc_enabled!=0 && !cached;
     NativeAdrenoMemory::noteTierRequest(gpuPrivate?NativeAdrenoTierPrivate:contiguous?NativeAdrenoTierContiguous:
         request->bytes>=a830tier::kSlab?NativeAdrenoTierLegacyLarge:NativeAdrenoTierLegacySmall);
     Entry *entry=free();
@@ -437,7 +440,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     }
     // A refused tier allocation goes straight to pageable XNU memory, leaving the shared BO pool available.
     if(status==kIOReturnNoResources && bypass)NativeAdrenoP0bAdd(&native_adreno_p0b_alloc[NativeAdrenoPathPool][4],1);
-    else if(status==kIOReturnNoResources && !tryTier) {
+    else if(status==kIOReturnNoResources && !tryTier && !cached) {
         /* The BO pool is shared by every connection: a pooled allocation runs under the Memory lock. A client with a pool reserve
          * (setReserve: every one but the render server) leaves keep_pool_ bytes of the pool free (read under the same lock, which every
          * pool allocation and release holds). */
@@ -468,7 +471,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
             if(pageable && !contiguous) {
                 p0b_path=NativeAdrenoPathUser;
                 entry->memory.setCancel(allocation_cancel_);
-                status=entry->memory.allocateUser((size_t)request->bytes,output_bits_,(size_t)request->bytes,native_adreno_wc_enabled);
+                status=entry->memory.allocateUser((size_t)request->bytes,output_bits_,(size_t)request->bytes,wantWc);
                 entry->memory.setCancel(nullptr);
             } else {
                 p0b_path=NativeAdrenoPathMapped;
@@ -485,7 +488,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
 #ifdef ADRENO830_MACOS
     const bool backed=!status;   /* UniXNU-piano: a failure from here on is the write-combined attribute's */
 #endif
-    if(!status && native_adreno_wc_enabled)status=entry->memory.makeWriteCombined();
+    if(!status && wantWc)status=entry->memory.makeWriteCombined();
     if(!status && allocation_cancel_ && __atomic_load_n(allocation_cancel_,__ATOMIC_ACQUIRE))status=kIOReturnAborted;
     if(status) {
         NativeAdrenoP0bAdd(&native_adreno_p0b_alloc[p0b_path][2],1);
@@ -517,7 +520,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
 #endif
     }
     publish(*entry);
-    entry->mapped=0;entry->iova=0;entry->mapped_state=false;
+    entry->mapped=0;entry->iova=0;entry->mapped_state=false;entry->cached=cached;
     reply->handle=entry->handle;
     /* GPU-PAGED P0b: the path that backed it (a pooled BO says so itself; the attempt before it may have been another path's). */
     if (!entry->memory.tier()) {
@@ -637,11 +640,17 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     /* The VM chooses the attributes of ARCHITECTURE 4.14.1 for this memory at the current coherence level (NativeAdrenoVm::attributes):
      * GPU-read-only imports write-back inner-shareable from level 1, GPU-written imports and write-back requests for own BOs from
      * level 2, the scanout and everything else non-cacheable. */
+    /* Cached own BOs (allocated with NativeAdrenoBoAllocCached under proven full IO coherence) keep a cacheable
+     * CPU mapping and map write-back inner-shareable in the GPU VM; write-combined own BOs stay non-cacheable so
+     * CPU and GPU cache attributes never mismatch. */
+    const unsigned reqWriteback=entry->cached?1u:
+        (!entry->imported && !entry->scanout && entry->memory.writeCombined())?0u:request->writeback;
+    const unsigned reqShareability=entry->cached?3u:request->shareability;
     uint64_t handle=0;
 #ifdef ADRENO830_MACOS
     NativeAdrenoVmRefusal vm{};
 #endif
-    const IOReturn status=vm_->mapClient(&entry->memory,request->iova,permissions,request->writeback,request->shareability,&handle,
+    const IOReturn status=vm_->mapClient(&entry->memory,request->iova,permissions,reqWriteback,reqShareability,&handle,
         keep_objects_,keep_spans_
 #ifdef ADRENO830_MACOS
         ,&vm

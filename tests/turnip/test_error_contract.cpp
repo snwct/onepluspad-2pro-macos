@@ -70,6 +70,7 @@ static constexpr kern_return_t kIOReturnBusy = (kern_return_t)0xe00002d1u;
 static constexpr kern_return_t kIOReturnUnsupported = (kern_return_t)0xe00002c7u;
 
 enum {
+   kIOMapDefaultCache = 0u,
    kIOMapAnywhere = 1u,
    kIOMapWriteCombineCache = 2u,
 };
@@ -89,7 +90,11 @@ enum VkResult {
 };
 
 typedef uint32_t VkMemoryPropertyFlags;
-enum { VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x00000002u };
+enum {
+   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x00000002u,
+   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x00000004u,
+   VK_MEMORY_PROPERTY_HOST_CACHED_BIT = 0x00000008u,
+};
 
 enum tu_bo_alloc_flags {
    TU_BO_ALLOC_NO_FLAGS = 0,
@@ -98,6 +103,7 @@ enum tu_bo_alloc_flags {
    TU_BO_ALLOC_REPLAYABLE = 1 << 2,
    TU_BO_ALLOC_INTERNAL_RESOURCE = 1 << 3,
    TU_BO_ALLOC_IMPLICIT_SYNC = 1 << 4,
+   TU_BO_ALLOC_NO_32B_ROLLOVER = 1 << 5,
 };
 
 enum tu_sparse_vma_flags {
@@ -143,6 +149,7 @@ enum {
 
 enum {
    NativeAdrenoParamsHostImport = 1u << 0,
+   NativeAdrenoBoAllocCached = 8u,
 };
 
 enum {
@@ -367,7 +374,7 @@ struct rb_tree {
 
 #define rb_node_data(type, node, field) container_of(node, type, field)
 
-static inline void rb_tree_init(struct rb_tree *T) {
+[[maybe_unused]] static inline void rb_tree_init(struct rb_tree *T) {
    T->root = nullptr;
    T->nodes = nullptr;
 }
@@ -445,6 +452,7 @@ struct tu_physical_device {
    uint64_t va_start;
    uint64_t va_size;
    uint64_t max_bo_size;
+   bool has_cached_coherent_memory;
 };
 
 struct tu_bo {
@@ -459,6 +467,7 @@ struct tu_bo {
    uint64_t darwin_handle;
    uint64_t darwin_alloc_size;
    bool darwin_read_only;
+   bool darwin_cached_coherent;
    void *map;
    uint32_t darwin_token;
    bool never_unmap;
@@ -829,13 +838,13 @@ struct darwin_retired_bo {
    uint64_t handle, iova, size;
    void *mapping;
    uint32_t token, fence;
-   bool cacheable, read_only;
+   bool cacheable, read_only, cached_coherent;
 };
 struct darwin_cached_bo {
    uint64_t handle, iova, size, stamp;
    void *mapping;
    uint32_t token;
-   bool read_only;
+   bool read_only, cached_coherent;
    uint64_t cached_ns;
 };
 struct darwin_bo_cache_stats {
@@ -920,7 +929,7 @@ static void darwin_ask_reclaim(struct darwin_retire_state *retire) {
    notify_post("org.erhai.sm8750.gpu-reclaim");
 }
 static bool darwin_past_bo_limit(struct tu_device *, uint64_t, const char *) { return false; }
-static bool darwin_cache_get(struct darwin_retire_state *, uint64_t, bool, bool, bool, struct darwin_cached_bo *) { return false; }
+static bool darwin_cache_get(struct darwin_retire_state *, uint64_t, bool, bool, bool, bool, bool, struct darwin_cached_bo *) { return false; }
 static void darwin_note_large_bo(struct tu_device *, uint64_t) {}
 static struct tu_bo *tu_device_lookup_bo(struct tu_device *, uint32_t handle) { return &g_bo_slots[handle]; }
 static const char *tu_debug_bos_add(struct tu_device *, uint64_t, const char *name) { return name; }

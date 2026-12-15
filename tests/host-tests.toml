@@ -407,6 +407,7 @@ c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/
 ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
 '''
 
+
 [[test]]
 name = "gpu-sm8750-power"
 paths = ["drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750GpuPower.", "drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_sm8750_power.c"]
@@ -469,6 +470,7 @@ done
 c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
 ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
 '''
+
 
 [[test]]
 name = "gpu-paged-alias-index"
@@ -591,6 +593,34 @@ for s in A830Cp NativeAdrenoPwrup NativeAdrenoMemory A830Fence A830Irq A830Power
   c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST \
     -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" \
     -c "$a/$s.cpp" -o "$OUT/obj/$(basename "$s").o"
+done
+c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
+ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
+'''
+
+[[test]]
+name = "gpu-cached-coherent-bo"
+paths = ["drivers/soc/gpu/"]
+run = '''
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+k=drivers/soc/gpu/Sm8750Gpu/kits
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
+cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -c "$k/AdrenoPM4/AdrenoPM4.c" -o "$OUT/obj/pm4.o"
+for f in "$k/ArmSmmu4K"/ArmSmmu4K*.c; do
+  case "$(basename "$f")" in ArmSmmu4KMmio.c) continue ;; esac
+  cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k/ArmSmmu4K" -c "$f" -o "$OUT/obj/$(basename "$f" .c).o"
+done
+c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/common/include -isystem drivers/common/scm -isystem "$a/platform/sm8750" \
+  -c drivers/soc/gpu/tests/cached-coherent-bo.cpp -o "$OUT/obj/cached-coherent-bo.o"
+for s in NativeAdrenoMemory NativeAdrenoSmmuMemory NativeAdrenoVm NativeAdrenoRing NativeAdrenoSubmit NativeAdrenoUserClient NativeAdrenoTimer; do
+  c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
+    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" \
+    -c "$a/$s.cpp" -o "$OUT/obj/$s.o"
 done
 c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
 ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
@@ -1493,6 +1523,7 @@ paths = [
   "userland/turnip/patches/0049-turnip-darwin-fence-and-transport-errors.patch",
   "userland/turnip/patches/0050-turnip-darwin-retired-fence-memstore.patch",
   "userland/turnip/patches/0051-turnip-darwin-bo-cache-async-reclaim.patch",
+  "userland/turnip/patches/0057-turnip-darwin-cached-coherent-bos.patch",
   "tests/turnip/test_error_contract.cpp",
 ]
 run = '''
@@ -1626,6 +1657,62 @@ dev_chunks = [
 open(sys.argv[4], "w").write("\n".join(dev_chunks))
 PY
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem "$OUT" tests/turnip/test_error_contract.cpp -lpthread -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "turnip-cached-coherent-bo"
+paths = [
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h",
+  "userland/turnip/patches/0057-turnip-darwin-cached-coherent-bos.patch",
+  "tests/turnip/test_cached_coherent_bo.cpp",
+]
+run = '''
+git init -q "$OUT/mesa"
+for p in userland/turnip/patches/00*.patch; do
+  if grep -q 'src/freedreno/vulkan/tu_knl_darwin\.cc' "$p"; then
+    git -C "$OUT/mesa" apply --include=src/freedreno/vulkan/tu_knl_darwin.cc "$PWD/$p"
+  fi
+done
+python3 - "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc" "$OUT/tu_knl_darwin_cached_slice.inc" << 'PY'
+import re, sys
+
+lines = open(sys.argv[1]).read().splitlines(keepends=True)
+RET_PREFIXES = ("static void", "static bool", "static VkResult")
+
+def extract_block(buf_lines, start_pat):
+    i = next((idx for idx, l in enumerate(buf_lines) if re.search(start_pat, l)), None)
+    if i is None:
+        raise SystemExit(f"missing pattern: {start_pat}")
+    if i > 0 and buf_lines[i - 1].strip() in RET_PREFIXES:
+        i -= 1
+    depth = 0
+    started = False
+    out = []
+    for idx in range(i, len(buf_lines)):
+        l = buf_lines[idx]
+        out.append(l)
+        depth += l.count("{") - l.count("}")
+        if "{" in l:
+            started = True
+        if started and depth <= 0 and l.startswith("}"):
+            break
+    return "".join(out)
+
+chunks = [
+    extract_block(lines, r"^darwin_release_native\("),
+    extract_block(lines, r"^darwin_cache_evict\("),
+    extract_block(lines, r"^darwin_cache_put\("),
+    extract_block(lines, r"^darwin_cache_get\("),
+    extract_block(lines, r"^darwin_reap_locked\("),
+    extract_block(lines, r"^darwin_collect_retired\("),
+    extract_block(lines, r"^darwin_bo_init\("),
+    extract_block(lines, r"^darwin_bo_map\("),
+    extract_block(lines, r"^darwin_bo_finish\("),
+]
+open(sys.argv[2], "w").write("\n".join(chunks))
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu/Sm8750Gpu/adreno830 -isystem "$OUT" tests/turnip/test_cached_coherent_bo.cpp -lpthread -o "$OUT/t"
 "$OUT/t"
 '''
 

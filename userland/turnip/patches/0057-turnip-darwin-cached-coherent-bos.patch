@@ -1,0 +1,157 @@
+SPDX-License-Identifier: MIT
+Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
+
+Enable CPU-cached, IO-coherent own BOs in the Darwin Turnip KMD when the
+device reports NativeAdrenoDeviceCachedCoherent (full S8 V9a/b/c coherence
+proven) and the Vulkan allocation requests HOST_CACHED | HOST_COHERENT
+memory.
+
+Pass NativeAdrenoBoAllocCached in BoAlloc, writeback=1 and shareability=3
+in BoMap, and kIOMapDefaultCache to IOConnectMapMemory64 in darwin_bo_map,
+and key the BO cache by cached_coherent so cached and write-combined BOs
+never alias each other. Also include read_only in want_mapping so
+TU_BO_ALLOC_GPU_READ_ONLY command stream BOs (tu_cs.cc) reuse already
+CPU-mapped cached entries instead of re-trapping IOConnectMapMemory64.
+
+diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
+index 7effc0e..2c06a0d 100644
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -67,6 +67,7 @@ struct tu_bo {
+    /* Size of the allocation behind a cacheable BO (its size class; 0: never cached) and its GPU permissions class. */
+    uint64_t darwin_alloc_size;
+    bool darwin_read_only;
++   bool darwin_cached_coherent;
+ #endif
+ 
+    bool implicit_sync : 1;
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 5839e10..c60ad06 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -245,7 +245,7 @@ struct darwin_retired_bo {
+    uint64_t handle, iova, size;
+    void *mapping;
+    uint32_t token, fence;
+-   bool cacheable, read_only;
++   bool cacheable, read_only, cached_coherent;
+ };
+ 
+ /* A freed BO whose fence completed stays whole (kernel handle, GPU mapping, CPU lease) in a size-class cache and is handed to the next
+@@ -269,7 +269,7 @@ struct darwin_cached_bo {
+    uint64_t handle, iova, size, stamp;
+    void *mapping;
+    uint32_t token;
+-   bool read_only;
++   bool read_only, cached_coherent;
+    uint64_t cached_ns;   /* os_time_get_nano() when it was cached (0009) */
+ };
+ struct darwin_bo_cache_stats {
+@@ -1253,7 +1253,7 @@ darwin_cache_put(struct tu_device *dev, struct darwin_retire_state *retire, cons
+    if (bo->size > (darwin_small(bo->size) ? darwin_cache_small_budget() : darwin_cache_budget()))
+       return false;
+    retire->cache[retire->cache_count++] = {bo->handle, bo->iova, bo->size, ++retire->cache_stamp, bo->mapping, bo->token,
+-                                           bo->read_only, os_time_get_nano()};
++                                           bo->read_only, bo->cached_coherent, os_time_get_nano()};
+    retire->cache_bytes += bo->size;
+    const bool small = darwin_small(bo->size);
+    if (small)
+@@ -1282,8 +1282,8 @@ darwin_cache_put(struct tu_device *dev, struct darwin_retire_state *retire, cons
+ /* The most recently cached BO of a class (its pages are the warmest). A BO the caller needs zeroed must have a CPU view to zero it by;
+  * otherwise prefer matching CPU-view state so host-visible allocations reuse mapped BOs and GPU-only ones do not steal them. */
+ static bool
+-darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_only, bool need_mapping,
+-                 bool want_mapping, bool no_span, struct darwin_cached_bo *out)
++darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_only, bool cached_coherent,
++                 bool need_mapping, bool want_mapping, bool no_span, struct darwin_cached_bo *out)
+ {
+    retire->last_alloc_ns = os_time_get_nano();
+    ++retire->cache_stats.lookups;
+@@ -1293,7 +1293,8 @@ darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_on
+    int best = -1;
+    for (unsigned i = 0; i < retire->cache_count; ++i) {
+       const struct darwin_cached_bo *e = &retire->cache[i];
+-      if (e->size < size || e->size - size > size / 4 || e->read_only != read_only || (need_mapping && !e->mapping) ||
++      if (e->size < size || e->size - size > size / 4 || e->read_only != read_only ||
++          e->cached_coherent != cached_coherent || (need_mapping && !e->mapping) ||
+           (no_span && darwin_va_spans_4g(e->iova, e->size)))
+          continue;
+       if (best >= 0) {
+@@ -1971,6 +1972,10 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+    static const bool cache_enabled = debug_get_bool_option("TU_DARWIN_BO_CACHE", true);
+    const bool cacheable = cache_enabled && !(flags & TU_BO_ALLOC_REPLAYABLE) && !lazy_vma;
+    const bool read_only = !!(flags & TU_BO_ALLOC_GPU_READ_ONLY);
++   const bool cached_coherent =
++      dev->physical_device->has_cached_coherent_memory &&
++      (mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
++      (mem_property & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    /* A BO larger than its cache budget is released when it is freed (darwin_cache_put): it keeps its own size instead of its size class,
+     * which held up to a quarter more for nothing (a 16384x16384 texture, 1 GiB and its UBWC metadata, asked 1.25 GiB of the kernel). */
+    const uint64_t size_class = darwin_size_class(size);
+@@ -1984,9 +1989,9 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+    if (cacheable) {
+       struct darwin_cached_bo hit;
+       const bool need_mapping = !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE);
+-      const bool want_mapping = need_mapping || !!(mem_property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
++      const bool want_mapping = need_mapping || read_only || !!(mem_property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+       pthread_mutex_lock(&retire->lock);
+-      reused = darwin_cache_get(retire, alloc_size, read_only, need_mapping, want_mapping,
++      reused = darwin_cache_get(retire, alloc_size, read_only, cached_coherent, need_mapping, want_mapping,
+                                 !!(flags & TU_BO_ALLOC_NO_32B_ROLLOVER), &hit);
+       pthread_mutex_unlock(&retire->lock);
+       if (reused) {
+@@ -2018,7 +2023,11 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+          return tu_darwin_capacity_result(dev, result);
+       }
+ 
+-      NativeAdrenoAbiBoAlloc alloc = {.bytes = alloc_size, .align_log2 = 12, .contiguous = 0};
++      NativeAdrenoAbiBoAlloc alloc = {
++         .bytes = alloc_size,
++         .align_log2 = 12,
++         .contiguous = cached_coherent ? NativeAdrenoBoAllocCached : 0u,
++      };
+       NativeAdrenoAbiBoAllocReply reply = {};
+       kern_return_t kr = dw_call(NativeAdrenoMethodBoAlloc, &alloc, sizeof(alloc), &reply, sizeof(reply));
+       if (kr != KERN_SUCCESS) {
+@@ -2041,8 +2050,8 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+          .handle = reply.handle,
+          .iova = iova,
+          .permissions = read_only ? 1u : 3u,
+-         .writeback = 0,
+-         .shareability = 2,
++         .writeback = cached_coherent ? 1u : 0u,
++         .shareability = cached_coherent ? 3u : 2u,
+       };
+       NativeAdrenoAbiBoMapReply mapped = {};
+       kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
+@@ -2084,6 +2093,7 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+    bo->darwin_handle = handle;
+    bo->darwin_alloc_size = cacheable ? alloc_size : 0;
+    bo->darwin_read_only = read_only;
++   bo->darwin_cached_coherent = cached_coherent;
+    if (reused && cached_mapping) {
+       bo->map = cached_mapping;
+       bo->darwin_token = cached_token;
+@@ -2211,8 +2221,10 @@ darwin_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+    mach_vm_size_t length = 0;
+    /* IOUserClient::mapClientMemory64 takes the cache mode from THESE flags, not from the descriptor the driver returns, so a plain
+     * kIOMapAnywhere would give a cached mapping of memory the GPU reads non-cacheable. Write combine is Normal non-cacheable: the
+-    * GPU sees CPU writes after a barrier, and memcpy/unaligned stores stay legal (device-memory mappings fault on those). */
+-   uint32_t options = (placed_addr ? 0 : kIOMapAnywhere) | kIOMapWriteCombineCache;
++    * GPU sees CPU writes after a barrier, and memcpy/unaligned stores stay legal (device-memory mappings fault on those). When the
++    * device proved full IO coherence and the BO was allocated cached-coherent, use kIOMapDefaultCache to match the WB/IS GPU PTEs. */
++   uint32_t options = (placed_addr ? 0 : kIOMapAnywhere) |
++      (bo->darwin_cached_coherent ? kIOMapDefaultCache : kIOMapWriteCombineCache);
+    kr = IOConnectMapMemory64(dw.conn, reply.token, mach_task_self(), &address, &length, options);
+    if (kr != KERN_SUCCESS || !address || length < bo->size) {
+       if (kr == KERN_SUCCESS && address) {
+@@ -2305,7 +2317,8 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+     * submission refused, the device lost) or, its entry taken again, another BO's (the GPU ran that BO's memory): an Adreno 840 under
+     * GFXBench Aztec did both, the CP faulting on addresses no BO had and frames "completing" at 1500 fps. */
+    const struct darwin_retired_bo record = {bo->darwin_handle, bo->iova, bo->darwin_alloc_size ? bo->darwin_alloc_size : bo->size,
+-                                            bo->map, bo->darwin_token, 0, bo->darwin_alloc_size != 0, bo->darwin_read_only};
++                                            bo->map, bo->darwin_token, 0, bo->darwin_alloc_size != 0, bo->darwin_read_only,
++                                            bo->darwin_cached_coherent};
+    memset(bo, 0, sizeof(*bo));
+ 
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
