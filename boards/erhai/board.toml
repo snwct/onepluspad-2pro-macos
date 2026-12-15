@@ -45,6 +45,11 @@ lp-sip1 = 1
 [adt.defaults.u32]
 sleep-disabled = 1
 vmm-present = 0
+# OPD2413 has no Apple effaceable storage or SEP. Without this property, apfs.kext selects its hardware
+# wrapping-key path and fails APFSVolumeSetUnlockRecord with ENXIO (6) / EILSEQ (92) looking up
+# AKSFileSystemKeyServices. With it present on an unencrypted volume, apfs.kext uses its built-in dummy
+# wrapping key so APFS container keybags persist SecureToken unlock records.
+no-effaceable-storage = 1
 
 [adt.product.u32]
 # MobileGestalt UniqueDeviceID v2 derives "%08X-%016llX" from /chosen/{chip-id,unique-chip-id}; without it,
