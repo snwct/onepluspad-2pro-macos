@@ -2385,3 +2385,22 @@ paths = [
 run = '''
 PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/oom_relief_retry.py "$OUT"
 '''
+
+[[test]]
+name = "metal-adreno-830-dont-care-store"
+paths = [
+  "userland/metal/patches/adreno-830-dont-care-store.patch",
+  "userland/metal/patches/main-optimizations-on-development-46e7cc96.patch",
+  "userland/metal/patches/series",
+  "tests/metal/adreno_830_dont_care_store.py",
+  "tests/metal/test_adreno_830_dont_care_store.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/adreno_830_dont_care_store.py \
+  userland/metal/patches/series \
+  userland/metal/patches/main-optimizations-on-development-46e7cc96.patch \
+  userland/metal/patches/adreno-830-dont-care-store.patch "$OUT"
+DRIVER_FACTS_ROWS="$OUT/driver_facts_rows.rs" rustc --edition 2021 -D warnings --test \
+  tests/metal/test_adreno_830_dont_care_store.rs -o "$OUT/t"
+"$OUT/t"
+'''

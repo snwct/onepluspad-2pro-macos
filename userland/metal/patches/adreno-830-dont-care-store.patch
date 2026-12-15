@@ -1,0 +1,47 @@
+SPDX-License-Identifier: MIT
+
+Add Adreno 830 (chip ID 0x4405_0001) to DriverFact::DontCareStoreIsOneOfMetals.
+
+Mesa Turnip handles VK_ATTACHMENT_STORE_OP_DONT_CARE identically on Adreno 740
+and Adreno 830 (tu_pass.cc:attachment_set_ops sets att->store only for
+VK_ATTACHMENT_STORE_OP_STORE; tu_clear_blit.cc:tu_store_gmem_attachment skips
+un-stored attachments in GMEM passes, while sysmem passes render directly into
+the attachment). Without ADRENO_830 in MEASURED, metal2vulkan promotes every
+MTLStoreActionDontCare attachment on OPD2413 to VK_ATTACHMENT_STORE_OP_STORE,
+forcing full GMEM-to-DRAM tile stores for transient depth/color buffers.
+
+diff --git a/crates/metal2vulkan/src/device/driver_facts.rs b/crates/metal2vulkan/src/device/driver_facts.rs
+--- a/crates/metal2vulkan/src/device/driver_facts.rs
++++ b/crates/metal2vulkan/src/device/driver_facts.rs
+@@ -788,6 +788,10 @@ const QUALCOMM_VENDOR_ID: u32 = 0x5143;
+ /// `props->deviceID = pdevice->dev_id.chip_id`; `freedreno_devices.py`, `FD740`).
+ pub(crate) const ADRENO_740: u32 = 0x4305_0a01;
+ 
++/// The `deviceID` Turnip reports for the Adreno 830: its chip id (Mesa's `tu_device.cc`,
++/// `props->deviceID = pdevice->dev_id.chip_id`; `freedreno_devices.py`, `FD830`).
++pub(crate) const ADRENO_830: u32 = 0x4405_0001;
++
+ /// The row of `fact` measured on Mesa's `driver` on the GPU `(vendor, device)`.
+ const fn mesa_on<F>(fact: F, driver: DriverId, (vendor, device): (u32, u32)) -> Measured<F> {
+     Measured {
+@@ -2071,7 +2075,7 @@ const DYNAMIC_RESTART_WARNING: DriverDiagnostic = DriverDiagnostic {
+ /// row, ANV, Mesa 26.2.4, on the Iris Xe (RPL-P). Not listed: NVIDIA's 615.71.09, whose RTX 3080
+ /// left a third answer; RADV on the RX 7900 XTX, clean at dd718a7905 at Mesa 26.0.8 but not
+ /// measured since; and every GPU not measured, which store with `STORE`.
+-/// Turnip on the Adreno 740 takes it by its source, not by that measurement (as
++/// Turnip on the Adreno 740 and Adreno 830 takes it by its source, not by that measurement (as
+ /// `DontCareStoreIsMetals` is read in MoltenVK's): an attachment's store is its store operation
+ /// being `STORE` and nothing else (`tu_pass.cc`, `attachment_set_ops`: `att->store = (store_op ==
+ /// VK_ATTACHMENT_STORE_OP_STORE)`); a pass rendered in tile memory writes an attachment's memory
+@@ -2404,6 +2408,11 @@ pub(crate) const MEASURED: &[Measured<DriverFact>] = &[
+         DriverId::MESA_TURNIP,
+         (QUALCOMM_VENDOR_ID, ADRENO_740),
+     ),
++    mesa_on(
++        DriverFact::DontCareStoreIsOneOfMetals,
++        DriverId::MESA_TURNIP,
++        (QUALCOMM_VENDOR_ID, ADRENO_830),
++    ),
+     mesa_on(
+         DriverFact::ColorBlockDecodeIsMetals,
+         DriverId::MESA_RADV,
