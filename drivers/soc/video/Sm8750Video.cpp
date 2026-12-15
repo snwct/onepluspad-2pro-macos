@@ -1120,7 +1120,7 @@ extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, ui
   codec::Picture pic;
   if (!sm8750_video_native_ready() || !format || !codec::nativeAdmitted(*format) ||
       !codec::normalized(bytes, size, *format, &pic)) return -22;
-  const bool expectNoShow = format->isAv1() && !pic.showFrame;
+  const bool expectNoShow = (format->isAv1() || format->isVp9()) && !pic.showFrame;
   IOLockLock(gNativeLock);
   const bool ours = gNativeState.owns(sid);
   IOLockUnlock(gNativeLock);

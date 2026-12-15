@@ -170,7 +170,7 @@ inline bool walkObus(const uint8_t *p, uint32_t n, ObuWalk *out = nullptr, bool 
       w.seqHdr = p + at;
       w.seqHdrBytes = uint32_t(obuSize);
       if (obuSize > 0) w.reducedStill = (p[at] & 0x08u) != 0;
-    } else if (type == 3u || type == 6u || type == 4u) {
+    } else if (type == 3u || type == 6u) {
       w.hasFrame = true;
       if (w.reducedStill) {
         w.hasKeyframe = true;
@@ -210,7 +210,10 @@ inline bool config(const uint8_t *p, uint32_t n, uint32_t width, uint32_t height
   const bool monochrome = (p[2] & 0x10u) != 0;
   const bool subX = (p[2] & 0x08u) != 0;
   const bool subY = (p[2] & 0x04u) != 0;
-  if (profile != 0 || level > caps::findById(caps::CodecId::Av1)->maxLevel) return false;
+  const uint32_t maxLevel = caps::findById(caps::CodecId::Av1)->maxLevel;
+  // AV1 Spec §6.4.1: seq_level_idx == 31 denotes maximum parameters (unconstrained);
+  // map to VPU maxLevel (Level 6.1) for HFI admission while keeping av1c[] verbatim.
+  if (profile != 0 || (level > maxLevel && level != 31u)) return false;
   if (twelveBit || monochrome || !subX || !subY) return false; // 8/10-bit 4:2:0 only
   const uint32_t obuBytes = n - 4u;
   if (obuBytes > MaxConfigObus) return false;
@@ -224,7 +227,7 @@ inline bool config(const uint8_t *p, uint32_t n, uint32_t width, uint32_t height
   c.codedWidth = caps::codedAlignUp(width, 16u);
   c.codedHeight = caps::codedAlignUp(height, 16u);
   c.profile = profile;
-  c.level = level;
+  c.level = (level == 31u) ? maxLevel : level;
   c.tier = tier;
   c.bitDepth = highBitDepth ? 10u : 8u;
   c.maxDpb = 11u;

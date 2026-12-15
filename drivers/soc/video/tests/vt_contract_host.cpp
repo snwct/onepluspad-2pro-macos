@@ -824,6 +824,29 @@ int main() {
       codec::Config av1Still; CHECK(codec::parseAv1(av1cStill, sizeof av1cStill, 1920, 1080, av1Still));
       const uint8_t stillFrame[4] = {0x32, 0x02, 0xff, 0x00};
       CHECK(codec::accessUnit(stillFrame, sizeof stillFrame, av1Still, &p) && p.idr && p.showFrame);
+      // OBU_TILE_GROUP (type=4) payload bytes must not be misparsed as a frame header.
+      const uint8_t hiddenHdrPlusTile[8] = {0x1a, 0x02, 0x20, 0x00, 0x22, 0x02, 0x90, 0x00};
+      CHECK(codec::accessUnit(hiddenHdrPlusTile, sizeof hiddenHdrPlusTile, av1Norm, &p) && !p.showFrame);
+      // AV1 seq_level_idx == 31 (maximum parameters) maps to maxLevel (17) and passes nativeAdmitted().
+      const uint8_t av1cLvl31[9] = {0x81, 0x1f, 0x0c, 0x00, seqNorm[0], seqNorm[1], seqNorm[2], seqNorm[3], seqNorm[4]};
+      codec::Config av1Lvl31;
+      CHECK(codec::parseAv1(av1cLvl31, sizeof av1cLvl31, 1920, 1080, av1Lvl31) &&
+            av1Lvl31.hfiLevel() == 17 && codec::nativeAdmitted(av1Lvl31));
+      // VP9 standalone invisible alt-ref (show_frame=0) vs Annex B superframe (invisible + visible).
+      const uint8_t vpccTest[12] = {1, 0, 0, 0, 0, 40, 0x82, 1, 1, 1, 0, 0};
+      codec::Config vp9T; CHECK(codec::parseVp9(vpccTest, sizeof vpccTest, 1920, 1080, vp9T));
+      // frame_marker=2(10), profile=0(00), show_existing=0, frame_type=1(inter), show_frame=0, err_res=0 -> 0x84
+      const uint8_t vp9Hidden[2] = {0x84, 0x00};
+      CHECK(codec::accessUnit(vp9Hidden, sizeof vp9Hidden, vp9T, &p) && !p.showFrame);
+      // Superframe: 2 frames (hidden 2B + visible 2B: 0x86), index = marker(0xc1), sz0(2), sz1(2), marker(0xc1).
+      const uint8_t vp9Super[8] = {0x84, 0x00, 0x86, 0x00, 0xc1, 2, 2, 0xc1};
+      CHECK(codec::accessUnit(vp9Super, sizeof vp9Super, vp9T, &p) && p.showFrame);
+      // VP9 §6.2: 1-byte show_existing_frame (0x88: marker=2, profile=0, show_existing=1, idx=0)
+      // accepted both standalone and as the second constituent of an Annex B superframe.
+      const uint8_t vp9ShowExist1B[1] = {0x88};
+      CHECK(codec::accessUnit(vp9ShowExist1B, sizeof vp9ShowExist1B, vp9T, &p) && p.showFrame);
+      const uint8_t vp9SuperShowExist[7] = {0x84, 0x00, 0x88, 0xc1, 2, 1, 0xc1};
+      CHECK(codec::accessUnit(vp9SuperShowExist, sizeof vp9SuperShowExist, vp9T, &p) && p.showFrame);
     }
     // Full-range color info, VP9 bit 25/29, AV1 Sequence Header color_config(), and 420f/xf20 zero-copy.
     {

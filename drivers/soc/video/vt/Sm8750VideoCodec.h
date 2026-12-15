@@ -221,7 +221,7 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *p
   case CodecId::Vp9: {
     vp9::Picture v;
     if (!vp9::accessUnit(p, n, c.vp9, &v)) return false;
-    out.idr = v.keyframe; out.reference = true;
+    out.idr = v.keyframe; out.reference = true; out.showFrame = v.showFrame;
     break;
   }
   case CodecId::Av1: {
@@ -256,7 +256,7 @@ inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *p
   case CodecId::Vp9: {
     vp9::Picture v;
     if (!vp9::normalized(p, n, c.vp9, &v)) return false;
-    out.idr = v.keyframe; out.reference = true;
+    out.idr = v.keyframe; out.reference = true; out.showFrame = v.showFrame;
     break;
   }
   case CodecId::Av1: {
