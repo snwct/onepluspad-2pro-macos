@@ -614,12 +614,16 @@ IOReturn A830Irq::restore()
     __atomic_store_n(&recoveryQuiesced_,false,__ATOMIC_SEQ_CST);
     IOReturn result=polled?kIOReturnSuccess:gpu_guard_.off()?gpu_guard_.rearm():gpu_guard_.resume();
     if(cx_guard_.attached()) {
-        if(cx_guard_.off() && config_.cx_misc.valid()) {
+        if(config_.cx_misc.valid()) {
+            /* Slumber entry masks CX_MISC_INT_0_MASK to 0 and CX collapse resets it; reprogram bit31 on every restore
+             * (matching KGSL gen8_gmu_irq_enable) and flush the posted write before re-enabling INTID 112 at the GIC. */
             config_.cx_misc.write32(config_.cx_misc.cookie,A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_CLEAR_CMD),0xFFFFFFFFu);
             config_.cx_misc.write32(config_.cx_misc.cookie,A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_MASK),
                                     A8XX_CX_MISC_INT_GPU_CC_IRQ);
-            cx_guard_.rearm();
-        } else cx_guard_.resume();
+            (void)config_.cx_misc.read32(config_.cx_misc.cookie,A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_MASK));
+            if(cx_guard_.off())cx_guard_.rearm();
+            else cx_guard_.resume();
+        } else if(!cx_guard_.off())cx_guard_.resume();
     }
     syncFenceFlags();
     return result;

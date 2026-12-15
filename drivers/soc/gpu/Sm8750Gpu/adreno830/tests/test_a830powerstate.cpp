@@ -108,7 +108,7 @@ static void testSlumberSequence()
     const long aoMask=gHw.writeAt(A830PowerWinGmu,M(A8XX_GMUAO_AO_HOST_INTERRUPT_MASK),0xffffffffu);
     const long gmuClr=gHw.writeAt(A830PowerWinGmu,M(A8XX_GMUCX_GMU2HOST_INTR_CLR),0xffffffffu);
     const long aoClr=gHw.writeAt(A830PowerWinGmu,M(A8XX_GMUAO_AO_HOST_INTERRUPT_CLR),0xffffffffu);
-    const long cxMask=gHw.writeAt(A830PowerWinCxMisc,X(A8XX_CX_MISC_INT_0_MASK),0xffffffffu);
+    const long cxMask=gHw.writeAt(A830PowerWinCxMisc,X(A8XX_CX_MISC_INT_0_MASK),0u);
     CHECK(mask>=0 && counter>mask && fence>counter && fal>fence && client>fal && arb>client && release>arb);
     CHECK(gmuMask>release && aoMask>gmuMask && gmuClr>aoMask && aoClr>gmuClr && cxMask>aoClr);
     CHECK(gHw.readAny(A830PowerWinGpu,G(A8XX_RBBM_INT_0_STATUS)) && gHw.readAny(A830PowerWinGmu,M(A8XX_GMUCX_RPMH_POWER_STATE)));
