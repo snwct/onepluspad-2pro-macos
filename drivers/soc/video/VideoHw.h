@@ -141,8 +141,9 @@ constexpr uint32_t kBranchVotedOffUs = 10;                     // a voted branch
 // _disable / _prepare; clk_alpha_pll_taycan_elu_ops = clk_alpha_pll_lucid_evo_ops):
 constexpr uint32_t kPllStatus = 0x0c, kPllUserCtl = 0x18, kPllUserCtlU = 0x1c, kPllConfigCtl = 0x20, kPllConfigCtlU = 0x24,
                    kPllConfigCtlU1 = 0x28, kPllTestCtl = 0x2c, kPllTestCtlU = 0x30;
-constexpr uint32_t kPllOutctrl = 1u << 0, kPllResetN = 1u << 2, kPllPcalNotDone = 1u << 8, kPllLockDet = 1u << 31;
-constexpr uint32_t kPllStandby = 0, kPllRun = 1;
+constexpr uint32_t kPllOutctrl = 1u << 0, kPllResetN = 1u << 2, kPllPcalNotDone = 1u << 8,
+                   kPllAckLatch = 1u << 13, kPllLatchInput = 1u << 14, kPllLockDet = 1u << 31;
+constexpr uint32_t kPllStandby = 0, kPllRun = 1, kPllLValMask = 0xffffu;
 constexpr uint32_t kPllOutMask = 7, kPllEnableVoteRun = 1u << 25;   // USER_CTL: the outputs; FSM (voted) mode
 constexpr uint32_t kPllCalL = 0x44u << 16;                          // TRION_PLL_CAL_VAL in L_VAL 31:16 (no cal_l in the config)
 // videocc-sm8750.c video_cc_pll0_config (written only when non-zero, as clk_alpha_pll_write_config does; skipped altogether when the
@@ -206,12 +207,38 @@ constexpr unsigned kRscActiveTcs = 3;
 constexpr const char *kArcMxc = "mxc.lvl", *kArcMmcx = "mmcx.lvl", *kBcmMm1 = "MM1";
 // Corners (RPMH_REGULATOR_LEVEL_*; DT rpmhpd opp table): what V1-V3 need. VIDEO_CC itself: MMCX and MXC at low_svs (its
 // required-opps); the 240 MHz OPP: MXC svs (0x80), MMCX low_svs_d1 (0x38). So MXC >= 0x80, MMCX >= 0x40.
-constexpr uint32_t kVlvlLowSvsD1 = 0x38, kVlvlLowSvs = 0x40, kVlvlSvs = 0x80, kVlvlNomL1 = 0x140;
+constexpr uint32_t kVlvlLowSvsD1 = 0x38, kVlvlLowSvs = 0x40, kVlvlSvs = 0x80,
+                   kVlvlNom = 0x100, kVlvlNomL1 = 0x140;
 constexpr uint32_t kMxcNeed = kVlvlSvs, kMmcxNeed = kVlvlLowSvs;
+// SM8750 Iris VPU 3.5 OPP points used by Sm8750Video (videocc-sm8750.c ftbl_video_cc_mvs0_clk_src
+// + DT iris_opp_table). All entries stay at or below kMmcxDisplayFloor (NOM_L1 = 0x140); 630 MHz (TURBO) is excluded.
+struct VideoOpp {
+  uint32_t coreMHz;
+  uint32_t pllL, pllAlpha;
+  uint32_t mxcVlvl, mmcxVlvl;
+};
+constexpr unsigned kVideoOppCount = 3;
+constexpr VideoOpp kVideoOpps[kVideoOppCount] = {
+  {240, 0x25, 0x8000, kVlvlSvs, kVlvlLowSvs},  // PLL0 720 MHz / 3 (boot/idle default)
+  {338, 0x34, 0xd000, kVlvlSvs, kVlvlLowSvs},  // PLL0 1014 MHz / 3 (<= 1080p, 0 extra rail voltage)
+  {570, 0x59, 0x1000, kVlvlNom, kVlvlNomL1},   // PLL0 1710 MHz / 3 (> 1080p, fits display MMCX floor)
+};
+inline unsigned selectOppIndex(uint32_t width, uint32_t height)
+{
+  const uint64_t px = uint64_t(width) * uint64_t(height);
+  if (!px) return 0u;
+  // > 1080p coded (4K/8K decode & 4K encode): 570 MHz (MXC NOM, MMCX <= display floor NOM_L1).
+  // <= 1080p coded (1920x1088): 338 MHz (+41% over 240 MHz with 0 extra MXC/MMCX rail voltage).
+  return px > (1920ull * 1088ull) ? 2u : 1u;
+}
 // MMCX also feeds the boot framebuffer's display (DT mdss: power-domain MMCX; the MDP's OPP at 575 MHz requires NOM_L1, which
 // ABL leaves it at; docs/drivers/gpu.md). Nothing natively votes MMCX, and a DRV-2 vote replaces the DRV's earlier one: a vote below
 // NOM_L1 could take the display's rail away. So the MMCX vote is never below this floor and is never lowered under it.
 constexpr uint32_t kMmcxDisplayFloor = kVlvlNomL1;
+static_assert(kVideoOpps[0].mmcxVlvl <= kMmcxDisplayFloor &&
+              kVideoOpps[1].mmcxVlvl <= kMmcxDisplayFloor &&
+              kVideoOpps[2].mmcxVlvl <= kMmcxDisplayFloor,
+              "every VPU OPP must fit within kMmcxDisplayFloor");
 // BCM MM1 (qnm_video_mvp, qns_mem_noc_sf; bcm-voter.c bcm_aggregate_mask: x 0, y enable_mask when any of its nodes has bandwidth):
 // on = commit | valid | y 1, off = commit only (valid 0). The display rides MM0; the path's SH1 (qnm_mnoc_sf, also chm_apps: the
 // CPUs' own traffic, so necessarily on), SH0/MC0/ACV (DDR: Sm8750Gpu's host vote or the boot's, both above anything V1-V3 move) and

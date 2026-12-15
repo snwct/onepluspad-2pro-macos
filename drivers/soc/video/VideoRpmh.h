@@ -360,6 +360,23 @@ int mmUpdate(O &ops, const Resources &res, Votes &v, uint32_t mask, const uint32
   return rc ? kErrRpmh : kOk;
 }
 
+// The rails for a powered core: MXC to mxcVlvl, MMCX to max(mmcxVlvl, floor), one TCS, only what changes. 0 or kErrRpmh.
+template <class O>
+int railsLevel(O &ops, const Resources &res, Votes &v, uint32_t mxcVlvl, uint32_t mmcxVlvl)
+{
+  if (res.error) return kErrRpmh;
+  const uint32_t need[SM8750_MM_RESOURCES] = {mxcVlvl, mmcxVlvl, 0};
+  const int rc = mmUpdate(ops, res, v, 1u << SM8750_MM_MXC | 1u << SM8750_MM_MMCX, need);
+  const Sm8750MmVotes &m = v.mm;
+  if (m.count)
+    ops.hw.note("rpmh: rails opp: mxc.lvl hlvl %u (vlvl %#x), mmcx.lvl hlvl %u (vlvl %#x, floor %#x; others mxc %#x mmcx %#x): %u "
+                "command(s), TCS %d, %s after %u ms",
+                m.level[SM8750_MM_MXC], m.vote[SM8750_MM_MXC], m.level[SM8750_MM_MMCX], m.vote[SM8750_MM_MMCX], v.floorVlvl,
+                m.others[SM8750_MM_MXC], m.others[SM8750_MM_MMCX], m.count, int(v.last.tcs), rc ? "FAILED" : "completed", v.last.polls);
+  else if (rc)
+    ops.hw.note("rpmh: rails opp: nothing sent (%s)", m.error == Sm8750MmBusy ? "the shared vote lock stayed held" : "no level or address");
+  return rc;
+}
 // The rails for a powered core: MXC to svs, MMCX to max(low_svs, floor), one TCS, only what changes. 0 or kErrRpmh.
 template <class O>
 int railsUp(O &ops, const Resources &res, Votes &v)

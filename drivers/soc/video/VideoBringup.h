@@ -732,8 +732,15 @@ class Bringup {
     if (!vsmmu::tlbSync(ops, plan.cb())) return kErrSmmu;
     return checkFault();
   }
+  int setOpp(unsigned opp)
+  {
+    if (quarantineReason) return quarantineReason;
+    if (!domainPowerReady()) return kErrArgument;
+    return power.setOpp(opp);
+  }
   int releaseResidentSession()
   {
+    (void)setOpp(0);
     if (!dma.arena) return kOk;
     session::clearArena(tables);
     hw.barrier();

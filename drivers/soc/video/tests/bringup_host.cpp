@@ -159,7 +159,7 @@ static void sha256(const uint8_t *p, uint64_t n, uint8_t out[32]) { CC_SHA256(p,
 
 // ------------------------------------------------------------------------------------------------------------------ the SoC
 struct Faults {
-  bool gccStuck = false, gdscStuck = false, codecGdscStuck = false, pllNoLock = false, rcgStuck = false,
+  bool gccStuck = false, gdscStuck = false, codecGdscStuck = false, pllNoLock = false, pllNoLatchAck = false, rcgStuck = false,
        branchStuck = false, wrongDivider = false, rpmhNoComplete = false, drv2Busy = false, rscReadback = false, lpiDeny = false,
        cpuLpiStuck = false, notIdle = false, noCmdDb = false, noFile = false, dmaFail = false, fwNoBoot = false, fwBadUc = false,
        fwNoReply = false, fwInitFail = false, fwSysError = false, fwNoVersion = false, fwNotIdle = false, smmuExisting = false,
@@ -299,9 +299,17 @@ struct Model {
   void vote(uint32_t addr, uint32_t data)
   {
     if (addr == kAddrMxc) {
+      if (pllOut()) {
+        const uint32_t needHlvl = oppNeedMxcHlvl(pllActiveL);
+        if (data < needHlvl) violation("MXC lowered below active PLL0 OPP (hlvl %u < %u)", data, needHlvl);
+      }
       mxc = data;
       event("vote mxc " + std::to_string(data));
     } else if (addr == kAddrMmcx) {
+      if (pllOut()) {
+        const uint32_t needHlvl = oppNeedMmcxHlvl(pllActiveL);
+        if (data < needHlvl) violation("MMCX lowered below active PLL0 OPP (hlvl %u < %u)", data, needHlvl);
+      }
       mmcx = data;
       event("vote mmcx " + std::to_string(data));
       if (data < kMmcxNomL1 && !allowMmcxDrop) violation("MMCX voted below the boot display's NOM_L1 (hlvl %u)", data);
@@ -377,8 +385,33 @@ struct Model {
   }
 
   // ------------------------------------------------------------------------------------------------------- VIDEO_CC
-  bool pcalDone = false, rcgPending = false;
+  bool pcalDone = false, rcgPending = false, pllAckLatched = false;
   uint32_t rcgActive = 0;   // the CFG the RCG runs with
+  uint32_t pllActiveL = 0, pllActiveAlpha = 0;
+  static bool validOppL(uint32_t l)
+  {
+    for (unsigned i = 0; i < kVideoOppCount; ++i)
+      if (kVideoOpps[i].pllL == l) return true;
+    return false;
+  }
+  static uint32_t oppNeedMxcHlvl(uint32_t l)
+  {
+    uint32_t vlvl = kVlvlSvs;
+    for (unsigned i = 0; i < kVideoOppCount; ++i)
+      if (kVideoOpps[i].pllL == l) { vlvl = kVideoOpps[i].mxcVlvl; break; }
+    for (unsigned h = 0; h < sizeof(kMxcLevels) / sizeof(kMxcLevels[0]); ++h)
+      if (kMxcLevels[h] >= vlvl) return h;
+    return 0;
+  }
+  static uint32_t oppNeedMmcxHlvl(uint32_t l)
+  {
+    uint32_t vlvl = kVlvlLowSvs;
+    for (unsigned i = 0; i < kVideoOppCount; ++i)
+      if (kVideoOpps[i].pllL == l) { vlvl = kVideoOpps[i].mmcxVlvl; break; }
+    for (unsigned h = 0; h < sizeof(kMmcxLevels) / sizeof(kMmcxLevels[0]); ++h)
+      if (kMmcxLevels[h] >= vlvl) return h;
+    return 0;
+  }
   bool vccOk()
   {
     const uint32_t v = gccRd(kGccVideoAhb);
@@ -388,7 +421,8 @@ struct Model {
   bool pllLocked()
   {
     const uint64_t p = kVideoCc + kCcPll0;
-    return R(p + kPllOpmode) == kPllRun && (R(p) & kPllResetN) && (R(p + kPllL) & 0xffff) == kPllConfigL && !f.pllNoLock;
+    const uint32_t l = pllActiveL ? pllActiveL : (R(p + kPllL) & kPllLValMask);
+    return R(p + kPllOpmode) == kPllRun && (R(p) & kPllResetN) && validOppL(l) && !f.pllNoLock;
   }
   bool pllOut() { return pllLocked() && (R(kVideoCc + kCcPll0) & kPllOutctrl) && (R(kVideoCc + kCcPll0 + kPllUserCtl) & 7) == 7; }
   bool rcgRunning() { return ((rcgActive >> 8) & 7) == 1 ? pllOut() : true; }
@@ -414,7 +448,11 @@ struct Model {
   {
     uint32_t v = R(kVideoCc + o);
     switch (o) {
-    case kCcPll0: return (v & ~(kPllLockDet | kPllPcalNotDone)) | (pllLocked() ? kPllLockDet : 0) | (pcalDone ? 0 : kPllPcalNotDone);
+    case kCcPll0:
+      return (v & ~(kPllLockDet | kPllPcalNotDone | kPllAckLatch)) |
+             (pllLocked() ? kPllLockDet : 0) |
+             (pcalDone ? 0 : kPllPcalNotDone) |
+             (pllAckLatched ? kPllAckLatch : 0);
     case kCcMvs0Rcg: {
       v &= ~(kRcgUpdate | kRcgRootOff);
       if (rcgPending) {
@@ -461,8 +499,39 @@ struct Model {
       if (!mvs0cOn()) violation("a core clock enabled with its GDSC off");
       if (mxc < kMxcSvs) violation("the core clock on below MXC svs");
     }
+    const uint32_t prevMode = (o == kCcPll0) ? R(kVideoCc + kCcPll0) : 0;
     R(kVideoCc + o) = v & (o == kCcMvs0Rcg ? ~kRcgUpdate : ~0u);
-    if (o == kCcPll0 + kPllOpmode && v == kPllRun && pllLocked()) pcalDone = true;
+    if (o == kCcPll0 + kPllL && R(kVideoCc + kCcPll0 + kPllOpmode) != kPllRun) {
+      pllActiveL = v & kPllLValMask;
+    }
+    if (o == kCcPll0 + kPllAlpha && R(kVideoCc + kCcPll0 + kPllOpmode) != kPllRun) {
+      pllActiveAlpha = v & 0xffffu;
+    }
+    if (o == kCcPll0) {
+      if ((v & kPllLatchInput) && !(prevMode & kPllLatchInput)) {
+        if (!f.pllNoLatchAck) {
+          const uint32_t newL = R(kVideoCc + kCcPll0 + kPllL) & kPllLValMask;
+          const uint32_t newAlpha = R(kVideoCc + kCcPll0 + kPllAlpha) & 0xffffu;
+          if (!validOppL(newL)) violation("PLL0 latched invalid L_VAL %#x", newL);
+          if (mxc < oppNeedMxcHlvl(newL)) violation("PLL0 latched L=%#x above MXC hlvl %u", newL, mxc);
+          if (mmcx < oppNeedMmcxHlvl(newL)) violation("PLL0 latched L=%#x above MMCX hlvl %u", newL, mmcx);
+          pllActiveL = newL;
+          pllActiveAlpha = newAlpha;
+          pllAckLatched = true;
+          event("pll latch " + std::to_string(newL));
+        }
+      } else if (!(v & kPllLatchInput)) {
+        pllAckLatched = false;
+      }
+    }
+    if (o == kCcPll0 + kPllOpmode && v == kPllRun) {
+      const uint32_t runL = R(kVideoCc + kCcPll0 + kPllL) & kPllLValMask;
+      if (validOppL(runL)) {
+        if (mxc < oppNeedMxcHlvl(runL)) violation("PLL0 enabled at L=%#x above MXC hlvl %u", runL, mxc);
+        if (mmcx < oppNeedMmcxHlvl(runL)) violation("PLL0 enabled at L=%#x above MMCX hlvl %u", runL, mmcx);
+      }
+      if (pllLocked()) pcalDone = true;
+    }
     const bool isC = mvs0cOn(), isD = mvs0On();
     if (!wasC && isC) event("gdsc mvs0c on");
     if (wasC && !isC) {
@@ -2244,6 +2313,122 @@ static void testRealFirmware()
               m.lines.empty() ? "" : m.lines.back().c_str() + 10, (unsigned long long)stored);
 }
 
+static void testOppScaling()
+{
+  CHECK(selectOppIndex(0, 0) == 0);
+  CHECK(selectOppIndex(1280, 720) == 1);
+  CHECK(selectOppIndex(1920, 1088) == 1);
+  CHECK(selectOppIndex(1920, 1080) == 1);
+  CHECK(selectOppIndex(3840, 2160) == 2);
+  CHECK(selectOppIndex(4096, 2160) == 2);
+  CHECK(selectOppIndex(7680, 4320) == 2);
+
+  Run x(6);
+  auto &m = *x.m;
+  auto &b = *x.b;
+  CHECK(b.setOpp(1) == kErrArgument); // refused when unpowered
+  CHECK(x.go() == kOk);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 0 && !b.pst.pllDirty &&
+        m.pllActiveL == kPllConfigL && m.mxc == kMxcSvs && m.mmcx == kMmcxNomL1);
+
+  // 0 -> 1 (240 -> 338 MHz): zero extra RPMh commands, CAL_L preserved, L=0x34 alpha=0xd000 latched.
+  const uint32_t reqBefore = b.votes.requests;
+  CHECK(b.setOpp(1) == kOk);
+  CHECK(b.pst.oppIndex == 1 && b.pst.railOppIndex == 1 && b.votes.requests == reqBefore);
+  CHECK(m.pllActiveL == 0x34 && m.pllActiveAlpha == 0xd000);
+  CHECK((m.R(kVideoCc + kCcPll0 + kPllL) & ~kPllLValMask) == kPllCalL);
+
+  // 1 -> 2 (338 -> 570 MHz): MXC rises to NOM (hlvl 6) BEFORE PLL latches 0x59/0x1000; MMCX stays at display floor.
+  m.events.clear();
+  CHECK(b.setOpp(2) == kOk);
+  CHECK(b.pst.oppIndex == 2 && b.pst.railOppIndex == 2 && m.mxc == 6 && m.mmcx == kMmcxNomL1);
+  CHECK(m.pllActiveL == 0x59 && m.pllActiveAlpha == 0x1000);
+  CHECK(m.first("vote mxc 6") >= 0 && m.first("pll latch 89") > m.first("vote mxc 6"));
+
+  // 2 -> 0 (570 -> 240 MHz): PLL lowers to 0x25/0x8000 BEFORE MXC lowers back to SVS (hlvl 4).
+  m.events.clear();
+  CHECK(b.setOpp(0) == kOk);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 0 && m.mxc == kMxcSvs && m.mmcx == kMmcxNomL1);
+  CHECK(m.pllActiveL == kPllConfigL && m.pllActiveAlpha == kPllConfigAlpha);
+  CHECK(m.first("pll latch 37") >= 0 && m.first("vote mxc 4") > m.first("pll latch 37"));
+
+  // Fault 1: latch ACK timeout on raise -> direct releaseResidentSession() cleans PLL L_VAL & lowers MXC (no rail leak).
+  m.f.pllNoLatchAck = true;
+  CHECK(b.setOpp(2) == kErrPll);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 2 && b.pst.pllDirty && !(m.R(kVideoCc + kCcPll0) & kPllLatchInput));
+  CHECK(m.mxc == 6);
+  m.f.pllNoLatchAck = false;
+  CHECK(b.releaseResidentSession() == kOk);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 0 && !b.pst.pllDirty &&
+        m.pllActiveL == kPllConfigL && m.mxc == kMxcSvs);
+
+  // Fault 2: latch ACK timeout followed by failed controllerOff() restore during suspend -> resumeResident()
+  // reprograms standby PLL0 back to 720 MHz before pllEnable() (no under-voltage violation or permanent kErrPll brick).
+  {
+    Run x2(6);
+    auto &m2 = *x2.m;
+    auto &b2 = *x2.b;
+    CHECK(x2.go() == kOk);
+    m2.f.pllNoLatchAck = true;
+    CHECK(b2.setOpp(2) == kErrPll);
+    CHECK(b2.suspendResident() == kOk && b2.residentCollapsed);
+    CHECK(b2.pst.pllDirty && b2.pst.offWarnings == 1 && m2.mxc == 0 && m2.mmcx == kMmcxNomL1);
+    CHECK(b2.setOpp(2) == kErrArgument); // refused while collapsed
+    m2.f.pllNoLatchAck = false;
+    CHECK(b2.resumeResident() == kOk && !b2.residentCollapsed);
+    CHECK(b2.pst.oppIndex == 0 && b2.pst.railOppIndex == 0 && !b2.pst.pllDirty &&
+          m2.pllActiveL == kPllConfigL && m2.pllActiveAlpha == kPllConfigAlpha && m2.mxc == kMxcSvs);
+    CHECK(m2.violations.empty());
+  }
+
+  // Fault 3: LOCK_DET timeout post-latch leaves pllDirty=true and railOppIndex=2; subsequent setOpp(0) recovers cleanly.
+  m.f.pllNoLock = true;
+  CHECK(b.setOpp(2) == kErrPll);
+  CHECK(b.pst.pllDirty && b.pst.railOppIndex == 2 && m.mxc == 6);
+  m.f.pllNoLock = false;
+  CHECK(b.setOpp(0) == kOk);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 0 && !b.pst.pllDirty &&
+        m.pllActiveL == kPllConfigL && m.mxc == kMxcSvs);
+
+  // Fault 4: scale-down railsLevel() failure keeps railOppIndex raised so retry lowers MXC back to SVS (no MXC leak).
+  CHECK(b.setOpp(2) == kOk && b.pst.oppIndex == 2 && b.pst.railOppIndex == 2 && m.mxc == 6);
+  m.f.rpmhNoComplete = true;
+  CHECK(b.setOpp(0) == kErrRpmh);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 2 && !b.pst.pllDirty && m.pllActiveL == kPllConfigL && m.mxc == 6);
+  m.f.rpmhNoComplete = false;
+  CHECK(b.setOpp(0) == kOk);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 0 && m.mxc == kMxcSvs);
+
+  // Fault 5: railsDown() failure during off() while railOppIndex == 2 leaves railsUp == true and MXC at NOM;
+  // subsequent power.on() must NOT clobber railOppIndex to 0 so setOpp(0) still lowers MXC back to SVS.
+  {
+    Run x3(6);
+    auto &m3 = *x3.m;
+    auto &b3 = *x3.b;
+    CHECK(x3.go() == kOk);
+    CHECK(b3.setOpp(2) == kOk && b3.pst.railOppIndex == 2 && m3.mxc == 6);
+    m3.f.rpmhNoComplete = true;
+    CHECK(b3.power.off() == kErrRpmh);
+    CHECK(b3.pst.railsUp && b3.pst.railOppIndex == 2 && !b3.pst.pll && m3.mxc == 6);
+    m3.f.rpmhNoComplete = false;
+    CHECK(b3.power.on() == kOk);
+    CHECK(b3.pst.oppIndex == 0 && b3.pst.railOppIndex == 2 && m3.mxc == 6);
+    CHECK(b3.setOpp(0) == kOk && b3.pst.railOppIndex == 0 && m3.mxc == kMxcSvs);
+    CHECK(m3.violations.empty());
+  }
+
+  // Clean sleep/wake while at OPP 2 -> standby restores 720 MHz, resume boots at 240 MHz, re-applying OPP 2 works.
+  CHECK(b.setOpp(2) == kOk && b.pst.oppIndex == 2);
+  CHECK(b.suspendResident() == kOk && b.residentCollapsed);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 0 && !b.pst.pllDirty && m.pllActiveL == kPllConfigL && m.mxc == 0);
+  CHECK(b.resumeResident() == kOk && !b.residentCollapsed);
+  CHECK(b.setOpp(2) == kOk && b.pst.oppIndex == 2 && m.pllActiveL == 0x59 && m.mxc == 6);
+
+  // Clean teardown.
+  CHECK(b.pst.offWarnings == 0 && b.teardown() == kOk);
+  CHECK(m.violations.empty());
+}
+
 int main()
 {
   testInert();
@@ -2279,6 +2464,7 @@ int main()
   testPoweredVerdict();
   testIdleClock();
   testResidentSleepResume();
+  testOppScaling();
   testRealFirmware();
   if (failures) {
     std::printf("Sm8750Video bring-up host tests: %d failed\n", failures);

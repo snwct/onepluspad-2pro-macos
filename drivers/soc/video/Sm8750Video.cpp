@@ -943,6 +943,7 @@ struct NativeOwner {
   codec::Config config;
   diagnostic::History history;
   int error = 0;
+  unsigned targetOpp = 0;
   bool prepared = false, attempted = false, residentCleanReject = false;
   NativeOwner() : core(gBringup), tx(core, core.layout) {}
 };
@@ -956,6 +957,7 @@ struct NativeEncOwner {
   Bringup<KernelHw> &core;
   session::EncSession<Bringup<KernelHw>> tx;
   int error = 0;
+  unsigned targetOpp = 0;
   bool prepared = false, attempted = false, residentCleanReject = false;
   NativeEncOwner() : core(gBringup), tx(core, core.layout) {}
 };
@@ -1080,6 +1082,10 @@ extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *fo
     rc = core.run(options);
     if (!rc) irisIrqEnable();
   }
+  if (!rc) {
+    owner->targetOpp = selectOppIndex(codedWidth, codedHeight);
+    (void)core.setOpp(owner->targetOpp);
+  }
   IOLockUnlock(gCoreLock);
   owner->prepared = rc == 0;
   nativeStartTrace(core, sid, resident, rc);
@@ -1158,6 +1164,15 @@ extern "C" int sm8750_video_native_poll(uint32_t sid,native::Frame *frame)
   // Caller may already hold one output loan during a guest request. Pumping
   // continues without replacing it; other RAW completions remain in the ledger.
   const int rc=o.tx.pump();if(rc)return rc;
+  if (o.tx.rawStarted && gCoreLock) {
+    const unsigned wantOpp = selectOppIndex(o.core.layout.geo.width, o.core.layout.geo.height);
+    if (wantOpp && wantOpp != o.targetOpp) {
+      IOLockLock(gCoreLock);
+      o.targetOpp = wantOpp;
+      if (!gSystemSleeping && !o.core.residentCollapsed) (void)o.core.setOpp(wantOpp);
+      IOLockUnlock(gCoreLock);
+    }
+  }
   if (o.core.mem.uc) {
     const uint32_t h = hfi::qhdr(hfi::kMsgq);
     if (o.core.mem.ld(h + hfi::kQRead) != o.core.mem.ld(h + hfi::kQWrite)) irisWake();
@@ -1593,6 +1608,10 @@ extern "C" int sm8750_video_native_enc_prepare(uint32_t sid, const session::EncP
     }
     core.customLayout = false;
   }
+  if (!rc) {
+    owner->targetOpp = selectOppIndex(params->width, params->height);
+    (void)core.setOpp(owner->targetOpp);
+  }
   IOLockUnlock(gCoreLock);
   owner->prepared = (rc == 0);
   nativeStartTrace(core, sid, resident, rc);
@@ -1832,7 +1851,13 @@ IOReturn Sm8750Video::setPowerState(unsigned long state, IOService *)
     int rc = kOk;
     if ((gNativeOwner || gNativeEncOwner) && gBringup.residentCollapsed) {
       rc = gBringup.resumeResident();
-      if (!rc) irisIrqEnable();
+      if (!rc) {
+        irisIrqEnable();
+        const unsigned opp = (gNativeOwner && gNativeOwner->prepared)
+                                 ? gNativeOwner->targetOpp
+                                 : ((gNativeEncOwner && gNativeEncOwner->prepared) ? gNativeEncOwner->targetOpp : 0u);
+        if (opp) (void)gBringup.setOpp(opp);
+      }
       note("sleep: kOn active-session resume rc=%d", rc);
     } else {
       note("sleep: kOn lazy collapsed=%u", unsigned(gBringup.residentCollapsed));

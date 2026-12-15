@@ -44,6 +44,9 @@ struct PowerState {
   bool ctrlGdsc = false, axi1 = false, pll = false, rcg = false, ctrlFreerun = false, ctrlClk = false;
   bool codecGdsc = false, axi0 = false, codecFreerun = false, codecClk = false, hwMode = false;
   bool on = false;               // everything of 10-18 done
+  unsigned oppIndex = 0;         // last confirmed PLL0 kVideoOpps index (0 = 240 MHz)
+  unsigned railOppIndex = 0;     // last confirmed RPMh rail kVideoOpps index
+  bool pllDirty = false;         // PLL0 MMIO L/ALPHA may diverge from oppIndex after a fault
   int failedStep = 0, error = kOk;
   uint32_t failedValue = 0;      // the register value the failed wait last read
   // Off-side events (Linux goes on past them; they are reported).
@@ -127,7 +130,7 @@ class Power {
     step(kStepVotesOff, "MM1 off, then the rails");
     if (st.busOn && rpmh::bus(ops, res, votes, false) == kOk) st.busOn = false;
     if (st.railsUp) {
-      if (rpmh::railsDown(ops, res, votes) == kOk) st.railsUp = false;
+      if (rpmh::railsDown(ops, res, votes) == kOk) { st.railsUp = false; st.railOppIndex = 0; }
       else rc = rc ? rc : kErrRpmh;
     }
     if (st.busOn) rc = rc ? rc : kErrRpmh;
@@ -234,6 +237,66 @@ class Power {
     ops.clear(p + kPllUserCtl, kPllOutMask, "pll0 USER_CTL: outputs off");
     ops.wr(p + kPllOpmode, kPllStandby, "pll0 OPMODE: standby");
   }
+  // alpha_pll_lucid_5lpe_set_rate -> __alpha_pll_trion_set_rate (clk-alpha-pll.c:1811-1840):
+  // live glitch-free Taycan ELU / Lucid EVO rate change via LATCH_INPUT / ACK_LATCH.
+  bool pllSetRate(uint32_t targetL, uint32_t targetAlpha, uint32_t *last)
+  {
+    const uint64_t p = kVideoCc + kCcPll0;
+    if (ops.rd(p + kPllUserCtl) & kPllEnableVoteRun) return false;
+    ops.update(p + kPllL, kPllLValMask, targetL & kPllLValMask, "pll0 L_VAL: OPP");
+    ops.wr(p + kPllAlpha, targetAlpha & 0xffffu, "pll0 ALPHA_VAL: OPP");
+    ops.set(p, kPllLatchInput, "pll0 MODE: LATCH_INPUT");
+    ops.hw.delayUs(1); // clk-alpha-pll.c:1820: wait 2 ref cycles before checking ACK_LATCH
+    const uint32_t mode = ops.rd(p);
+    if (last) *last = mode;
+    const bool acked = (mode & kPllAckLatch) != 0;
+    ops.clear(p, kPllLatchInput, "pll0 MODE: LATCH_INPUT clear");
+    if (!acked) return false;
+    if (pllRunning()) {
+      if (!ops.poll(p, kPllLockDet, kPllLockDet, kPllLockUs, 1, last)) return false;
+    }
+    ops.hw.delayUs(100); // clk-alpha-pll.c:1839: wait for PLL output to stabilize
+    return true;
+  }
+  // Scale VPU PLL0 OPP with strict voltage-before-clock (up) and clock-before-voltage (down) order.
+  // Tracks railOppIndex, oppIndex, and pllDirty independently so any RPMh or PLL latch/lock fault
+  // stays visible to subsequent setOpp(0), controllerOff(), and power.on() recovery paths.
+  int setOpp(unsigned target)
+  {
+    if (!st.on || !st.pll || !st.railsUp || !ccReadable()) return kErrArgument;
+    if (target >= kVideoOppCount) target = kVideoOppCount - 1u;
+    if (!st.pllDirty && target == st.oppIndex && target == st.railOppIndex) return kOk;
+    const unsigned prevPll = st.oppIndex;
+    const VideoOpp &curPll = kVideoOpps[prevPll];
+    const VideoOpp &curRail = kVideoOpps[st.railOppIndex];
+    const VideoOpp &dst = kVideoOpps[target];
+    uint32_t last = 0;
+    // 1. Raise rails before raising PLL clock (never lower rails before PLL is confirmed lowered).
+    if (dst.mxcVlvl > curRail.mxcVlvl || dst.mmcxVlvl > curRail.mmcxVlvl) {
+      if (rpmh::railsLevel(ops, res, votes, dst.mxcVlvl, dst.mmcxVlvl)) return kErrRpmh;
+      st.railOppIndex = target;
+    }
+    // 2. Program and latch PLL0 whenever target differs or a prior fault left MMIO L/ALPHA dirty.
+    if (st.pllDirty || target != st.oppIndex) {
+      st.pllDirty = true;
+      if (!pllSetRate(dst.pllL, dst.pllAlpha, &last)) {
+        ops.hw.note("power: PLL0 OPP %u -> %u (%u MHz) latch/lock failed (mode %08x); railOpp=%u kept",
+                    prevPll, target, dst.coreMHz, last, st.railOppIndex);
+        return kErrPll;
+      }
+      st.oppIndex = target;
+      st.pllDirty = false;
+    }
+    // 3. Lower rails only after PLL0 is confirmed at or below target.
+    const VideoOpp &nowRail = kVideoOpps[st.railOppIndex];
+    if (dst.mxcVlvl < nowRail.mxcVlvl || dst.mmcxVlvl < nowRail.mmcxVlvl) {
+      if (rpmh::railsLevel(ops, res, votes, dst.mxcVlvl, dst.mmcxVlvl)) return kErrRpmh;
+    }
+    st.railOppIndex = target;
+    ops.hw.note("power: OPP %u -> %u (%u -> %u MHz, PLL0 L %#x alpha %#x, MXC %#x MMCX %#x)",
+                prevPll, target, curPll.coreMHz, dst.coreMHz, dst.pllL, dst.pllAlpha, dst.mxcVlvl, dst.mmcxVlvl);
+    return kOk;
+  }
   // clk_rcg2_shared_enable with the 720 MHz entry / clk_rcg2_shared_disable (parked on XO).
   bool rcgSet(uint32_t cfg, const char *what, uint32_t *last)
   {
@@ -259,6 +322,7 @@ class Power {
     if (!st.railsUp) {
       if (rpmh::railsUp(ops, res, votes)) return fail(kStepRails, kErrRpmh, votes.last.status);
       st.railsUp = true;
+      st.railOppIndex = 0;
     }
     if (stopHere(kStepRails)) return fail(kStepRails, kErrStopped, 0);
     step(kStepBus, "bus: BCM MM1 on");
@@ -329,6 +393,15 @@ class Power {
     if (!st.pll) {
       st.pll = true;
       const uint64_t p = kVideoCc + kCcPll0;
+      if (!pllRunning()) {
+        // Always reprogram standby PLL0 to Linux's 720 MHz default before enabling under SVS rails,
+        // recovering cleanly even if a prior OPP latch or controllerOff() restore failed.
+        if ((ops.rd(p + kPllL) & kPllLValMask) != kPllConfigL ||
+            (ops.rd(p + kPllAlpha) & 0xffffu) != kPllConfigAlpha || st.pllDirty) {
+          ops.wr(p + kPllL, kPllConfigL | kPllCalL, "pll0 L_VAL: 0x25 (720 MHz), CAL_L 0x44");
+          ops.wr(p + kPllAlpha, kPllConfigAlpha, "pll0 ALPHA_VAL: 0x8000");
+        }
+      }
       if (ops.rd(p) & kPllPcalNotDone) {   // _alpha_pll_lucid_evo_prepare: one enable/disable for the calibration
         if (!pllEnable(&last)) return fail(kStepCtrlClocks, kErrPll, last);
         pllDisable();
@@ -342,6 +415,8 @@ class Power {
                     (unsigned long long)(pllHz(l, alpha) / 1000000));
         return fail(kStepCtrlClocks, kErrPll, l);
       }
+      st.oppIndex = 0;
+      st.pllDirty = false;
     }
     if (!st.rcg) {
       st.rcg = true;
@@ -519,6 +594,19 @@ class Power {
       st.rcg = false;
     }
     if (st.pll) {
+      const uint64_t p = kVideoCc + kCcPll0;
+      const bool needsReset = st.oppIndex != 0 || st.pllDirty ||
+                              (ops.rd(p + kPllL) & kPllLValMask) != kPllConfigL ||
+                              (ops.rd(p + kPllAlpha) & 0xffffu) != kPllConfigAlpha;
+      if (needsReset) {
+        if (pllSetRate(kPllConfigL, kPllConfigAlpha, nullptr)) {
+          st.oppIndex = 0;
+          st.pllDirty = false;
+        } else {
+          warn("pll0 did not return to 720 MHz before standby");
+          st.pllDirty = true;
+        }
+      }
       pllDisable();
       st.pll = false;
     }
