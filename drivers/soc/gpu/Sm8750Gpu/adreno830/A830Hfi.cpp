@@ -329,13 +329,18 @@ IOReturn A830Hfi::transact(uint8_t id,const uint32_t *payload,uint32_t dwords,A8
     const uint64_t deadline=io_.now(io_.context)+A830_T_HFI_ACK_US;
     bool matched=false,bit23=false;
     for(;;) {
+        uint32_t irq_seq=0;
+        const bool irq_mode=io_.wait_seq && io_.wait_irq && io_.wait_seq(io_.context,&irq_seq);
         const uint32_t info=rd(A8XX_GMUCX_GMU2HOST_INTR_INFO);
         stats_.last_info=info;
         if((info&A830_GMU2HOST_CM3_FAULT_LINUX) && !bit23) {bit23=true;++stats_.info_bit23;}   /* record only */
         if(info&A830_GMU2HOST_CM3_FAULT)return fail(step,A830ReasonGmuFault,kIOReturnIOError,header,info,0);
         if(io_.faulted && io_.faulted(io_.context))return fail(step,A830ReasonGmuFault,kIOReturnIOError,header,info,0);
-        const uint32_t clear=info&A830_GMU2HOST_MSGQ;
-        if(clear)wr(A8XX_GMUCX_GMU2HOST_INTR_CLR,clear);
+        /* In IRQ mode, A830Gmu::hfiIrq solely clears GMU2HOST_MSGQ so its storm guard never sees a stolen bit. */
+        if(!irq_mode) {
+            const uint32_t clear=info&A830_GMU2HOST_MSGQ;
+            if(clear)wr(A8XX_GMUCX_GMU2HOST_INTR_CLR,clear);
+        }
         Message incoming;
         int popped;
         while((popped=pop(A830_HFI_QUEUE_ID_MSG,&incoming))>0) {
@@ -351,12 +356,19 @@ IOReturn A830Hfi::transact(uint8_t id,const uint32_t *payload,uint32_t dwords,A8
         if(matched)break;
         const uint32_t init=rd(A8XX_GMUCX_CM3_FW_INIT_RESULT);
         if(init&A830_GMU_FW_INIT_NMI_MASK)return fail(step,A830ReasonGmuNmi,kIOReturnIOError,header,init,0);
-        if(io_.now(io_.context)>=deadline) {
+        const uint64_t now=io_.now(io_.context);
+        if(now>=deadline) {
             ++stats_.timeouts;
             return fail(step,A830ReasonTimeout,kIOReturnTimeout,header,info,0);
         }
-        io_.sleep(io_.context,A830_POLL_STEP_US);
-        ++stats_.polls;
+        const uint64_t rem=deadline-now;
+        const uint32_t slice=rem<A830_FENCE_WAIT_SLICE_US?uint32_t(rem):A830_FENCE_WAIT_SLICE_US;
+        if(irq_mode && io_.wait_irq(io_.context,irq_seq,slice)) {
+            ++stats_.irq_waits;
+        } else {
+            io_.sleep(io_.context,A830_POLL_STEP_US);
+            ++stats_.polls;
+        }
     }
     /* v5 (FEATURE_CTRL/GET_VALUE/SET_VALUE, HFI minor > 4): word 2 the value, word 3 the error; else word 2 the error. */
     answer->v5=v5(id);

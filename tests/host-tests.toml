@@ -657,6 +657,33 @@ c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/
 '''
 
 [[test]]
+name = "gpu-power-idle-hfi-irq"
+paths = ["drivers/soc/gpu/"]
+run = '''
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+k=drivers/soc/gpu/Sm8750Gpu/kits
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
+for c in Sm8750Rpmh Sm8750SocInfo Sm8750Tsens; do
+  cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" \
+    -c "$a/platform/sm8750/$c.c" -o "$OUT/obj/$c.o"
+done
+for s in A830Dcvs A830Fence A830Gmu A830Hfi A830Irq A830PowerState A830Recovery A830Votes Adreno830Status tests/A830HostSched; do
+  c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
+    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" \
+    -c "$a/$s.cpp" -o "$OUT/obj/$(basename "$s").o"
+done
+c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/common/include -isystem drivers/common/scm -isystem "$a/platform/sm8750" \
+  -c drivers/soc/gpu/tests/power-idle-hfi-irq.cpp -o "$OUT/obj/power-idle-hfi-irq.o"
+c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
+ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
+'''
+
+[[test]]
 name = "power-battmgr"
 paths = ["drivers/soc/power/protocol/"]
 run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/power/protocol/Test/battmgr.c drivers/soc/power/protocol/BatteryBattmgr.c -o $OUT/t && $OUT/t"

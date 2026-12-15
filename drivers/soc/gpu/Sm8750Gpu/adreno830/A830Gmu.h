@@ -129,6 +129,9 @@ struct A830GmuHooks {
     int (*gx_vote)(void *gx_cookie,int on);   /* force-off step 6: temporary host vote of gfx(/gmxc) at its lowest nonzero
                                             level (on) and its removal (off); 0 = done. A830GmuGxVote is the DRV-2 one. */
     void *gx_cookie;
+    void (*hfi_wake)(void *cookie);      /* optional, IRQ-safe: wakes a thread waiting for HFI MSGQ or a GMU fatal bit */
+    void (*oob_lock)(void *cookie);      /* optional leaf mutex serializing OOB refcounts across concurrent callers */
+    void (*oob_unlock)(void *cookie);
 };
 
 /* Interrupt plumbing (ARCHITECTURE 4.12.1). The kernel set is A830GmuKernelIrqOps(): armcpu_spi_attach/disable/enable of
@@ -194,9 +197,11 @@ class A830Gmu final {
     A830GmuFailure failure_{};
     A830GmuReport report_{};
     uint32_t oob_refs_[2]{};
-    uint32_t info_pending_=0,ao_pending_=0,events_=0,fatal_=0;   /* atomics shared with the top halves */
+    uint32_t oob_spin_=0;                               /* fallback leaf lock when hooks_.oob_lock is null */
+    uint32_t info_pending_=0,ao_pending_=0,events_=0,fatal_=0,msgq_seq_=0;   /* atomics shared with the top halves */
     uint32_t hfi_idle_=0,ao_idle_=0;                    /* consecutive top-half entries without progress */
     uint32_t irq_wired_=0,irq_off_=0,storm_off_=0;      /* bit0 336, bit1 337 */
+    uint32_t irq_suspended_=0,irq_inflight_=0;          /* slumber/recovery GIC suspend mask & in-flight top-half count */
     uint32_t log_wptr_=0;                               /* GENERAL_9 kept across an RSCC sleep */
     bool bound_=false,booted_=false,first_boot_done_=false,rscc_asleep_=false;
     IOReturn fail(uint16_t step,uint16_t reason,uint64_t reg,uint64_t value,uint64_t expect,IOReturn result);
@@ -272,7 +277,9 @@ public:
      * unexpected read back is recorded in irq_off (bits 1 and 2 of adreno830_status.irq_off) and the GMU fatal bits are then
      * polled (pollFatal). kIOReturnSuccess even then; kIOReturnBusy when already attached. */
     IOReturn attachInterrupts(const A830GmuIrqOps &ops);
-    /* After recovery re-initialized the device side (B2): re-enable what the storm guard turned off. */
+    /* Slumber / recovery teardown: suspend SPI 336/337 in GIC and drain any in-flight hfiIrq/aoIrq before CX collapses. */
+    IOReturn suspendInterrupts(uint32_t mask);
+    /* After slumber wake or recovery re-initialized the device side (B2): re-enable suspended or storm-disabled lines. */
     IOReturn reenableInterrupts();
     /* Top halves (primary interrupt context, no lock, interrupt registers only). hfiIrq: read GMU2HOST_INTR_INFO into an
      * atomic, unconditionally write CLR = 0x00808006, schedule gmuWork. aoIrq: read AO_HOST_INTERRUPT_STATUS, write the
@@ -291,12 +298,15 @@ public:
     bool bound() const {return bound_;}
     bool booted() const {return booted_;}
     bool rsccAsleep() const {return rscc_asleep_;}
-    uint32_t oobReferences(uint32_t request=A830_OOB_REQ_GPU) const {return request<2?oob_refs_[request]:0;}
+    uint32_t oobReferences(uint32_t request=A830_OOB_REQ_GPU) const {return request<2?__atomic_load_n(&oob_refs_[request],__ATOMIC_ACQUIRE):0;}
     /* A fatal GMU bit (CM3 fault bit15, watchdog bite) was seen by a top half or a poll since the last boot (A830HfiIo::
      * faulted). */
     bool fatalSeen() const {return __atomic_load_n(&fatal_,__ATOMIC_ACQUIRE)!=0;}
-    uint32_t interruptsOff() const {return irq_off_;}
-    uint32_t interruptsWired() const {return irq_wired_;}
+    bool hfiMsgqIrqActive() const;
+    uint32_t hfiMsgqSeq() const {return __atomic_load_n(&msgq_seq_,__ATOMIC_ACQUIRE);}
+    uint32_t interruptsOff() const {return __atomic_load_n(&irq_off_,__ATOMIC_ACQUIRE);}
+    uint32_t interruptsWired() const {return __atomic_load_n(&irq_wired_,__ATOMIC_ACQUIRE);}
+    uint32_t interruptsSuspended() const {return __atomic_load_n(&irq_suspended_,__ATOMIC_ACQUIRE);}
 };
 enum : uint32_t {A830GmuStormLimit=64,A830GmuIrqHfi=1u<<0,A830GmuIrqAo=1u<<1};
 /* adreno830_status.irq_off bits of the two GMU interrupts (ARCHITECTURE 8.2). */

@@ -35,6 +35,8 @@ struct A830HfiIo {
     void (*lock)(void *context);                                  /* the HFI mutex (a sleeping lock, never taken in IRQ) */
     void (*unlock)(void *context);
     bool (*faulted)(void *context);   /* optional: the 336/337 handlers saw a fatal GMU fault (CM3 bit 15, WDOG_BITE) */
+    bool (*wait_seq)(void *context,uint32_t *seq);   /* optional: true + token when HFI MSGQ IRQ 336 is active */
+    bool (*wait_irq)(void *context,uint32_t seq,uint32_t timeout_us); /* optional: sleep until MSGQ IRQ/fault or timeout */
 };
 
 enum A830HfiLayout : uint32_t {A830HfiLayoutLinux,A830HfiLayoutKgsl};
@@ -99,7 +101,7 @@ struct A830HfiFailure {
 struct A830HfiStats {
     uint32_t sent,acks,stale_acks,timeouts,errors;
     uint32_t f2h_err,f2h_debug,f2h_log,f2h_unknown,f2h_resource,malformed;
-    uint32_t dbg_messages,polls,queue_full;
+    uint32_t dbg_messages,polls,irq_waits,queue_full;
     uint32_t info_bit23;        /* GMU2HOST bit 23 seen (Linux CM3 fault bit, record only) */
     uint32_t last_info;         /* last GMU2HOST_INTR_INFO read */
     uint32_t last_debug[4];     /* last F2H_MSG_DEBUG: hdr, type, timestamp, data */

@@ -52,7 +52,7 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
        (!ops.cxPowerOn || !ops.cxPowerOff || !ops.smmuRestore || !ops.cxTimerSeed))
         return kIOReturnBadArgument;
     config_=config;io_=io;env_=env;ops_=ops;stats_={};
-    phase_=A830PowerDown;refs_=access_=gxAccess_=0;
+    phase_=A830PowerDown;refs_=access_=gxAccess_=gxLock_=0;
     cxOn_=true;cxLost_=cxRestored_=false;rsccSlept_=false;ifpcActive_=false;ifpcWanted_=config.ifpc;touchPending_=false;
     screenOff_=screenSlept_=screenEntering_=false;screenOffAt_=0;
 #ifdef ADRENO830_MACOS
@@ -122,34 +122,43 @@ IOReturn A830PowerState::acquire()
 void A830PowerState::release()
 {
     __atomic_store_n(&lastActivity_,now(),__ATOMIC_RELEASE);
-    if(__atomic_load_n(&refs_,__ATOMIC_SEQ_CST) && __atomic_sub_fetch(&refs_,1u,__ATOMIC_SEQ_CST)==0)changed();
+    uint32_t cur=__atomic_load_n(&refs_,__ATOMIC_SEQ_CST);
+    while(cur && !__atomic_compare_exchange_n(&refs_,&cur,cur-1u,false,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST)) {}
+    if(cur==1u)changed();
 }
 
 bool A830PowerState::accessBegin(bool gx)
 {
     __atomic_fetch_add(&access_,1u,__ATOMIC_SEQ_CST);
     if(__atomic_load_n(&phase_,__ATOMIC_SEQ_CST)!=A830PowerActive) {
-        __atomic_fetch_sub(&access_,1u,__ATOMIC_SEQ_CST);
+        if(__atomic_sub_fetch(&access_,1u,__ATOMIC_SEQ_CST)==0)changed();
         return false;
     }
     /* P2: GX may be collapsed between submissions; OOB_GPU (reference counted in A830Gmu) keeps it up. */
     if(gx && ifpcActive()) {
         if(ops_.oobSet(ops_.context)!=kIOReturnSuccess) {
-            __atomic_fetch_sub(&access_,1u,__ATOMIC_SEQ_CST);
+            if(__atomic_sub_fetch(&access_,1u,__ATOMIC_SEQ_CST)==0)changed();
             return false;
         }
-        __atomic_fetch_add(&gxAccess_,1u,__ATOMIC_SEQ_CST);
+        while(__atomic_exchange_n(&gxLock_,1u,__ATOMIC_ACQUIRE)) {}
+        ++gxAccess_;
+        __atomic_store_n(&gxLock_,0u,__ATOMIC_RELEASE);
     }
     return true;
 }
 
 void A830PowerState::accessEnd(bool gx)
 {
-    if(gx && __atomic_load_n(&gxAccess_,__ATOMIC_SEQ_CST)) {
-        __atomic_fetch_sub(&gxAccess_,1u,__ATOMIC_SEQ_CST);
-        ops_.oobClear(ops_.context);
+    bool clearOob=false;
+    if(gx) {
+        while(__atomic_exchange_n(&gxLock_,1u,__ATOMIC_ACQUIRE)) {}
+        if(gxAccess_) {--gxAccess_;clearOob=true;}
+        __atomic_store_n(&gxLock_,0u,__ATOMIC_RELEASE);
     }
-    if(__atomic_load_n(&access_,__ATOMIC_SEQ_CST) && __atomic_sub_fetch(&access_,1u,__ATOMIC_SEQ_CST)==0)changed();
+    if(clearOob)ops_.oobClear(ops_.context);
+    uint32_t cur=__atomic_load_n(&access_,__ATOMIC_SEQ_CST);
+    while(cur && !__atomic_compare_exchange_n(&access_,&cur,cur-1u,false,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST)) {}
+    if(cur==1u)changed();
 }
 
 bool A830PowerState::drain(uint32_t us)

@@ -135,6 +135,7 @@ struct Adreno830Device {
     A830HfiIo hfi_io;
     A830Hfi hfi;
     void *hfi_mutex;
+    void *oob_mutex;
     bool gmu_bound,hfi_initialized,floor_done;
     uint8_t level,bus;                  /* the M9 vote of S5 */
     /* S6/S7 */
@@ -175,7 +176,9 @@ struct Adreno830Device {
     A830Dcvs dcvs;
     Sm8750TsensIo tsens_io;
     void *power_mutex;
+    uint32_t power_woken;
     char power_event;
+    char hfi_event;
     bool power_bound;
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano: the host votes' owner after S10 (A830Suspend.h): the DCVS thread's idle votes and floor raises, and the system
@@ -905,7 +908,28 @@ void hfiSleep(void *,uint32_t us) {os().sleep_us(us);}
 uint64_t hfiNow(void *) {return nowUs();}
 void hfiLock(void *) {os().mutex_lock(g830.hfi_mutex);}
 void hfiUnlock(void *) {os().mutex_unlock(g830.hfi_mutex);}
+void oobLock(void *) {os().mutex_lock(g830.oob_mutex);}
+void oobUnlock(void *) {os().mutex_unlock(g830.oob_mutex);}
 bool hfiFaulted(void *) {return g830.gmu.fatalSeen();}
+void hookHfiWake(void *) {if(os().wake)os().wake(&g830.hfi_event);}
+bool hfiWaitSeq(void *,uint32_t *seq)
+{
+    if(!g830.gmu.hfiMsgqIrqActive() || !os().wait_until)return false;
+    *seq=g830.gmu.hfiMsgqSeq();
+    return true;
+}
+bool hfiWaitIrq(void *,uint32_t seq,uint32_t timeout_us)
+{
+    if(!g830.gmu.hfiMsgqIrqActive() || !os().wait_until)return false;
+    struct WaitCtx {uint32_t seq;};
+    WaitCtx ctx{seq};
+    const auto ready=[](void *arg) {
+        const uint32_t want=static_cast<WaitCtx *>(arg)->seq;
+        return g830.gmu.hfiMsgqSeq()!=want || g830.gmu.fatalSeen() || !g830.gmu.hfiMsgqIrqActive();
+    };
+    os().wait_until(&g830.hfi_event,ready,&ctx,nowUs()+timeout_us);
+    return true;
+}
 /* GMU services (A830GmuOs) and interrupt plumbing (A830GmuIrqOps). */
 uint64_t gmuNow(void *) {return nowUs();}
 void gmuSleep(void *,uint32_t us) {os().sleep_us(us);}
@@ -1047,11 +1071,25 @@ void envLock(void *) {os().mutex_lock(g830.power_mutex);}
 void envUnlock(void *) {os().mutex_unlock(g830.power_mutex);}
 void envWait(void *,uint64_t deadline_ns)
 {
+    if(__atomic_exchange_n(&g830.power_woken,0u,__ATOMIC_ACQ_REL))return;
     const uint64_t now=nowUs()*1000;
-    const uint64_t us=deadline_ns>now?(deadline_ns-now+999)/1000:1;
+    if(deadline_ns<=now)return;
+    if(os().wait_until) {
+        const auto ready=[](void *) {return __atomic_exchange_n(&g830.power_woken,0u,__ATOMIC_ACQ_REL)!=0;};
+        const uint64_t deadline_us=(deadline_ns+999)/1000;
+        os().wait_until(&g830.power_event,ready,nullptr,deadline_us?deadline_us:1);
+        __atomic_store_n(&g830.power_woken,0u,__ATOMIC_RELEASE);
+        return;
+    }
+    const uint64_t us=(deadline_ns-now+999)/1000;
     os().wait(&g830.power_event,uint32_t(us>4000000000ull?4000000000ull:us));
+    __atomic_store_n(&g830.power_woken,0u,__ATOMIC_RELEASE);
 }
-void envWake(void *) {os().wake(&g830.power_event);}
+void envWake(void *)
+{
+    __atomic_store_n(&g830.power_woken,1u,__ATOMIC_RELEASE);
+    os().wake(&g830.power_event);
+}
 void envWaitEvent(void *,const void *event,bool (*ready)(void *),void *argument,uint64_t deadline_ns)
 {
     os().wait_until(event,ready,argument,deadline_ns/1000);
@@ -1627,11 +1665,13 @@ IOReturn bindGmu(Adreno830Device *d,Adreno830Failure *f)
     if(d->gmu_bound)return kIOReturnSuccess;
     const Adreno830Board *b=d->board;
     if(!d->hfi_mutex)d->hfi_mutex=os().mutex_alloc?os().mutex_alloc():nullptr;
-    if(!d->hfi_mutex)return refuse(f,A830S5StepBind,A830ReasonNoMemory,0,0,0,kIOReturnNoMemory);
-    d->hfi_io={nullptr,hfiRead,hfiWrite,hfiSleep,hfiNow,hfiLock,hfiUnlock,hfiFaulted};
+    if(!d->oob_mutex)d->oob_mutex=os().mutex_alloc?os().mutex_alloc():nullptr;
+    if(!d->hfi_mutex || !d->oob_mutex)return refuse(f,A830S5StepBind,A830ReasonNoMemory,0,0,0,kIOReturnNoMemory);
+    d->hfi_io={nullptr,hfiRead,hfiWrite,hfiSleep,hfiNow,hfiLock,hfiUnlock,hfiFaulted,hfiWaitSeq,hfiWaitIrq};
     d->hfi.setIo(d->hfi_io);
     d->gx_voter={};d->gx_voter.drv2=&d->drv2_io;d->gx_voter.res=&d->rpmh;
-    d->gmu_hooks={nullptr,hookResetQueues,hfiLock,hfiUnlock,hookDrainDebug,hookGmuFault,A830GmuGxVote,&d->gx_voter};
+    d->gmu_hooks={nullptr,hookResetQueues,hfiLock,hfiUnlock,hookDrainDebug,hookGmuFault,A830GmuGxVote,&d->gx_voter,hookHfiWake,
+                  oobLock,oobUnlock};
     A830GmuConfig config={};
     A830GmuDefaultConfig(&config);
     config.diag=b->knobs.diag;config.hfi_irq=b->irq_hfi;config.gmu_irq=b->irq_gmu;
@@ -2468,6 +2508,7 @@ bool opRecoveryCxAccessible(void *) {return cxAccessible();}
 IOReturn quiesceForRecovery()
 {
     g830.hfi.stop();
+    (void)g830.gmu.suspendInterrupts(A830GmuIrqHfi|A830GmuIrqAo);
     const IOReturn irq=g830.irq.quiesceForRecovery();
     if(irq!=kIOReturnSuccess)return irq;
     /* Wait up to 100 ms in 50 us steps for IRQ bottom-half users (a6xx_gmu.c shutdown quiesce). */
@@ -2579,7 +2620,12 @@ void opIrqEnable(void *,uint32_t lines,bool enable)
         if(enable)g830.irq.cxGuard().resume();
         else g830.irq.cxGuard().suspend();
     }
-    if((lines&(A830PowerIrqHfi|A830PowerIrqGmu)) && enable)g830.gmu.reenableInterrupts();
+    const uint32_t gmuLines=((lines&A830PowerIrqHfi)?A830GmuIrqHfi:0u)|
+                            ((lines&A830PowerIrqGmu)?A830GmuIrqAo:0u);
+    if(gmuLines) {
+        if(enable)g830.gmu.reenableInterrupts();
+        else (void)g830.gmu.suspendInterrupts(gmuLines);
+    }
 }
 uint32_t opLastSubmitted(void *) {return g830.ring.lastSubmitted();}
 uint32_t opRetired(void *) {return g830.fence.completed();}

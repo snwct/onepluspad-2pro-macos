@@ -325,7 +325,7 @@ private:
     void (*sink_)(void *,uint8_t,uint64_t)=nullptr;
     void *sinkContext_=nullptr;
     uint8_t phase_=A830PowerDown;
-    uint32_t refs_=0,access_=0,gxAccess_=0;
+    uint32_t refs_=0,access_=0,gxAccess_=0,gxLock_=0;
     uint32_t waiters_=0;   /* threads in waitFor; also its wait channel */
     uint64_t lastActivity_=0,sleptAt_=0,idleSince_=0,nextSlumberRow_=0;
     uint32_t seenSubmitted_=0;

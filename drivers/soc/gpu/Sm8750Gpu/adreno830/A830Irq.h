@@ -204,6 +204,9 @@ class A830Irq final {
     uint32_t error_pending_=0;    /* error bits handed to faultWork */
     uint32_t lost_kind_=0;        /* a global loss raised from the top half (AHB fence), handled by lostWork */
     uint32_t self_lock_=0;        /* aperture serialization without a hook */
+    uint32_t keepalive_lock_=0;   /* IRQ-safe spinlock serializing keepalive_refs_ and KEEPALIVE 0<->1 edges */
+    uint32_t keepalive_refs_=0;
+    uint32_t keepalive_skip_mask_=0; /* nonzero inside primary() keepAlive timeout path so maskGpu never touches closed GX */
     bool started_=false,gx_on_=true,ifpc_=false,fatal_masked_=false,loss_active_=false;
     bool user_polled_=false;      /* runtime control, independent of the storm/self-test fallback */
     bool polled_=false;           /* fallBack(): 332 stays off for the boot, restore() leaves it off */
@@ -228,9 +231,18 @@ class A830Irq final {
     void syncFenceFlags();
     void lockMmio();
     void unlockMmio();
-    bool keepAlive(bool on);      /* IFPC: KEEPALIVE and the AHB fence poll; false when the fence stayed closed */
-    bool gxAcquire();             /* thread context: GX may be read (on, and kept alive under IFPC); gxRelease() follows */
-    void gxRelease();
+    bool keepAlive(bool on);      /* IFPC: refcounted KEEPALIVE and AHB fence poll; false when fence stayed closed */
+    class GxGuard {
+        A830Irq &irq_;
+        bool ok_=false;
+        bool kept_=false;
+    public:
+        explicit GxGuard(A830Irq &irq);
+        ~GxGuard();
+        bool ok() const {return ok_;}
+        GxGuard(const GxGuard &)=delete;
+        GxGuard &operator=(const GxGuard &)=delete;
+    };
     uint32_t readPipe(unsigned pipe,uint32_t dword);    /* under lockMmio */
     void writePipe(unsigned pipe,uint32_t dword,uint32_t value);
     void report(A830FaultKind kind,uint16_t reason,uint32_t int_status,uint64_t detail,A830FaultReport *out);
@@ -286,6 +298,7 @@ public:
     /* IFPC (P2, M13): the top half and the snapshot keep GX alive (GMU KEEPALIVE, AHB fence poll 100 x 1 us). */
     void setIfpc(bool on) {__atomic_store_n(&ifpc_,on,__ATOMIC_RELEASE);}
     bool ifpc() const {return __atomic_load_n(&ifpc_,__ATOMIC_ACQUIRE);}
+    uint32_t keepAliveRefs() const {return __atomic_load_n(&keepalive_refs_,__ATOMIC_ACQUIRE);}
     void setGxOn(bool on) {__atomic_store_n(&gx_on_,on,__ATOMIC_RELEASE);}
     bool attached() const {return gpu_guard_.attached();}
     bool off() const {return gpu_guard_.off();}   /* 332 turned off (storm) or never attached: fence waits poll */

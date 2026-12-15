@@ -51,6 +51,15 @@ struct A830IdleConfig {
     uint32_t railVlvl=0x140;   /* sm8750-gpu-idle-rails: host CX/MX vlvl while idle (0x140 NOM_L1); 0 = keep the rails */
 };
 
+/* Slumber timeout bounds (ms): A830IdleMinMs matches Linux msm DRM_MSM_INACTIVE_PERIOD (66 ms, 4 frames at 60 Hz,
+ * drivers/gpu/drm/msm/adreno/adreno_device.c); A830IdleDefaultMs (150 ms) avoids 5.5 ms CX slumber-wake thrashing
+ * during 10 Hz (100 ms) macOS UI animations while IFPC already collapses GX in microseconds across shorter gaps. */
+enum : uint32_t {A830IdleMinMs=66,A830IdleDefaultMs=150,A830IdleMaxMs=60000};
+static inline uint32_t A830IdleClampMs(uint32_t ms)
+{
+    return ms<A830IdleMinMs?A830IdleMinMs:ms>A830IdleMaxMs?A830IdleMaxMs:ms;
+}
+
 /* The display scanout's DDR floor: the lowest level of the bus table (kBps, ascending) holding the scanout's read rate (width x height x
  * bytesPerPixel x hz) times marginPermille / 1000; the top level when none does. *scanoutKbps (may be null) gets the scanout's own rate. */
 static inline uint8_t A830IdleScanoutLevel(const uint32_t *kbps,uint8_t levels,uint32_t width,uint32_t height,uint32_t bytesPerPixel,

@@ -83,6 +83,31 @@ int mmioWrite(void *cookie,unsigned window,uint32_t offset,uint32_t value)
     return 0;
 }
 void mmioBarrier(void *) {dsbSy();}
+
+struct OobLockGuard {
+    const A830GmuHooks &hooks;
+    uint32_t *spin;
+    OobLockGuard(const A830GmuHooks &h,uint32_t *s):hooks(h),spin(s)
+    {
+        if(hooks.oob_lock && hooks.oob_unlock)hooks.oob_lock(hooks.cookie);
+        else while(__atomic_exchange_n(spin,1u,__ATOMIC_ACQUIRE)) {}
+    }
+    ~OobLockGuard()
+    {
+        if(hooks.oob_lock && hooks.oob_unlock)hooks.oob_unlock(hooks.cookie);
+        else __atomic_store_n(spin,0u,__ATOMIC_RELEASE);
+    }
+    OobLockGuard(const OobLockGuard &)=delete;
+    OobLockGuard &operator=(const OobLockGuard &)=delete;
+};
+
+struct IrqInflightGuard {
+    uint32_t *count;
+    explicit IrqInflightGuard(uint32_t *c):count(c) {__atomic_fetch_add(count,1u,__ATOMIC_SEQ_CST);}
+    ~IrqInflightGuard() {__atomic_fetch_sub(count,1u,__ATOMIC_SEQ_CST);}
+    IrqInflightGuard(const IrqInflightGuard &)=delete;
+    IrqInflightGuard &operator=(const IrqInflightGuard &)=delete;
+};
 }
 
 IOReturn A830GmuBindMmio(A830GmuMmio *mmio,A830GmuIo *io)
@@ -323,7 +348,11 @@ IOReturn A830Gmu::coldBoot(uint32_t *init_result)
     failure_={};
     ++report_.boot_attempts;
     booted_=false;
-    oob_refs_[0]=oob_refs_[1]=0;
+    {
+        OobLockGuard oobLock(hooks_,&oob_spin_);
+        __atomic_store_n(&oob_refs_[0],0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&oob_refs_[1],0u,__ATOMIC_RELEASE);
+    }
     __atomic_store_n(&fatal_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&info_pending_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&ao_pending_,0u,__ATOMIC_RELEASE);
@@ -338,12 +367,13 @@ IOReturn A830Gmu::coldBoot(uint32_t *init_result)
     barrier();
 
     /* B2: what the interrupt registers held is recorded, then everything is cleared before the first fault check, and only
-     * bits 1, 2, 15, 23 (GMU2HOST) and 0, 3, 5 (AO) are unmasked. */
+     * bits 1, 2, 15, 23 (plus bit 0 MSGQ when HFI IRQ waiting is wired) on GMU2HOST and 0, 3, 5 on AO are unmasked. */
     (void)rd(A830GmuWindowGmu,info_reg,&report_.info_before);
     (void)rd(A830GmuWindowGmu,ao_reg,&report_.ao_before);
+    const uint32_t hfiMask=hfiMsgqIrqActive()?(A830_GMU2HOST_MASK_RUN&~A830_GMU2HOST_MSGQ):A830_GMU2HOST_MASK_RUN;
     const struct {uint32_t offset,value;} design_clear[]={
         {gmuReg(A8XX_GMUCX_GMU2HOST_INTR_CLR),0xffffffff},{gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_CLR),0xffffffff},
-        {gmuReg(A8XX_GMUCX_GMU2HOST_INTR_MASK),A830_GMU2HOST_MASK_RUN},{gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_MASK),A830_GMU_AO_MASK_RUN}};
+        {gmuReg(A8XX_GMUCX_GMU2HOST_INTR_MASK),hfiMask},{gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_MASK),A830_GMU_AO_MASK_RUN}};
     for(unsigned i=0;i<sizeof design_clear/sizeof design_clear[0];++i) {
         const uint32_t offset=design_clear[i].offset,value=design_clear[i].value;
         if(!wr(A830GmuWindowGmu,offset,value))return access(A830GmuStepB2,A830GmuWindowGmu,offset,value);
@@ -489,7 +519,8 @@ IOReturn A830Gmu::oobSet(uint32_t *ack_us,uint32_t request)
     if(!bound_)return kIOReturnNotReady;
     /* gen8 knows two OOB requests: GPU and perfcounter (KGSL refuses boot_slumber and dcvs, req >= 6 on gen8). */
     if(request>A830_OOB_REQ_PERFCNTR)return fail(A830GmuStepOob,A830ReasonArgument,0,request,A830_OOB_REQ_PERFCNTR,kIOReturnUnsupported);
-    if(oob_refs_[request]) {++oob_refs_[request];return kIOReturnSuccess;}
+    OobLockGuard oobLock(hooks_,&oob_spin_);
+    if(oob_refs_[request]) {__atomic_store_n(&oob_refs_[request],oob_refs_[request]+1u,__ATOMIC_RELEASE);return kIOReturnSuccess;}
     const uint32_t info_reg=gmuReg(A8XX_GMUCX_GMU2HOST_INTR_INFO),clear_reg=gmuReg(A8XX_GMUCX_GMU2HOST_INTR_CLR);
     const uint32_t set=A830_OOB_SET(request),ack=A830_OOB_ACK(request);
     /* An acknowledgement left from before would end the poll at once: recorded and cleared first. */
@@ -507,7 +538,7 @@ IOReturn A830Gmu::oobSet(uint32_t *ack_us,uint32_t request)
     barrier();
     if(poll==2)return fail(A830GmuStepOob,A830ReasonReadback,A830_GMU_PHYS+info_reg,value,ack,kIOReturnIOError);
     if(poll==1)return fail(A830GmuStepOob,A830ReasonTimeout,A830_GMU_PHYS+info_reg,value,ack,kIOReturnTimeout);
-    ++oob_refs_[request];
+    __atomic_store_n(&oob_refs_[request],oob_refs_[request]+1u,__ATOMIC_RELEASE);
     if(request==A830_OOB_REQ_GPU)report_.oob_us=elapsed;
     if(ack_us)*ack_us=elapsed;
     return kIOReturnSuccess;
@@ -515,8 +546,12 @@ IOReturn A830Gmu::oobSet(uint32_t *ack_us,uint32_t request)
 
 void A830Gmu::oobClear(uint32_t request)
 {
-    if(!bound_ || request>A830_OOB_REQ_PERFCNTR || !oob_refs_[request])return;
-    if(--oob_refs_[request])return;
+    if(!bound_ || request>A830_OOB_REQ_PERFCNTR)return;
+    OobLockGuard oobLock(hooks_,&oob_spin_);
+    if(!oob_refs_[request])return;
+    const uint32_t next=oob_refs_[request]-1u;
+    __atomic_store_n(&oob_refs_[request],next,__ATOMIC_RELEASE);
+    if(next)return;
     (void)wr(A830GmuWindowGmu,gmuReg(A8XX_GMUCX_HOST2GMU_INTR_SET),A830_OOB_CLEAR(request));
     barrier();
 }
@@ -725,7 +760,11 @@ IOReturn A830Gmu::forceOff()
     if(!finalRead || (gx&A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF)!=A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF) {
         warn(A830GmuWarnGxStillOn);
     }
-    oob_refs_[0]=oob_refs_[1]=0;
+    {
+        OobLockGuard oobLock(hooks_,&oob_spin_);
+        __atomic_store_n(&oob_refs_[0],0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&oob_refs_[1],0u,__ATOMIC_RELEASE);
+    }
     __atomic_store_n(&info_pending_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&ao_pending_,0u,__ATOMIC_RELEASE);
     ++report_.force_offs;
@@ -880,6 +919,14 @@ void A830Gmu::kick()
     if(irq_ && irq_->work_kick && work_)irq_->work_kick(work_);
 }
 
+bool A830Gmu::hfiMsgqIrqActive() const
+{
+    return hooks_.hfi_wake!=nullptr &&
+        (__atomic_load_n(&irq_wired_,__ATOMIC_ACQUIRE)&A830GmuIrqHfi)!=0u &&
+        (__atomic_load_n(&irq_off_,__ATOMIC_ACQUIRE)&A830GmuIrqHfi)==0u &&
+        (__atomic_load_n(&irq_suspended_,__ATOMIC_ACQUIRE)&A830GmuIrqHfi)==0u;
+}
+
 IOReturn A830Gmu::attachInterrupts(const A830GmuIrqOps &ops)
 {
     if(!bound_)return kIOReturnNotReady;
@@ -895,31 +942,91 @@ IOReturn A830Gmu::attachInterrupts(const A830GmuIrqOps &ops)
         report_.irq_readback[i]=readback;
         bool off=status!=kIOReturnSuccess || !work_;
         if(status==kIOReturnSuccess) {
-            irq_wired_|=lines[i].bit;
+            __atomic_fetch_or(&irq_wired_,lines[i].bit,__ATOMIC_RELEASE);
             if((readback&StatusLevelMask)!=StatusLevelReadback) {warn(A830GmuWarnIrqReadback);off=true;}
         }
         if(off) {
-            __atomic_fetch_or(&irq_off_,lines[i].bit,__ATOMIC_RELAXED);
+            __atomic_fetch_or(&irq_off_,lines[i].bit,__ATOMIC_RELEASE);
             __atomic_fetch_or(&adreno830_status.irq_off,lines[i].status_bit,__ATOMIC_RELAXED);
         }
     }
+    if(hfiMsgqIrqActive()) {
+        (void)wr(A830GmuWindowGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_MASK),A830_GMU2HOST_MASK_RUN&~A830_GMU2HOST_MSGQ);
+        barrier();
+    }
     return kIOReturnSuccess;
+}
+
+IOReturn A830Gmu::suspendInterrupts(uint32_t mask)
+{
+    if(!bound_)return kIOReturnNotReady;
+    mask&=A830GmuIrqHfi|A830GmuIrqAo;
+    if(!mask)return kIOReturnSuccess;
+    __atomic_fetch_or(&irq_suspended_,mask,__ATOMIC_SEQ_CST);
+    const struct {uint32_t intid,bit;} lines[]={
+        {config_.hfi_irq,A830GmuIrqHfi},{config_.gmu_irq,A830GmuIrqAo}};
+    IOReturn result=kIOReturnSuccess;
+    if(irq_) {
+        const uint32_t wired=__atomic_load_n(&irq_wired_,__ATOMIC_ACQUIRE);
+        const uint32_t stormed=__atomic_load_n(&storm_off_,__ATOMIC_ACQUIRE);
+        for(const auto &line:lines) {
+            if(!(mask&line.bit) || !(wired&line.bit) || (stormed&line.bit))continue;
+            if(irq_->disable) {
+                const IOReturn r=irq_->disable(line.intid);
+                if(r!=kIOReturnSuccess && result==kIOReturnSuccess)result=r;
+            } else if(result==kIOReturnSuccess) {
+                result=kIOReturnUnsupported;
+            }
+        }
+    }
+    if((mask&A830GmuIrqHfi) && hooks_.hfi_wake) {
+        __atomic_fetch_add(&msgq_seq_,1u,__ATOMIC_RELEASE);
+        hooks_.hfi_wake(hooks_.cookie);
+    }
+    /* Drain any in-flight hfiIrq()/aoIrq() top half before CX powers down (10 ms cap). */
+    for(uint32_t waited=0;__atomic_load_n(&irq_inflight_,__ATOMIC_SEQ_CST)!=0;waited+=10) {
+        if(waited>=10000)return kIOReturnTimeout;
+        os_.delay_us(os_.cookie,10);
+    }
+    return result;
 }
 
 IOReturn A830Gmu::reenableInterrupts()
 {
     if(!bound_)return kIOReturnNotReady;
-    if(!irq_)return kIOReturnSuccess;
+    if(!irq_) {
+        __atomic_store_n(&irq_suspended_,0u,__ATOMIC_SEQ_CST);
+        return kIOReturnSuccess;
+    }
     const struct {uint32_t intid,bit,status_bit;} lines[]={
         {config_.hfi_irq,A830GmuIrqHfi,A830StatusIrqOffHfi},{config_.gmu_irq,A830GmuIrqAo,A830StatusIrqOffGmu}};
+    const uint32_t wired=__atomic_load_n(&irq_wired_,__ATOMIC_ACQUIRE);
     IOReturn result=kIOReturnSuccess;
     for(const auto &line:lines) {
-        if(!(__atomic_load_n(&storm_off_,__ATOMIC_RELAXED)&line.bit))continue;
-        if(!irq_->enable || irq_->enable(line.intid)!=kIOReturnSuccess) {result=kIOReturnUnsupported;continue;}
-        __atomic_fetch_and(&storm_off_,~line.bit,__ATOMIC_RELAXED);
+        const bool stormed=(__atomic_load_n(&storm_off_,__ATOMIC_ACQUIRE)&line.bit)!=0;
+        const bool suspended=(__atomic_load_n(&irq_suspended_,__ATOMIC_ACQUIRE)&line.bit)!=0;
+        if(!stormed && !suspended)continue;
+        if(!(wired&line.bit)) {
+            __atomic_fetch_and(&irq_suspended_,~line.bit,__ATOMIC_SEQ_CST);
+            continue;
+        }
+        if(!irq_->enable) {result=kIOReturnUnsupported;continue;}
+        __atomic_fetch_and(&irq_suspended_,~line.bit,__ATOMIC_SEQ_CST);
         if(line.bit==A830GmuIrqHfi)hfi_idle_=0;else ao_idle_=0;
-        __atomic_fetch_and(&irq_off_,~line.bit,__ATOMIC_RELAXED);
-        __atomic_fetch_and(&adreno830_status.irq_off,~line.status_bit,__ATOMIC_RELAXED);
+        if(irq_->enable(line.intid)!=kIOReturnSuccess) {
+            if(suspended)__atomic_fetch_or(&irq_suspended_,line.bit,__ATOMIC_SEQ_CST);
+            result=kIOReturnUnsupported;
+            continue;
+        }
+        if(stormed) {
+            __atomic_fetch_and(&storm_off_,~line.bit,__ATOMIC_RELEASE);
+            __atomic_fetch_and(&irq_off_,~line.bit,__ATOMIC_RELEASE);
+            __atomic_fetch_and(&adreno830_status.irq_off,~line.status_bit,__ATOMIC_RELAXED);
+        }
+    }
+    if(hfiMsgqIrqActive()) {
+        (void)wr(A830GmuWindowGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_MASK),A830_GMU2HOST_MASK_RUN&~A830_GMU2HOST_MSGQ);
+        barrier();
     }
     return result;
 }
@@ -933,11 +1040,15 @@ void A830Gmu::stormOff(unsigned which)
     barrier();
     if(irq_ && irq_->disable)(void)irq_->disable(hfi?config_.hfi_irq:config_.gmu_irq);
     __atomic_fetch_or(&storm_off_,which,__ATOMIC_RELAXED);
-    __atomic_fetch_or(&irq_off_,which,__ATOMIC_RELAXED);
+    __atomic_fetch_or(&irq_off_,which,__ATOMIC_RELEASE);
     __atomic_fetch_or(&adreno830_status.irq_off,hfi?A830StatusIrqOffHfi:A830StatusIrqOffGmu,__ATOMIC_RELAXED);
     __atomic_fetch_or(&events_,uint32_t(EventStorm),__ATOMIC_RELEASE);
     warn(A830GmuWarnStorm);
     __atomic_fetch_add(&report_.storms,1u,__ATOMIC_RELAXED);
+    if(hfi && hooks_.hfi_wake) {
+        __atomic_fetch_add(&msgq_seq_,1u,__ATOMIC_RELEASE);
+        hooks_.hfi_wake(hooks_.cookie);
+    }
     kick();
 }
 
@@ -945,20 +1056,31 @@ void A830Gmu::hfiIrq(void *context)
 {
     A830Gmu *gmu=static_cast<A830Gmu *>(context);
     if(!gmu || !gmu->bound_)return;
+    IrqInflightGuard inflight(&gmu->irq_inflight_);
+    if(__atomic_load_n(&gmu->irq_suspended_,__ATOMIC_SEQ_CST)&A830GmuIrqHfi)return;
     const uint32_t info_reg=gmuReg(A8XX_GMUCX_GMU2HOST_INTR_INFO);
     uint32_t info=0;
     if(gmu->io_.read32(gmu->io_.cookie,A830GmuWindowGmu,info_reg,&info))info=0;
     /* Every opened bit is cleared whether or not anything handles it (KGSL clears HFI_IRQ_MASK unconditionally): bit1
-     * SIDEMSGQ has no handler and would otherwise be a level storm. The OOB acknowledgement bits are not touched. */
-    (void)gmu->io_.write32(gmu->io_.cookie,A830GmuWindowGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_CLR),A830_GMU2HOST_IRQ_CLEAR);
+     * SIDEMSGQ has no handler and would otherwise be a level storm. When HFI IRQ waiting is wired, bit0 MSGQ is also
+     * opened and cleared solely here to wake the HFI waiter without spinning. OOB ack bits are never touched. */
+    const bool msgqEnabled=gmu->hfiMsgqIrqActive();
+    const uint32_t clearMask=A830_GMU2HOST_IRQ_CLEAR|(msgqEnabled?A830_GMU2HOST_MSGQ:0u);
+    (void)gmu->io_.write32(gmu->io_.cookie,A830GmuWindowGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_CLR),clearMask);
     gmu->barrier();
     const uint32_t opened=info&A830_GMU2HOST_IRQ_CLEAR;
+    const uint32_t msgq=msgqEnabled?(info&A830_GMU2HOST_MSGQ):0u;
     if(opened)__atomic_fetch_or(&gmu->info_pending_,opened,__ATOMIC_RELEASE);
     if(opened&A830_GMU2HOST_CM3_FAULT)__atomic_store_n(&gmu->fatal_,1u,__ATOMIC_RELEASE);
+    if((msgq || (opened&A830_GMU2HOST_CM3_FAULT)) && gmu->hooks_.hfi_wake) {
+        __atomic_fetch_add(&gmu->msgq_seq_,1u,__ATOMIC_RELEASE);
+        gmu->hooks_.hfi_wake(gmu->hooks_.cookie);
+    }
     __atomic_fetch_add(&gmu->report_.hfi_irqs,1u,__ATOMIC_RELAXED);
     uint32_t after=0;
     if(gmu->io_.read32(gmu->io_.cookie,A830GmuWindowGmu,info_reg,&after))after=0;
-    const bool idle=!opened || (after&A830_GMU2HOST_IRQ_CLEAR)==opened;
+    const uint32_t allOpened=opened|msgq;
+    const bool idle=!allOpened || (after&clearMask)==allOpened;
     if(!idle)gmu->hfi_idle_=0;
     else if(++gmu->hfi_idle_>=A830GmuStormLimit && !(__atomic_load_n(&gmu->storm_off_,__ATOMIC_RELAXED)&A830GmuIrqHfi)) {
         gmu->stormOff(A830GmuIrqHfi);
@@ -971,6 +1093,8 @@ void A830Gmu::aoIrq(void *context)
 {
     A830Gmu *gmu=static_cast<A830Gmu *>(context);
     if(!gmu || !gmu->bound_)return;
+    IrqInflightGuard inflight(&gmu->irq_inflight_);
+    if(__atomic_load_n(&gmu->irq_suspended_,__ATOMIC_SEQ_CST)&A830GmuIrqAo)return;
     const uint32_t status_reg=gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_STATUS);
     uint32_t status=0;
     if(gmu->io_.read32(gmu->io_.cookie,A830GmuWindowGmu,status_reg,&status))status=0;
@@ -982,6 +1106,10 @@ void A830Gmu::aoIrq(void *context)
             (void)gmu->io_.write32(gmu->io_.cookie,A830GmuWindowGmu,gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_MASK),
                                    mask|A830_GMU_AO_WDOG_BITE);
         __atomic_store_n(&gmu->fatal_,1u,__ATOMIC_RELEASE);
+        if(gmu->hooks_.hfi_wake) {
+            __atomic_fetch_add(&gmu->msgq_seq_,1u,__ATOMIC_RELEASE);
+            gmu->hooks_.hfi_wake(gmu->hooks_.cookie);
+        }
     }
     if(status&A830_GMU_AO_FENCE_ERR) {
         uint32_t fence=0;

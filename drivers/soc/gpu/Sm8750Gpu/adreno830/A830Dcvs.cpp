@@ -226,8 +226,14 @@ void A830Dcvs::noteVsync()
 {
     __atomic_store_n(&lastVsyncNs_,env_.nowNs(env_.context),__ATOMIC_RELEASE);
     const uint32_t count=__atomic_add_fetch(&vsyncs_,1u,__ATOMIC_ACQ_REL);
-    /* A window every two TEs, while the GPU is up (asleep, the thread keeps its own touch cadence). */
-    if(!(count&1u) && power_->phase()==A830PowerActive)env_.wake(env_.context);
+    /* A window every two TEs while active and busy; when idle at the floor with idleWindowMs configured, idleWindowMs
+     * paces the thread and noteSubmit()/noteInput() wake it immediately so 120 Hz TE does not wake DCVS at 60 Hz. */
+#if defined(ADRENO830_MACOS) || defined(ADRENO830_HOST_TEST)
+    const bool idlePaced=config_.idleWindowMs && __atomic_load_n(&idle_,__ATOMIC_ACQUIRE);
+#else
+    const bool idlePaced=false;
+#endif
+    if(!(count&1u) && power_->phase()==A830PowerActive && !idlePaced)env_.wake(env_.context);
     /* Refresh ticks again while the GPU sleeps through a dark display (the display ticks only while it is on): the thread looks
      * at the screen at once and wakes the GPU before the first frame (A830PowerState screen rule). */
     else if(power_->screenSlept() && power_->phase()==A830PowerSlumber)env_.wake(env_.context);
@@ -380,8 +386,9 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
                           __atomic_load_n(&submits_,__ATOMIC_RELAXED)!=seenSubmits_ &&
                           now>=lastWindow_ && now-lastWindow_>=ms(config_.windowMs);
         const uint32_t windowMs=wasIdle && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs;
-        const bool due=teMode?vsyncs-windowVsyncs_>=2u || now-lastWindow_>=ms(config_.teTimeoutMs)
-                             :now-lastWindow_>=ms(windowMs) || waking;
+        const bool useTe=teMode && !(wasIdle && config_.idleWindowMs);
+        const bool due=useTe?vsyncs-windowVsyncs_>=2u || now-lastWindow_>=ms(config_.teTimeoutMs)
+                            :now-lastWindow_>=ms(windowMs) || waking;
 #else
         const bool due=teMode?vsyncs-windowVsyncs_>=2u || now-lastWindow_>=ms(config_.teTimeoutMs)
                              :now-lastWindow_>=ms(config_.windowMs);
@@ -410,8 +417,9 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
 #endif
 #if defined(ADRENO830_MACOS) || defined(ADRENO830_HOST_TEST)
         /* After the window and the steer: the window may have begun the idle, a submission the steer saw ended it. */
-        const uint32_t nextMs=__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs;
-        const uint64_t windowNext=lastWindow_+ms(teMode?config_.teTimeoutMs:nextMs);
+        const bool nowIdle=__atomic_load_n(&idle_,__ATOMIC_ACQUIRE);
+        const uint32_t nextMs=nowIdle && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs;
+        const uint64_t windowNext=lastWindow_+ms(teMode && !(nowIdle && config_.idleWindowMs)?config_.teTimeoutMs:nextMs);
 #else
         const uint64_t windowNext=lastWindow_+ms(teMode?config_.teTimeoutMs:config_.windowMs);
 #endif

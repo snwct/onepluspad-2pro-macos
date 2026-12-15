@@ -718,7 +718,9 @@ IOReturn A830Gmu::attachInterrupts(const A830GmuIrqOps &ops)
     irq_wired_=3;
     return hit("A830Gmu::attachInterrupts");
 }
+IOReturn A830Gmu::suspendInterrupts(uint32_t) {return hit("A830Gmu::suspendInterrupts");}
 IOReturn A830Gmu::reenableInterrupts() {return hit("A830Gmu::reenableInterrupts");}
+bool A830Gmu::hfiMsgqIrqActive() const {return false;}
 bool A830Gmu::gxOffProven() {return true;}
 int A830GmuGxVoteStrict(void *,int) {return 0;}
 IOReturn A830Gmu::forceOffStrict(int (*)(void *,int),void *) {return hit("A830Gmu::forceOffStrict");}

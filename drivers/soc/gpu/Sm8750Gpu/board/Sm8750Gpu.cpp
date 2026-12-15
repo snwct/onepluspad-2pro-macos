@@ -592,7 +592,7 @@ uint8_t gDisplayFloorLevel = 5;
 
 // The GPU's idle policy (adreno830/A830Idle.h):
 //   sm8750-gpu-idle=0|1|2 (default 1): 0 as before; 1 the DCVS floor (no wake boost, the idle window); 2 + the idle votes and slumber;
-//   sm8750-gpu-idle-ms=<ms> (4000, 100..60000): quiet this long -> the idle votes and slumber;
+//   sm8750-gpu-idle-ms=<ms> (150, 66..60000): quiet window in ms before idle votes and slumber
 //   sm8750-gpu-idle-slumber=0|1 (1): with 2, also P1's full slumber (0: the votes alone);
 //   sm8750-gpu-idle-ddr=<level> (the scanout's: twice the panel's read rate at 120 Hz, from the boot framebuffer): the host DDR bus level
 //       while idle, never above the level held;
@@ -602,9 +602,8 @@ extern "C" void adreno830_board_idle(A830IdleConfig *config)
 {
   if (!config) return;
   config->mode = uint8_t(bootArg("sm8750-gpu-idle", 1) > 2 ? 2 : bootArg("sm8750-gpu-idle", 1));
-  // 4 s quiet window avoids slumber/wake churn between interactive taps while still slumbering before idle_power's 5 s settle (A830Idle.h).
-  const uint32_t ms = bootArg("sm8750-gpu-idle-ms", 4000);
-  config->idleMs = ms < 100 ? 100 : ms > 60000 ? 60000 : ms;
+  // Default 150 ms (A830Idle.h, with 66 ms lower clamp from Linux msm DRM_MSM_INACTIVE_PERIOD in adreno_device.c).
+  config->idleMs = A830IdleClampMs(bootArg("sm8750-gpu-idle-ms", A830IdleDefaultMs));
   config->slumber = bootArg("sm8750-gpu-idle-slumber", 1) != 0;
   config->railVlvl = bootArg("sm8750-gpu-idle-rails", 0x140);
   // The scanout: the GOP framebuffer the panel reads from DDR at ABL's 120 Hz (NativeGopDisplay copies frames into it).

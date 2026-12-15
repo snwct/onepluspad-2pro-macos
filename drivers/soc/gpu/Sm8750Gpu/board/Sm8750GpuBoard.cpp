@@ -146,6 +146,10 @@ bool bootArgument(void *, const char *name, uint32_t *value)
     *value = 1;   // Fuse-selected OPPs, AOSS/GMU ACD handshake, interrupt-driven fences, early-boot GPU/GPUHTW LLCC.
     return true;
   }
+  if (!strcmp(name, "sm8750-gpu-ifpc")) {
+    *value = 1;   // GMU inter-frame power collapse (GX collapse across idle gaps).
+    return true;
+  }
   if (runLevel >= 2 && !strcmp(name, "sm8750-gpu-status")) {
     *value = 0;   // Faults and transitions have their own log; rows are opt-in diagnostics.
     return true;
