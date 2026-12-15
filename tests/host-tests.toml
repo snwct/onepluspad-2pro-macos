@@ -2385,3 +2385,64 @@ paths = [
 run = '''
 PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/oom_relief_retry.py "$OUT"
 '''
+
+[[test]]
+name = "kernel-ccidx-cache-geometry"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/arm64-ccidx-cache-info.patch",
+  "tests/kernel/test_ccidx_cache_geometry.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm/arm64_ccidx_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-ccidx-cache-info.patch"
+grep -q 'c_bulksize_op = 0' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-ccidx-cache-info.patch"
+python3 - "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-ccidx-cache-info.patch" "$OUT/caches_check.s" <<'PY'
+import sys
+from pathlib import Path
+
+patch = Path(sys.argv[1]).read_text().splitlines()
+in_asm, hunks, cur = False, [], []
+for line in patch:
+    if line.startswith('diff --git '):
+        if in_asm and cur:
+            hunks.append(cur)
+        in_asm = line.endswith(' b/osfmk/arm64/caches_asm.s')
+        cur = []
+    elif in_asm and line.startswith('@@ '):
+        if cur:
+            hunks.append(cur)
+        cur = []
+    elif in_asm and line[:1] in (' ', '+') and not line.startswith('+++'):
+        cur.append(line[1:])
+if in_asm and cur:
+    hunks.append(cur)
+
+assert len(hunks) >= 2, f'expected 2 caches_asm.s hunks, got {len(hunks)}'
+m_start = next(i for i, l in enumerate(hunks[0]) if l.startswith('.macro GET_CACHE_CONFIG'))
+m_end = next(i for i, l in enumerate(hunks[0]) if l.startswith('.endmacro'))
+macro_text = '\n'.join(hunks[0][m_start:m_end + 1])
+l_start = next(i for i, l in enumerate(hunks[1]) if 'GET_CACHE_CONFIG' in l)
+l_end = next(i for i, l in enumerate(hunks[1]) if 'dsb\t\tsy' in l)
+loop_text = '\n'.join(hunks[1][l_start:l_end + 1])
+for needle in ('ID_AA64MMFR2_EL1', 'ubfx\t$3, $0, #3, #21', 'ubfx\t$2, $0, #32, #24', 'clz\t\t$4, $3'):
+    assert needle in macro_text, f'missing {needle} in GET_CACHE_CONFIG'
+for needle in ('subs\tx5, x5, #1', 'subs\tx11, x11, #1', 'b.pl\t\t3b', 'b.pl\t\t2b'):
+    assert needle in loop_text, f'missing {needle} in DCACHE_SET_WAY'
+assert 'tst\t\tx2, x10' not in loop_text and 'bic\t\tx2, x2, x10' not in loop_text
+
+asm = (
+    macro_text + '\n'
+    '.text\n.align 2\n'
+    'test_csw:\n' + loop_text.replace('$0', 'csw') + '\n\tret\n'
+    'test_cisw:\n' + loop_text.replace('$0', 'cisw') + '\n\tret\n'
+)
+Path(sys.argv[2]).write_text(asm)
+PY
+if command -v clang >/dev/null 2>&1; then
+  clang -target arm64-apple-darwin -march=armv8.5a+crypto -x assembler-with-cpp -c "$OUT/caches_check.s" -o "$OUT/caches_check.o"
+fi
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm" tests/kernel/test_ccidx_cache_geometry.c -o "$OUT/t"
+"$OUT/t"
+'''

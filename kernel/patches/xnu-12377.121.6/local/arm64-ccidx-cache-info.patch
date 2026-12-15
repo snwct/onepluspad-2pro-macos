@@ -5,15 +5,79 @@ Subject: [PATCH] arm64: decode FEAT_CCIDX 64-bit CCSIDR_EL1 cache geometry
 
 SM8750 Oryon cores implement ARMv8.3 FEAT_CCIDX, where CCSIDR_EL1 uses
 64-bit Assoc [23:3] and NumSets [55:32] fields instead of the legacy
-32-bit layout. Gate decoding on ID_AA64MMFR2_EL1.CCIDX [23:20] so L1/L2
-sizes, c_bulksize_op, and vm_cache_geometry_colors reflect real hardware.
+32-bit layout. Gate decoding on ID_AA64MMFR2_EL1.CCIDX [23:20] in both
+osfmk/arm/cpuid.c (via osfmk/arm/arm64_ccidx_policy.h) and
+osfmk/arm64/caches_asm.s (GET_CACHE_CONFIG / DCACHE_SET_WAY), replacing
+the power-of-two tst/bic overflow loop with explicit way/set countdowns
+per ARM DDI 0487.
 
 Origin: https://github.com/sqlsec/Snapdragon-Hackintosh/blob/7ad4c767de76f00c24f1a2bb7c5a42847626f017/patches/xnu-x1e/0031-x1e-ccidx-cache-geometry.patch
 
+Also keep c_bulksize_op = 0 on BCM2837 arm64 because ARMv8 DC CSW/CISW
+set/way ops are PE-local and miss the second 12 MiB L2 cluster on
+SM8750; keeping c_bulksize_op = 0 ensures dcache_incoherent_io_* always
+issues Inner-Shareable per-VA dc cvac/civac.
+
+diff --git a/osfmk/arm/arm64_ccidx_policy.h b/osfmk/arm/arm64_ccidx_policy.h
+new file mode 100644
+index 0000000..64dca6a
+--- /dev/null
++++ b/osfmk/arm/arm64_ccidx_policy.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * ARMv8.3 FEAT_CCIDX CCSIDR_EL1 geometry decoding shared by osfmk/arm/cpuid.c
++ * and host unit tests.
++ */
++#ifndef _ARM_ARM64_CCIDX_POLICY_H_
++#define _ARM_ARM64_CCIDX_POLICY_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++static inline bool
++arm64_mmfr2_has_ccidx(uint64_t mmfr2)
++{
++	return ((mmfr2 >> 20) & 0xfULL) != 0ULL;
++}
++
++static inline void
++arm64_decode_ccsidr(uint64_t mmfr2, uint64_t ccsidr, uint32_t *linesz,
++    uint32_t *assoc, uint32_t *numsets, uint32_t *ctype)
++{
++	uint32_t ls_bits = (uint32_t)(ccsidr & 0x7ULL);
++	*linesz = 4u * (1u << (ls_bits + 2u));
++	if (arm64_mmfr2_has_ccidx(mmfr2)) {
++		/* ARMv8.3 FEAT_CCIDX (ARM DDI 0487): [2:0] LineSize, [23:3] Assoc, [55:32] NumSets */
++		*assoc = (uint32_t)(((ccsidr >> 3) & 0x1fffffULL) + 1ULL);
++		*numsets = (uint32_t)(((ccsidr >> 32) & 0xffffffULL) + 1ULL);
++		if (ctype) {
++			*ctype = 0x4u; /* Write-Back */
++		}
++	} else {
++		/* Legacy 32-bit CCSIDR_EL1: [2:0] LineSize, [12:3] Assoc, [27:13] NumSets, [31:28] Ctype */
++		*assoc = (uint32_t)(((ccsidr >> 3) & 0x3ffULL) + 1ULL);
++		*numsets = (uint32_t)(((ccsidr >> 13) & 0x7fffULL) + 1ULL);
++		if (ctype) {
++			*ctype = (uint32_t)((ccsidr >> 28) & 0xfULL);
++		}
++	}
++}
++
++#endif /* _ARM_ARM64_CCIDX_POLICY_H_ */
 diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+index 2b838e7..f134dcc 100644
 --- a/osfmk/arm/cpuid.c
 +++ b/osfmk/arm/cpuid.c
-@@ -410,6 +410,29 @@
+@@ -32,6 +32,7 @@
+ #include <pexpert/pexpert.h>
+ #include <arm/cpuid.h>
+ #include <arm/cpuid_internal.h>
++#include <arm/arm64_ccidx_policy.h>
+ #include <arm/cpu_data_internal.h>
+ #include <arm64/proc_reg.h>
+ #include <kern/lock_rw.h>
+@@ -410,6 +411,14 @@ arm_mvfp_info(void)
  	return machine_arm_mvfp_info();
  }
  
@@ -22,28 +86,13 @@ diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
 +{
 +	uint64_t mmfr2 = __builtin_arm_rsr64("ID_AA64MMFR2_EL1");
 +	uint64_t raw = __builtin_arm_rsr64("CCSIDR_EL1");
-+	uint32_t ls_bits = (uint32_t)(raw & 0x7ULL);
-+	*linesz = 4u * (1u << (ls_bits + 2u));
-+	if (((mmfr2 >> 20) & 0xfULL) != 0ULL) {
-+		/* ARMv8.3 FEAT_CCIDX: [2:0] LineSize, [23:3] Assoc, [55:32] NumSets */
-+		*assoc = (uint32_t)(((raw >> 3) & 0x1fffffULL) + 1ULL);
-+		*numsets = (uint32_t)(((raw >> 32) & 0xffffffULL) + 1ULL);
-+		if (ctype) {
-+			*ctype = 0x4u; /* Write-Back */
-+		}
-+	} else {
-+		*assoc = (uint32_t)(((raw >> 3) & 0x3ffULL) + 1ULL);
-+		*numsets = (uint32_t)(((raw >> 13) & 0x7fffULL) + 1ULL);
-+		if (ctype) {
-+			*ctype = (uint32_t)((raw >> 28) & 0xfULL);
-+		}
-+	}
++	arm64_decode_ccsidr(mmfr2, raw, linesz, assoc, numsets, ctype);
 +}
 +
  
  void
  do_cacheid(void)
-@@ -444,11 +467,13 @@
+@@ -444,11 +453,13 @@ do_cacheid(void)
  	/* Select L1 data/unified cache */
  
  	machine_write_csselr(CSSELR_L1, CSSELR_DATA_UNIFIED);
@@ -59,7 +108,7 @@ diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
  	case 0x1:
  		cpuid_cache_info_p->c_type = CACHE_WRITE_ALLOCATION;
  		break;
-@@ -465,14 +490,14 @@
+@@ -465,14 +476,14 @@ do_cacheid(void)
  		cpuid_cache_info_p->c_type = CACHE_UNKNOWN;
  	}
  
@@ -78,25 +127,36 @@ diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
  
  
  	if ((arm_cache_clidr_info.bits.Ctype3 == 0x4) ||
-@@ -485,11 +510,12 @@
+@@ -485,13 +496,24 @@ do_cacheid(void)
  			/* Select L2 data cache */
  			machine_write_csselr(CSSELR_L2, CSSELR_DATA_UNIFIED);
  		}
 -		arm_cache_ccsidr_info.value = machine_read_ccsidr();
--
++		uint32_t l2_linesz = 0, l2_assoc = 0, l2_numsets = 0;
++		arm64_read_ccsidr_geometry(&l2_linesz, &l2_assoc, &l2_numsets, NULL);
+ 
 -		cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
 -		cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
 -		cpuid_cache_info_p->c_l2size = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
-+		uint32_t l2_linesz = 0, l2_assoc = 0, l2_numsets = 0;
-+		arm64_read_ccsidr_geometry(&l2_linesz, &l2_assoc, &l2_numsets, NULL);
-+
 +		cpuid_cache_info_p->c_linesz = l2_linesz;
 +		cpuid_cache_info_p->c_assoc = l2_assoc;
 +		cpuid_cache_info_p->c_l2size = (uint32_t)((uint64_t)l2_numsets * l2_linesz * l2_assoc);
  		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
++#if defined(__arm64__) && defined(BCM2837)
++		/*
++		 * ARMv8 set/way cache maintenance (DC CSW/CISW) is PE-local (ARM DDI 0487)
++		 * and does not clean/invalidate other PEs or clusters (e.g. second 12 MiB
++		 * L2 cluster on SM8750). Keep bulk ops disabled so dcache_incoherent_io_*
++		 * always uses Inner-Shareable per-VA DC CVAC/CIVAC.
++		 */
++		cpuid_cache_info_p->c_bulksize_op = 0;
++#else
  		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_l2size;
++#endif
  
-@@ -507,7 +533,7 @@
+ 		/* capri has a 2MB L2 cache unlike every other SoC up to this
+ 		 * point with a 1MB L2 cache, so to get the same performance
+@@ -507,22 +529,25 @@ do_cacheid(void)
  		 * TODO: Are there any special considerations for our unusual
  		 * cache geometries (3MB)?
  		 */
@@ -105,7 +165,14 @@ diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
  		kprintf(" vm_cache_geometry_colors: %d\n", vm_cache_geometry_colors);
  	} else {
  		cpuid_cache_info_p->c_l2size = 0;
-@@ -518,11 +544,10 @@
+ 
+ 		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
++#if defined(__arm64__) && defined(BCM2837)
++		cpuid_cache_info_p->c_bulksize_op = 0;
++#else
+ 		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_dsize;
++#endif
+ 	}
  
  	if (cpuid_cache_info_p->c_unified == 0) {
  		machine_write_csselr(CSSELR_L1, CSSELR_INSTR);
@@ -120,3 +187,106 @@ diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
  	}
  
  	if (cpuid_cache_info_p == cpuid_cache_info_boot_cpu) {
+diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+index 58a91a8..1c4d34e 100644
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -84,44 +84,40 @@ L_ipui_loop:
+ 
+ /*
+  *	Obtains cache physical layout information required for way/set
+- *	data cache maintenance operations.
++ *	data cache maintenance operations, handling both legacy 32-bit
++ *	and ARMv8.3 FEAT_CCIDX 64-bit CCSIDR_EL1 layouts.
+  *
+- *	$0: Data cache level, starting from 0
+- *	$1: Output register for set increment
+- *	$2: Output register for last valid set
+- *	$3: Output register for way increment
++ *	$0: Input data cache level (0-based); clobbered
++ *	$1: Output register for log2(line size) (L)
++ *	$2: Output register for number of sets - 1 (NumSets)
++ *	$3: Output register for number of ways - 1 (Assoc)
++ *	$4: Output register for way bit shift (32 - ceil(log2(ways)))
+  */
+ .macro GET_CACHE_CONFIG
+ 	lsl		$0, $0, #1
+ 	msr		CSSELR_EL1, $0						// Select appropriate cache
+ 	isb											// Synchronize context
+ 
+-	mrs		$0, CCSIDR_EL1
+-	ubfx	$1, $0, #3, #10						// extract number of ways - 1
+-	mov		$2, $1
+-	add		$1, $1, #1							// calculate number of ways
+-
+-	mov		$0, #63
+-	and		$2, $2, $1
+-	cmp		$2, #0
+-	cinc	$0, $0, ne
+-	clz		$1, $1
+-	sub		$0, $0, $1
+-
+-	mov 	$1, #32								// calculate way increment
+-	sub		$3, $1, $0
+-	mov		$1, #1
+-	lsl		$3, $1, $3
+-
+ 	mrs		$0, CCSIDR_EL1
+ 	ubfx	$1, $0, #0, #3						// extract log2(line size) - 4
+-	add		$1, $1, #4							// calculate log2(line size)
+-	mov		$2, #1
+-	lsl		$1, $2, $1							// calculate set increment
+-
++	add		$1, $1, #4							// calculate log2(line size) (L)
++
++	mrs		$4, ID_AA64MMFR2_EL1
++	ubfx	$4, $4, #20, #4						// ID_AA64MMFR2_EL1.CCIDX [23:20]
++	cbz		$4, 8f
++
++	/* ARMv8.3 FEAT_CCIDX (ARM DDI 0487): [23:3] Assoc, [55:32] NumSets */
++	ubfx	$3, $0, #3, #21						// extract number of ways - 1
++	ubfx	$2, $0, #32, #24					// extract number of sets - 1
++	b		9f
++8:
++	/* Legacy 32-bit CCSIDR_EL1: [12:3] Assoc, [27:13] NumSets */
++	ubfx	$3, $0, #3, #10						// extract number of ways - 1
+ 	ubfx	$2, $0, #13, #15					// extract number of sets - 1
+-	add		$2, $2, #1							// calculate number of sets
+-	mul		$2, $1, $2							// calculate last valid set
++9:
++	/* way_shift = 32 - ceil(log2(ways)) = clz32(ways - 1) = clz64(ways - 1) - 32 */
++	clz		$4, $3
++	sub		$4, $4, #32
+ .endmacro
+ 
+ /*
+@@ -151,17 +147,20 @@ L_ipui_loop:
+ 	cmp		x2, #2
+ 	b.lt		4f			// No data cache at this level, skip to next level
+ 	mov		x2, x1
+-	GET_CACHE_CONFIG x2, x9, x10, x11
+-	lsl		x2, x1, #1		// level field for cisw/csw, bits 1:3
++	GET_CACHE_CONFIG x2, x9, x10, x11, x12
++	lsl		x3, x1, #1		// level field for cisw/csw, bits [3:1]
+ 2:
++	lsl		x4, x11, x12	// way << way_shift
++	orr		x4, x4, x3		// (way << way_shift) | (level << 1)
++	mov		x5, x10			// set counter = NumSets - 1
+ 3:
+-	dc		$0, x2			// clean dcache line by way/set
+-	add		x2, x2, x9		// increment set index
+-	tst		x2, x10			// look for overflow
+-	b.eq		3b
+-	bic		x2, x2, x10		// clear set overflow
+-	adds		w2, w2, w11		// increment way
+-	b.cc		2b			// loop
++	lsl		x2, x5, x9		// set << log2(line size)
++	orr		x2, x4, x2		// (way << way_shift) | (set << L) | (level << 1)
++	dc		$0, x2			// clean/invalidate dcache line by set/way
++	subs	x5, x5, #1		// decrement set index
++	b.pl		3b			// loop while set >= 0
++	subs	x11, x11, #1	// decrement way index
++	b.pl		2b			// loop while way >= 0
+ 	dsb		sy			// ensure completion of prior level maintenance
+ 4:
+ 	add		x1, x1, #1
