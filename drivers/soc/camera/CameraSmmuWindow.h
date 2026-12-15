@@ -5,7 +5,7 @@
 // below), and these lines added: Sm8750Wifi is not modified. Sm8750Camera level 3 maps its frame buffer with it for stream 0x1c00 when
 // the boot chain left the stream no route (CameraSmmu.h decides). The original's comment follows; "level 4/5", "the chip" and "the
 // firmware's regions" are Sm8750Wifi's.
-// Translating context bank with a bounded 32-bit DMA window and 2 MiB blocks.
+// Translating context bank with a bounded 32-bit DMA window and 4 KiB L3 pages.
 #pragma once
 #include <stdint.h>
 #include "CameraHw.h"
@@ -13,6 +13,11 @@
 namespace sm8750camera {
 constexpr uint32_t kIovaWindowBase = 0x20000000;   // 512 MiB: inside the first 1 GiB of a 32-bit input space (WifiHw.h's value)
 constexpr uint32_t kIovaBlockBytes = 2u << 20;
+constexpr uint32_t kIovaPageBytes = 4096u;
+// Maximum bounded camera DMA arena mapped by one 3-level window (covers up to 64 MiB:
+// full rear sensor readout and paired live arena each need up to 16 MiB). Shared with
+// CameraStream.h::frameLayout() so layout and SMMU page-table limits never diverge.
+constexpr uint32_t kMaxCameraArenaBytes = 64u << 20;
 namespace iova {
 
 // ---- the apps SMMU's registers (ARM IHI 0062: global space, then a page per context bank) ----
@@ -49,17 +54,21 @@ constexpr unsigned kPaBits[6] = {32, 36, 40, 42, 44, 48};
 
 // ---- the descriptors ----
 constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
-constexpr uint64_t kDescTable = 3, kDescBlock = 1;
+constexpr uint64_t kDescTable = 3, kDescPage = 3;
 constexpr uint64_t kAf = 1ull << 10, kXn = 1ull << 54, kPxn = 1ull << 53;
 // Stage 1, attribute index 0, read-write at any privilege level, accessed, never executable.
 constexpr uint64_t kLeafRw = kAf | 1ull << 6 | kXn | kPxn;
-constexpr uint64_t blockDesc(uint64_t pa) { return (pa & kOutMask) | kLeafRw | kDescBlock; }
+constexpr uint64_t pageDesc(uint64_t pa) { return (pa & kOutMask) | kLeafRw | kDescPage; }
 constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable; }
 
-// ---- the table: one level-1 page (4 entries of 1 GiB for a 32-bit input space) and one level-2 page (512 blocks of 2 MiB) ----
-constexpr unsigned kTablePages = 2, kL1Entries = 4, kL2Entries = 512;
-constexpr uint64_t kTableBytes = uint64_t(kTablePages) * 4096;
+// ---- the table: one L1 page (4 x 1 GiB), one L2 page (512 x 2 MiB), and one L3 page per covered 2 MiB span (512 x 4 KiB) ----
+constexpr unsigned kL1Entries = 4, kL2Entries = 512, kL3Entries = 512;
 constexpr uint32_t kWindowEnd = kL2Entries * kIovaBlockBytes;
+static_assert(kMaxCameraArenaBytes > 0 && (kMaxCameraArenaBytes % kIovaBlockBytes) == 0 &&
+              kMaxCameraArenaBytes <= kWindowEnd - kIovaWindowBase,
+              "camera arena ceiling must be 2 MiB-aligned and fit inside the 32-bit IOVA window");
+constexpr unsigned kMaxL3Tables = kMaxCameraArenaBytes / kIovaBlockBytes;
+constexpr unsigned kMaxTablePages = 2u + kMaxL3Tables;
 constexpr uint64_t kDescriptorPaLimit = 1ull << 48;
 
 inline bool fitsPhysical(uint64_t pa, uint64_t bytes, uint64_t limit)
@@ -67,49 +76,105 @@ inline bool fitsPhysical(uint64_t pa, uint64_t bytes, uint64_t limit)
   return pa < limit && bytes <= limit - pa;
 }
 
+inline unsigned tablePagesForRange(uint32_t base, uint32_t bytes)
+{
+  if (!bytes || (base & 0xfffu) || (bytes & 0xfffu) || base >= kWindowEnd || bytes > kWindowEnd - base) return 0;
+  const uint32_t firstL2 = base >> 21, lastL2 = (base + bytes - 1u) >> 21;
+  return 2u + (lastL2 - firstL2 + 1u);
+}
+
 struct Window {
-  uint64_t tablePa = 0;        // the level-1 page (the level-2 page follows it)
-  uint64_t *l1 = nullptr, *l2 = nullptr;
-  uint32_t base = kIovaWindowBase, bytes = 0, blocks = 0;
-  uint64_t arenaPa = 0;
+  uint64_t tablePa = 0;                          // level-1 page physical address (TTBR0)
+  uint64_t *tables = nullptr;                    // tablePages x 512 descriptors (page 0: L1, page 1: L2, pages 2..: L3)
+  uint64_t tablePagePa[kMaxTablePages] = {};     // physical address of each 4 KiB table page
+  unsigned tablePages = 0;
+  uint32_t base = kIovaWindowBase, bytes = 0, pages = 0;
 };
 
-// The window's blocks over one contiguous physical range. False when the range or the window does not fit the rule: both 2 MiB
-// aligned, the window inside the first gigabyte of the input space, and the whole range inside one level-2 page.
-inline bool buildWindow(Window &w, uint64_t *l1, uint64_t *l2, uint64_t tablePa, uint64_t arenaPa, uint32_t arenaBytes,
-                        uint32_t base)
+// Build a 3-level VMSAv8-64 4 KiB-page window mapping `pageCount` non-contiguous physical pages at `[base, base + pageCount * 4096)`.
+// Both frame pages and table pages may be physically non-contiguous; every page is checked for 4 KiB alignment and `paLimit`.
+inline bool buildPageWindow(Window &w, uint64_t *tables, const uint64_t *tablePagePas, unsigned tablePages,
+                            const uint64_t *pagePas, uint32_t pageCount, uint32_t base,
+                            uint64_t paLimit = kDescriptorPaLimit)
 {
-  if (!l1 || !l2 || l1 == l2 || !tablePa || (tablePa & 0xfffu) || (arenaPa & (kIovaBlockBytes - 1)) ||
-      (base & (kIovaBlockBytes - 1)) || !arenaBytes || arenaBytes % kIovaBlockBytes || base >= kWindowEnd ||
-      arenaBytes > kWindowEnd - base || !fitsPhysical(tablePa, kTableBytes, kDescriptorPaLimit) ||
-      !fitsPhysical(arenaPa, arenaBytes, kDescriptorPaLimit))
+  if (!tables || !tablePagePas || !pagePas || !pageCount || !paLimit || paLimit > kDescriptorPaLimit || (base & 0xfffu))
     return false;
-  const uint32_t blocks = arenaBytes / kIovaBlockBytes;
-  const uint32_t first = base >> 21;
-  for (unsigned i = 0; i < kL1Entries; ++i) l1[i] = 0;
-  for (unsigned i = 0; i < kL2Entries; ++i) l2[i] = 0;
-  l1[0] = tableDesc(tablePa + 4096);
-  for (uint32_t i = 0; i < blocks; ++i) l2[first + i] = blockDesc(arenaPa + uint64_t(i) * kIovaBlockBytes);
-  w.tablePa = tablePa;
-  w.l1 = l1;
-  w.l2 = l2;
+  const uint64_t bytes64 = uint64_t(pageCount) * kIovaPageBytes;
+  if (bytes64 > kWindowEnd || base >= kWindowEnd || bytes64 > kWindowEnd - base) return false;
+  const uint32_t bytes = uint32_t(bytes64);
+  const unsigned needTables = tablePagesForRange(base, bytes);
+  if (needTables < 3u || needTables > kMaxTablePages || tablePages < needTables) return false;
+  for (unsigned i = 0; i < needTables; ++i) {
+    const uint64_t pa = tablePagePas[i];
+    if (!pa || (pa & 0xfffu) || !fitsPhysical(pa, kIovaPageBytes, paLimit)) return false;
+  }
+  for (uint32_t i = 0; i < pageCount; ++i) {
+    const uint64_t pa = pagePas[i];
+    if (!pa || (pa & 0xfffu) || !fitsPhysical(pa, kIovaPageBytes, paLimit)) return false;
+  }
+  const size_t totalEntries = size_t(needTables) * 512u;
+  for (size_t i = 0; i < totalEntries; ++i) tables[i] = 0;
+  uint64_t *l1 = tables;
+  uint64_t *l2 = tables + 512u;
+  l1[0] = tableDesc(tablePagePas[1]);
+  const uint32_t firstL2 = base >> 21, lastL2 = (base + bytes - 1u) >> 21;
+  for (uint32_t b = firstL2; b <= lastL2; ++b)
+    l2[b] = tableDesc(tablePagePas[2u + (b - firstL2)]);
+  for (uint32_t i = 0; i < pageCount; ++i) {
+    const uint32_t iova = base + i * kIovaPageBytes;
+    const uint32_t l2Idx = (iova >> 21) & 511u;
+    const uint32_t l3Idx = (iova >> 12) & 511u;
+    uint64_t *l3 = tables + size_t(2u + (l2Idx - firstL2)) * 512u;
+    l3[l3Idx] = pageDesc(pagePas[i]);
+  }
+  w.tablePa = tablePagePas[0];
+  w.tables = tables;
+  for (unsigned i = 0; i < needTables; ++i) w.tablePagePa[i] = tablePagePas[i];
+  for (unsigned i = needTables; i < kMaxTablePages; ++i) w.tablePagePa[i] = 0;
+  w.tablePages = needTables;
   w.base = base;
-  w.bytes = blocks * kIovaBlockBytes;
-  w.blocks = blocks;
-  w.arenaPa = arenaPa;
+  w.bytes = bytes;
+  w.pages = pageCount;
   return true;
+}
+
+// Clear every L1/L2/L3 descriptor so no stale mapping remains in the page tables after teardown.
+inline void clearWindow(Window &w)
+{
+  if (w.tables && w.tablePages) {
+    const size_t totalEntries = size_t(w.tablePages) * 512u;
+    for (size_t i = 0; i < totalEntries; ++i) w.tables[i] = 0;
+  }
+  w.bytes = 0;
+  w.pages = 0;
+}
+
+inline const uint64_t *tablePageAt(const Window &w, uint64_t pa)
+{
+  if (!w.tables || (pa & 0xfffu)) return nullptr;
+  for (unsigned i = 0; i < w.tablePages && i < kMaxTablePages; ++i)
+    if (w.tablePagePa[i] == pa) return w.tables + size_t(i) * 512u;
+  return nullptr;
 }
 
 // What the table translates an address of the window to (0 when it is not mapped): the self-check before the chip is given any
 // address of it.
 inline uint64_t translate(const Window &w, uint64_t iova)
 {
-  if (!w.l1 || !w.l2 || (iova >> 32)) return 0;
-  const uint64_t l1 = w.l1[(iova >> 30) & 3];
-  if ((l1 & 3) != kDescTable) return 0;
-  const uint64_t l2 = w.l2[(iova >> 21) & 511];
-  if ((l2 & 3) != kDescBlock) return 0;
-  return (l2 & kOutMask & ~(uint64_t(kIovaBlockBytes) - 1)) | (iova & (kIovaBlockBytes - 1));
+  if (!w.tables || !w.tablePages || (iova >> 32)) return 0;
+  const uint64_t *l1 = tablePageAt(w, w.tablePa);
+  if (!l1) return 0;
+  const uint64_t d1 = l1[(iova >> 30) & 3u];
+  if ((d1 & 3u) != kDescTable) return 0;
+  const uint64_t *l2 = tablePageAt(w, d1 & kOutMask);
+  if (!l2) return 0;
+  const uint64_t d2 = l2[(iova >> 21) & 511u];
+  if ((d2 & 3u) != kDescTable) return 0;
+  const uint64_t *l3 = tablePageAt(w, d2 & kOutMask);
+  if (!l3) return 0;
+  const uint64_t d3 = l3[(iova >> 12) & 511u];
+  if ((d3 & 3u) != kDescPage || !(d3 & kAf)) return 0;
+  return (d3 & kOutMask) | (iova & 0xfffu);
 }
 
 // The chip's address for an offset in the window (0 when it is outside what was mapped).
@@ -206,7 +271,7 @@ inline const char *apply(const Plan &p, uint16_t stream, uint64_t tablePa, Read 
 {
   if (p.error) return p.error;
   if (!tablePa || (tablePa & 0xfffu)) return "the table is not page aligned";
-  if (p.pasize >= sizeof kPaBits / sizeof kPaBits[0] || !fitsPhysical(tablePa, kTableBytes, 1ull << kPaBits[p.pasize]))
+  if (p.pasize >= sizeof kPaBits / sizeof kPaBits[0] || !fitsPhysical(tablePa, kIovaPageBytes, 1ull << kPaBits[p.pasize]))
     return "the table lies outside the SMMU's output size";
   const uint32_t cb = p.cb;
   wr(cb + kCbSctlr, 0);                      // translation off while the bank is programmed
