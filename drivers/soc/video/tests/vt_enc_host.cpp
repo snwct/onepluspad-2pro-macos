@@ -92,8 +92,26 @@ void testInventoryAndProperties()
     PlistView pv;
     assert(pv.parse(buf, len));
     unsigned props = 0;
-    assert(pv.forEachDict(pv.topObject, [&](const char *, uint64_t) { ++props; return true; }));
-    assert(props == 18);
+    bool sawProfileEnum = false;
+    assert(pv.forEachDict(pv.topObject, [&](const char *k, uint64_t v) {
+      ++props;
+      if (!strcmp(k, "ProfileLevel")) {
+        bool isEnum = false; uint32_t valCount = 0;
+        assert(pv.forEachDict(v, [&](const char *pk, uint64_t pvRef) {
+          char s[32] = {};
+          if (!strcmp(pk, "PropertyType") && pv.asString(pvRef, s, sizeof s) && !strcmp(s, "Enumeration")) isEnum = true;
+          if (!strcmp(pk, "SupportedValueList")) {
+            uint64_t refs[40] = {};
+            assert(pv.arrayItems(pvRef, refs, 40, valCount));
+          }
+          return true;
+        }));
+        assert(isEnum && valCount == 33);
+        sawProfileEnum = true;
+      }
+      return true;
+    }));
+    assert(props == 18 && sawProfileEnum);
   }
 
   // 3. Epba source pixel buffer attributes declare both 420v and 420f.
@@ -406,16 +424,19 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
     PlistView pv;
     assert(pv.parse(buf, n));
     bool sawId = false, sawCodec = false, sawName = false, sawRating = false;
+    uint32_t entryKeys = 0;
     assert(pv.forEachDict(pv.topObject, [&](const char *k, uint64_t v) {
       char s[96] = {};
       int64_t iv = 0;
+      ++entryKeys;
       if (!strcmp(k, "CMClassImplementationID") && pv.asString(v, s, sizeof s) && !strcmp(s, kHevcEncoderId)) sawId = true;
       if (!strcmp(k, "VTCodecName") && pv.asString(v, s, sizeof s) && !strcmp(s, "HEVC")) sawName = true;
       if (!strcmp(k, "VTCodecType") && pv.asInt(v, iv) && uint32_t(iv) == cc("hvc1")) sawCodec = true;
       if (!strcmp(k, "VTRating") && pv.asInt(v, iv) && iv == 400) sawRating = true;
+      assert(strcmp(k, "SupportedSelectionProperties") != 0);
       return true;
     }));
-    assert(sawId && sawCodec && sawName && sawRating);
+    assert(sawId && sawCodec && sawName && sawRating && entryKeys == 5);
   }
 
   // 2. HEVC settings & auto-level matching Sm8750VideoHEVC.h level().
@@ -437,21 +458,80 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
     };
     assert(setStr("H264EntropyMode", "CABAC") == -12900);
     assert(setStr("ProfileLevel", "HEVC_Main12_AutoLevel") == -12902);
+    assert(setStr("ProfileLevel", "HEVC_Main444_AutoLevel") == -12902);
+    assert(setStr("ProfileLevel", "HEVC_Main_1_0") == -12902);
+    assert(setStr("ProfileLevel", "HEVC_Main10_6_2") == -12902);
     assert(setStr("ProfileLevel", "HEVC_Main10_5_1") == 0);
     assert(st.bitDepth == 10 && st.toHfiParams().profile == 2 && st.toHfiParams().bitDepth == 10 &&
            st.toHfiParams().level == sm8750video::hevc::level(153));
     assert(setStr("ProfileLevel", "HEVC_Main_4_1") == 0);
     assert(st.bitDepth == 8 && st.toHfiParams().profile == 0 && st.toHfiParams().level == sm8750video::hevc::level(123));
+    // Verify H.264 autoLevel (up to 6.0 for 4K120) and exact macOS SDK ProfileLevel acceptance/rejection.
+    {
+      assert(EncSettings::autoLevel(3840, 2160, 60) == 16);
+      assert(EncSettings::autoLevel(3840, 2160, 120) == 17);
+      EncSettings avcSt; avcSt.width = 1920; avcSt.height = 1080; avcSt.fps = 30;
+      auto setAvc = [&](const char *val) {
+        Plist p; uint8_t b[256]; const uint32_t n = p.write(p.string(val), b, sizeof b);
+        PlistView pv; assert(pv.parse(b, n));
+        return avcSt.applyProperty("ProfileLevel", pv, pv.topObject);
+      };
+      assert(setAvc("H264_Baseline_1_0") == -12902);
+      assert(setAvc("H264_Baseline_1_b") == -12902);
+      assert(setAvc("H264_Main_1_3") == -12902);
+      assert(setAvc("H264_High_6_2") == -12902);
+      assert(setAvc("H264_ConstrainedBaseline_3_1") == -12902);
+      assert(setAvc("H264_Baseline_1_3") == 0 && avcSt.toHfiParams().level == 4);
+      assert(setAvc("H264_High_5_2") == 0 && avcSt.toHfiParams().level == 16);
+      assert(setAvc("H264_High_AutoLevel") == 0 && avcSt.toHfiParams().level == 11);
+    }
+    // Verify esup ProfileLevel Enumeration + SupportedValueList for both HEVC (2 SDK values) and
+    // H.264 (33 SDK values), fitting inside the 2048-byte esup reply buffer and matching applyProperty().
+    for (bool hevcMode : {false, true}) {
+      Plist sp; uint8_t sb[2048];
+      const int root = supportedProperties(sp, hevcMode);
+      assert(root >= 0);
+      const uint32_t sn = sp.write(root, sb, sizeof sb);
+      assert(sn > 100 && sn <= sizeof(sb) - 96);
+      PlistView spv; assert(spv.parse(sb, sn));
+      bool sawEnum = false;
+      assert(spv.forEachDict(spv.topObject, [&](const char *k, uint64_t v) {
+        if (!strcmp(k, "ProfileLevel")) {
+          bool isEnum = false;
+          uint32_t cnt = 0;
+          assert(spv.forEachDict(v, [&](const char *pk, uint64_t pvRef) {
+            char s[32] = {};
+            if (!strcmp(pk, "PropertyType") && spv.asString(pvRef, s, sizeof s) && !strcmp(s, "Enumeration")) isEnum = true;
+            if (!strcmp(pk, "SupportedValueList")) {
+              uint64_t refs[40] = {};
+              assert(spv.arrayItems(pvRef, refs, 40, cnt) && cnt == (hevcMode ? 2u : 33u));
+              for (uint32_t i = 0; i < cnt; ++i) {
+                char ps[64] = {}; assert(spv.asString(refs[i], ps, sizeof ps));
+                EncSettings chk; chk.configureCodec(hevcMode);
+                Plist p1; uint8_t b1[128]; const uint32_t n1 = p1.write(p1.string(ps), b1, sizeof b1);
+                PlistView pv1; assert(pv1.parse(b1, n1));
+                assert(chk.applyProperty("ProfileLevel", pv1, pv1.topObject) == 0);
+              }
+            }
+            return true;
+          }));
+          assert(isEnum && cnt == (hevcMode ? 2u : 33u));
+          sawEnum = true;
+        }
+        return true;
+      }));
+      assert(sawEnum);
+    }
     Plist cp; int outNode = -1;
     assert(st.copyProperty("H264EntropyMode", true, cp, outNode) == -12900);
 
-    // Verify Epba pixel formats: H.264 exposes 420v/420f (128 B stride);
-    // HEVC exposes 420v/420f + x420/xf20 (256 B stride) so 8-bit and Main10 profiles set post-Create both work.
+    // Verify Epba pixel formats: omit PlaneAlignment and use BytesPerRowAlignment=16
+    // so standard macOS IOSurfaces (offset 0x200) bypass userspace VTPixelTransfer copy.
     for (bool hevcMode : {false, true}) {
       Plist ep; uint8_t eb[512];
       const uint32_t en = ep.write(pixelBufferAttributes(ep, 1920, 1080, hevcMode), eb, sizeof eb);
       PlistView epv; assert(epv.parse(eb, en));
-      bool sawX420 = false, sawXf20 = false, saw420v = false, saw420f = false;
+      bool sawX420 = false, sawXf20 = false, saw420v = false, saw420f = false, sawPlaneAlign = false;
       int64_t alignVal = 0;
       assert(epv.forEachDict(epv.topObject, [&](const char *k, uint64_t v) {
         if (!strcmp(k, "PixelFormatType")) {
@@ -466,9 +546,10 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
           }
         }
         if (!strcmp(k, "BytesPerRowAlignment")) assert(epv.asInt(v, alignVal));
+        if (!strcmp(k, "PlaneAlignment")) sawPlaneAlign = true;
         return true;
       }));
-      assert(alignVal == (hevcMode ? 256 : 128));
+      assert(alignVal == 16 && !sawPlaneAlign);
       assert(saw420v && saw420f);
       if (hevcMode) assert(sawX420 && sawXf20);
       else          assert(!sawX420 && !sawXf20);
@@ -757,6 +838,43 @@ void testSurfaceCopy()
     assert(copySurfaceToRaw(s, src.data(), g, raw.data(), uint32_t(raw.size())));
     for (uint32_t y = 0; y < 240; ++y)
       for (uint32_t x = 0; x < 320; ++x) assert(raw[y * g.stride + x] == src[y * srcStride + x * 2 + 1]);
+
+    // Padded decoder output (e.g. ExtendedPixelsBottom=16: 320x256 for 320x240 active) is accepted;
+    // excessive padding or undersized planes are rejected.
+    vtcontract::Surface padded{};
+    padded.format = cc("420v");
+    padded.planes = 2;
+    padded.plane[0] = {384, 256, 512, 384, 0};
+    padded.plane[1] = {192, 128, 512 + 384 * 256, 384, 0};
+    padded.size = 512 + 384 * 384;
+    assert(validEncodeSurface(padded, 320, 240));
+    std::vector<uint8_t> padSrc(size_t(padded.size), 0x44);
+    assert(copySurfaceToRaw(padded, padSrc.data(), g, raw.data(), uint32_t(raw.size())));
+    assert(raw[0] == 0x44 && raw[g.uvOffset] == 0x44);
+    padded.plane[0].height = 400; // exceeds coded padding bound
+    assert(!validEncodeSurface(padded, 320, 240));
+    padded.plane[0].height = 238; // smaller than active height
+    assert(!validEncodeSurface(padded, 320, 240));
+    // Verify vtcontract::surface() invariants enforced via validEncodeSurface():
+    // overlapping Y/UV planes, odd plane-0 height, mismatched plane-1 dimensions, and odd 10-bit alignment.
+    {
+      vtcontract::Surface bad = padded;
+      bad.plane[0] = {384, 256, 512, 384, 0};
+      bad.plane[1] = {192, 128, 512 + 384 * 100, 384, 0}; // overlaps Y plane
+      assert(!validEncodeSurface(bad, 320, 240));
+      bad.plane[1].offset = 512 + 384 * 256;
+      bad.plane[0].height = 241; // odd plane-0 height
+      assert(!validEncodeSurface(bad, 320, 240));
+      bad.plane[0].height = 256;
+      bad.plane[1].width = 160; // != plane[0].width / 2
+      assert(!validEncodeSurface(bad, 320, 240));
+      vtcontract::Surface bad10{};
+      bad10.format = cc("x420"); bad10.planes = 2;
+      bad10.plane[0] = {320, 240, 1, 640, 0}; // odd 10-bit offset
+      bad10.plane[1] = {160, 120, 1 + 640 * 240, 640, 0};
+      bad10.size = 1 + 640 * 360;
+      assert(!validEncodeSurface(bad10, 320, 240, 10));
+    }
   }
   std::printf("vt_enc_host: NV12 420v/420f & P010 x420/xf20 active-plane copy PASS\n");
 }

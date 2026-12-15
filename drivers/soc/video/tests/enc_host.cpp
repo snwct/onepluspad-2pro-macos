@@ -27,8 +27,8 @@ void testGeometryAndArena()
   assert(!g.configure(128, 126));
   assert(!g.configure(129, 128));
   assert(!g.configure(128, 129));
-  assert(!g.configure(3842, 2160));
-  assert(!g.configure(3840, 2162));
+  assert(!g.configure(4098, 2160));
+  assert(!g.configure(4096, 2162));
 
   struct Case {
     uint32_t w, h;
@@ -44,6 +44,9 @@ void testGeometryAndArena()
     {3840, 2160, false, false, 212},
     {3840, 2160, true, false, 180},
     {3840, 2160, true, true, 210},
+    {4096, 2160, false, false, 230},
+    {4096, 2160, true, false, 196},
+    {4096, 2160, true, true, 224},
   };
   // Verify Arena ceiling enforcement: 4K Stage 2 + CQ exceeds 256 MiB and must be rejected.
   assert(g.configure(3840, 2160, false, true));
@@ -134,6 +137,9 @@ void testGeometryAndArena()
     {3840, 2160, false, false, 2},
     {3840, 2160, true, false, 2},
     {3840, 2160, true, true, 2},
+    {4096, 2160, false, false, 2},
+    {4096, 2160, true, false, 2},
+    {4096, 2160, true, true, 2},
   };
   for (const auto &c : cases10) {
     assert(g.configure(c.w, c.h, c.s1, c.cq, true, 10));
@@ -152,7 +158,8 @@ void testGeometryAndArena()
                   g.inputSlots, double(l10.bytes) / (1024.0 * 1024.0), g.raw, g.bin, g.dpb);
     }
   }
-  std::printf("enc_host: geometry & 256 MiB SMMU arena PASS (%zu AVC+HEVC + 6 HEVC10 configs)\n", sizeof(cases) / sizeof(cases[0]));
+  std::printf("enc_host: geometry & 256 MiB SMMU arena PASS (%zu AVC+HEVC + %zu HEVC10 configs)\n",
+              sizeof(cases) / sizeof(cases[0]), sizeof(cases10) / sizeof(cases10[0]));
 }
 
 struct RecordedPkt {

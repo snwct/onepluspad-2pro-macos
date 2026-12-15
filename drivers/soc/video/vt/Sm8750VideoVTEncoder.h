@@ -285,7 +285,8 @@ struct EncSettings {
   // VideoToolbox max frame delay count (-1 = unset / default).
   int32_t maxFrameDelayCount = -1;
   uint32_t hfiProfile = 4;   // AVC: 0=BL, 1=CBL, 2=Main, 4=High, 5=CHigh; HEVC: 0=Main, 2=Main10
-  uint32_t hfiLevel = 0;     // 0 => auto from geometry & fps
+  static constexpr uint32_t kAutoLevel = UINT32_MAX;
+  uint32_t hfiLevel = kAutoLevel; // kAutoLevel => auto from geometry & fps
   uint32_t bitDepth = 8;     // 8 (NV12) or 10 (HEVC Main10 P010)
   int32_t cabacOverride = -1;
   bool realTime = false;
@@ -301,7 +302,7 @@ struct EncSettings {
   void configureCodec(bool isHevc)
   {
     hevc = isHevc;
-    hfiLevel = 0;
+    hfiLevel = kAutoLevel;
     bitDepth = 8;
     if (isHevc) {
       hfiProfile = 0; // HEVC Main (8-bit), matching Sm8750VideoHEVC.h hfiProfile()
@@ -315,15 +316,16 @@ struct EncSettings {
 
   static uint32_t autoLevel(uint32_t w, uint32_t h, uint32_t fps)
   {
-    // HFI_H264_LEVEL_* enums (Linux iris_hfi_gen2_defines.h):
-    // L3.1=9, L4.0=11, L4.1=12, L4.2=13, L5.0=14, L5.1=15, L5.2=16.
+    // HFI_H264_LEVEL_* enums (Linux iris_hfi_gen2_defines.h) & ITU-T H.264 Table A-1:
+    // L3.1=9, L4.0=11, L4.2=13, L5.1=15, L5.2=16 (MaxMBPS 2,073,600), L6.0=17 (4K120).
     const uint64_t mbs = ((uint64_t(w) + 15) / 16) * ((uint64_t(h) + 15) / 16);
     const uint64_t mbps = mbs * (fps ? fps : 30);
-    if (mbs <= 3600 && mbps <= 108000) return 9;    // Level 3.1 (720p30)
-    if (mbs <= 8192 && mbps <= 245760) return 11;   // Level 4.0 (1080p30)
-    if (mbs <= 8704 && mbps <= 522240) return 13;   // Level 4.2 (1080p60)
-    if (mbs <= 36864 && mbps <= 983040) return 15;  // Level 5.1 (4K30)
-    return 16;                                      // Level 5.2 (4K60)
+    if (mbs <= 3600 && mbps <= 108000) return 9;     // Level 3.1 (720p30)
+    if (mbs <= 8192 && mbps <= 245760) return 11;    // Level 4.0 (1080p30)
+    if (mbs <= 8704 && mbps <= 522240) return 13;    // Level 4.2 (1080p60)
+    if (mbs <= 36864 && mbps <= 983040) return 15;   // Level 5.1 (4K30)
+    if (mbs <= 36864 && mbps <= 2073600) return 16;  // Level 5.2 (4K60)
+    return 17;                                       // Level 6.0 (4K120)
   }
 
   static uint32_t autoHevcLevel(uint32_t w, uint32_t h, uint32_t fps)
@@ -347,7 +349,7 @@ struct EncSettings {
     if (strncmp(p, "Main_", 5) == 0) { profile = 0; p += 5; }
     else if (strncmp(p, "Main10_", 7) == 0) { profile = 2; p += 7; }
     else return false;
-    if (!strcmp(p, "AutoLevel")) { level = 0; return true; }
+    if (!strcmp(p, "AutoLevel")) { level = kAutoLevel; return true; }
     if (!strcmp(p, "3_1")) { level = 4; return true; }
     if (!strcmp(p, "4_0")) { level = 5; return true; }
     if (!strcmp(p, "4_1")) { level = 6; return true; }
@@ -366,6 +368,8 @@ struct EncSettings {
     return 2000000u;
   }
 
+  // Exact Apple macOS SDK VTCompressionProperties.h kVTProfileLevel_H264_* set
+  // (excluding Extended, which Iris VPU 3.5 does not support).
   static bool parseProfileLevel(const char *s, uint32_t &profile, uint32_t &level)
   {
     if (!s || strncmp(s, "H264_", 5) != 0) return false;
@@ -377,8 +381,9 @@ struct EncSettings {
     else if (strncmp(p, "ConstrainedHigh_", 16) == 0) { profile = 5; p += 16; }
     else return false;
 
-    if (!strcmp(p, "AutoLevel")) { level = 0; return true; }
-    if (!strcmp(p, "1_3")) { level = 4; return true; }
+    if (!strcmp(p, "AutoLevel")) { level = kAutoLevel; return true; }
+    if (profile == 1 || profile == 5) return false;
+    if (profile == 0 && !strcmp(p, "1_3")) { level = 4; return true; }
     if (!strcmp(p, "3_0")) { level = 8; return true; }
     if (!strcmp(p, "3_1")) { level = 9; return true; }
     if (!strcmp(p, "3_2")) { level = 10; return true; }
@@ -462,7 +467,7 @@ struct EncSettings {
     p.height = height;
     p.fps = fps ? fps : 30;
     p.profile = hfiProfile;
-    p.level = hfiLevel ? hfiLevel : (hevc ? autoHevcLevel(width, height, p.fps) : autoLevel(width, height, p.fps));
+    p.level = (hfiLevel != kAutoLevel) ? hfiLevel : (hevc ? autoHevcLevel(width, height, p.fps) : autoLevel(width, height, p.fps));
     p.tier = 0;
     p.bitDepth = hevc ? bitDepth : 8u;
     p.cabac = hevc ? 0u : ((hfiProfile <= 1) ? 0u : (cabacOverride >= 0 ? uint32_t(cabacOverride) : 1u));
@@ -709,14 +714,14 @@ struct EncSettings {
 // VTCodecType is the 32-bit FourCC integer ('avc1' or 'hvc1'), not a string array.
 inline int inventoryEntry(vtwire::Plist &p, bool hevc = false)
 {
-  const int keys[] = {
+  const int keys[5] = {
     p.string("CMClassImplementationID"),
     p.string("CMClassImplementationName"),
     p.string("VTCodecName"),
     p.string("VTCodecType"),
     p.string("VTRating"),
   };
-  const int vals[] = {
+  const int vals[5] = {
     p.string(hevc ? kHevcEncoderId : kAvcEncoderId),
     p.string(hevc ? kHevcEncoderName : kAvcEncoderName),
     p.string(hevc ? "HEVC" : "H.264"),
@@ -743,6 +748,33 @@ inline int supportedProperties(vtwire::Plist &p, bool hevc = false)
   const int dStrRW = mk(vStr, vRW);
   const int dAnyRW = p.dict(&kRW, &vRW, 1);
 
+  // Exact macOS SDK VTCompressionProperties.h kVTProfileLevel_* values supported by this encoder.
+  static const char *const kHevcSdkLevels[] = {
+    "HEVC_Main_AutoLevel",
+    "HEVC_Main10_AutoLevel",
+  };
+  static const char *const kH264SdkLevels[] = {
+    "H264_Baseline_1_3", "H264_Baseline_3_0", "H264_Baseline_3_1", "H264_Baseline_3_2",
+    "H264_Baseline_4_0", "H264_Baseline_4_1", "H264_Baseline_4_2", "H264_Baseline_5_0",
+    "H264_Baseline_5_1", "H264_Baseline_5_2", "H264_Baseline_AutoLevel",
+    "H264_ConstrainedBaseline_AutoLevel",
+    "H264_Main_3_0", "H264_Main_3_1", "H264_Main_3_2", "H264_Main_4_0",
+    "H264_Main_4_1", "H264_Main_4_2", "H264_Main_5_0", "H264_Main_5_1",
+    "H264_Main_5_2", "H264_Main_AutoLevel",
+    "H264_High_3_0", "H264_High_3_1", "H264_High_3_2", "H264_High_4_0",
+    "H264_High_4_1", "H264_High_4_2", "H264_High_5_0", "H264_High_5_1",
+    "H264_High_5_2", "H264_High_AutoLevel",
+    "H264_ConstrainedHigh_AutoLevel",
+  };
+  const char *const *lvlList = hevc ? kHevcSdkLevels : kH264SdkLevels;
+  const unsigned plCount = hevc ? unsigned(sizeof(kHevcSdkLevels) / sizeof(kHevcSdkLevels[0]))
+                                : unsigned(sizeof(kH264SdkLevels) / sizeof(kH264SdkLevels[0]));
+  int plItems[33] = {};
+  for (unsigned i = 0; i < plCount; ++i) plItems[i] = p.string(lvlList[i]);
+  const int plKeys[3] = {kPT, kRW, p.string("SupportedValueList")};
+  const int plVals[3] = {p.string("Enumeration"), vRW, p.array(plItems, plCount)};
+  const int dProfileEnumRW = p.dict(plKeys, plVals, 3);
+
   const int keys[] = {
     p.string("UsingHardwareAcceleratedVideoEncoder"),
     p.string("ProfileLevel"),
@@ -764,7 +796,7 @@ inline int supportedProperties(vtwire::Plist &p, bool hevc = false)
     p.string("H264EntropyMode"),
   };
   const int vals[] = {
-    dBoolRO, dStrRW, dNumRW, dNumRW, dAnyRW, dNumRW,
+    dBoolRO, dProfileEnumRW, dNumRW, dNumRW, dAnyRW, dNumRW,
     dNumRW, dNumRW, dNumRW, dBoolRW, dBoolRW, dBoolRW,
     dStrRW, dStrRW, dStrRW, dNumRW, dBoolRW, dStrRW,
   };
@@ -772,6 +804,10 @@ inline int supportedProperties(vtwire::Plist &p, bool hevc = false)
 }
 
 // Build Epba source CVPixelBuffer attributes (8-bit NV12 420v/420f + HEVC 10-bit P010 x420/xf20).
+// Omit PlaneAlignment and keep BytesPerRowAlignment=16 (H.264 macroblock / 16-byte SIMD row
+// alignment) because copyPlaneRows() reads arbitrary linear plane offsets/strides directly into
+// the HFI RAW slot; advertising PlaneAlignment=4096 forces VideoToolbox to copy every standard
+// macOS IOSurface (offset 0x200) on the CPU via VTPixelTransferSession.
 inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t w, uint32_t h, bool hevc = false)
 {
   int fmts[4] = {};
@@ -787,18 +823,16 @@ inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t w, uint32_t h, bool 
     p.string("Height"),
     p.string("PixelFormatType"),
     p.string("BytesPerRowAlignment"),
-    p.string("PlaneAlignment"),
     p.string("IOSurfaceProperties"),
   };
   const int vals[] = {
     p.integer(int64_t(w)),
     p.integer(int64_t(h)),
     p.array(fmts, nFmt),
-    p.integer(hevc ? 256 : 128),
-    p.integer(4096),
+    p.integer(16),
     p.dict(nullptr, nullptr, 0),
   };
-  return p.dict(keys, vals, 6);
+  return p.dict(keys, vals, 5);
 }
 
 // -----------------------------------------------------------------------------
@@ -1365,20 +1399,15 @@ bool emitEemt(const uint8_t sessionUuid[16], uint64_t reqId, int64_t frameToken,
 }
 
 // Validate an incoming NV12 (420v/420f) or 10-bit P010 (x420/xf20) IOSurface for encoding.
+// Delegates layout, padding, alignment, and plane-non-overlap checks to vtcontract::surface()
+// while enforcing the encoder's active-frame dimension envelope.
 inline bool validEncodeSurface(const vtcontract::Surface &s, uint32_t width, uint32_t height, uint32_t bitDepth = 8)
 {
   (void)bitDepth;
-  const bool surf10 = (s.format == vtwire::cc("x420") || s.format == vtwire::cc("xf20"));
-  const bool fmtOk = surf10 || (s.format == vtwire::cc("420v") || s.format == vtwire::cc("420f"));
-  const uint64_t srcRowBytes = uint64_t(width) * (surf10 ? 2u : 1u);
-  return fmtOk && width >= session::EncGeometry::kMinWidth && height >= session::EncGeometry::kMinHeight &&
+  return width >= session::EncGeometry::kMinWidth && height >= session::EncGeometry::kMinHeight &&
          width <= session::EncGeometry::kMaxWidth && height <= session::EncGeometry::kMaxHeight &&
-         !((width | height) & 1) && s.size && s.size <= vtcontract::kMaxSurfaceBytes && s.planes == 2 &&
-         s.plane[0].width == width && s.plane[0].height == height &&
-         s.plane[1].width == width / 2 && s.plane[1].height == height / 2 &&
-         !s.plane[0].nonlinear && !s.plane[1].nonlinear &&
-         vtcontract::extent(s.plane[0].offset, s.plane[0].stride, height, srcRowBytes, s.size) &&
-         vtcontract::extent(s.plane[1].offset, s.plane[1].stride, height / 2, srcRowBytes, s.size);
+         !((width | height) & 1u) &&
+         vtcontract::surface(s, width, height, s.format);
 }
 
 inline void copyPlaneRows(uint8_t *dst, uint32_t dstStride, const uint8_t *src, uint64_t srcStride,

@@ -15,7 +15,8 @@ constexpr uint32_t Arp = 9;
 
 struct EncGeometry {
   static constexpr uint32_t kMinWidth = 128, kMinHeight = 128;
-  static constexpr uint32_t kMaxWidth = 3840, kMaxHeight = 2160;
+  // DCI 4K (4096x2160) encode envelope (Linux iris_platform_sm8750.c / VPU 3.5 256 MiB arena).
+  static constexpr uint32_t kMaxWidth = 4096, kMaxHeight = 2160;
   static constexpr unsigned kPipes = 4, kInputSlots = 4, kOutputSlots = 4;
   static constexpr unsigned kNumRef = 1, kNumRecon = kNumRef + 1;
   static constexpr uint32_t kArpBytes = 204800; // Linux iris_vpu_buffer.h HFI_BUFFER_ARP_ENC
