@@ -2470,3 +2470,20 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_tlbirange_and_ctr.c -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "kernel-pac-commpage-and-timebase"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/arm64-commpage-pac-and-timebase-fastpath.patch",
+  "tests/kernel/test_pac_commpage_and_timebase.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/arm64_commpage_timebase_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-commpage-pac-and-timebase-fastpath.patch"
+grep -q 'gARM_armv8_gpi' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-commpage-pac-and-timebase-fastpath.patch"
+grep -q 'arm64_timebase_from_counter' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-commpage-pac-and-timebase-fastpath.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_pac_commpage_and_timebase.c -o "$OUT/t"
+"$OUT/t"
+'''

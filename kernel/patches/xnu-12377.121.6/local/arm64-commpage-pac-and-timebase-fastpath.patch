@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snwct <108687061+snwct@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 05:32:14 +0800
+Subject: [PATCH] arm64: report architectural PAC in commpage and fast-path 5/4
+ timebase
+
+commpage_init_arm_optional_features_isar1() checked only Apple's
+implementation-defined ID_AA64ISAR1_EL1.{API,GPI} fields, leaving
+hw.optional.arm.FEAT_PAuth/PAuth2/FPAC/FPACCOMBINE, kHasFeatPAuth,
+kHasArmv8GPI, and hw.optional.armv8_gpi at 0 on cores that implement
+architectural QARMA5 (ISAR1.{APA,GPA}) or QARMA3 (ISAR2.{APA3,GPA3})
+pointer authentication, and causing sleh.c to misclassify PAuth2/FPAC
+faults. Decode max(APA, API, APA3) for FEAT_PAuth*, set FEAT_PACIMP
+when API != 0 || GPI != 0 per ARM DDI 0487 and stock XNU commpage.c,
+and decouple hw.optional.armv8_gpi from gARM_FEAT_PACIMP so GPA/GPI/GPA3
+all report generic PAC support. Keep FEAT_SPECRES gated on
+SCTLR_EL1.EnRCTX per XNU's contract so EL0 never executes trapped RCTX
+instructions.
+
+Also add a division-free fast path in timebase_from_counter() for the
+24 MHz / 19.2 MHz (5/4) ratio using counter + (counter >> 2) (proven
+bit-for-bit equivalent to (counter / 4) * 5 + (counter % 4) * 5 / 4
+for all uint64_t values) and compile-time constant 5/4 inverse scaling
+in ml_set_decrementer().
+
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+index e67ea79..d199088 100644
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -1186,7 +1186,8 @@ LEGACY_ARM_SYSCTL(neon, AdvSIMD);
+ LEGACY_ARM_SYSCTL(neon_hpfp, AdvSIMD_HPFPCvt);
+ LEGACY_ARM_SYSCTL(neon_fp16, FEAT_FP16);
+ LEGACY_ARM_SYSCTL(armv8_crc32, FEAT_CRC32);
+-LEGACY_ARM_SYSCTL(armv8_gpi, FEAT_PACIMP);
++SECURITY_READ_ONLY_LATE(int) gARM_armv8_gpi = 0;
++SYSCTL_INT(_hw_optional, OID_AUTO, armv8_gpi, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &gARM_armv8_gpi, 0, "");
+ LEGACY_ARM_SYSCTL(armv8_1_atomics, FEAT_LSE);
+ LEGACY_ARM_SYSCTL(armv8_2_fhm, FEAT_FHM);
+ LEGACY_ARM_SYSCTL(armv8_2_sha512, FEAT_SHA512);
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index 802a6bf..e74cf8d 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -72,6 +72,7 @@ static int commpage_cpus( void );
+ 
+ #if defined (__arm64__)
+ #include <arm64/proc_reg.h>
++#include <arm64/arm64_commpage_timebase_policy.h>
+ #include <pexpert/arm64/apt_msg.h>
+ #endif
+ 
+@@ -94,6 +95,7 @@ extern user32_addr_t commpage_text32_location;
+ #undef ARM_FEATURE_FLAG
+ 
+ extern int      gUCNormalMem;
++extern int      gARM_armv8_gpi;
+ 
+ void
+ commpage_populate(void)
+@@ -476,14 +478,15 @@ commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits)
+ {
+ 	uint64_t bits = 0;
+ 	uint64_t isar1 = __builtin_arm_rsr64("ID_AA64ISAR1_EL1");
++	uint64_t isar2 = __builtin_arm_rsr64("ID_AA64ISAR2_EL1");
+ 	uint64_t sctlr = __builtin_arm_rsr64("SCTLR_EL1");
++	arm64_pac_specres_features_t pac = arm64_decode_pac_specres(isar1, isar2, sctlr);
+ 
+-	if ((isar1 & ID_AA64ISAR1_EL1_SPECRES_MASK) >= ID_AA64ISAR1_EL1_SPECRES_EN &&
+-	    sctlr & SCTLR_EnRCTX) {
++	if (pac.specres) {
+ 		gARM_FEAT_SPECRES = 1;
+ 		bits |= kHasFeatSPECRES;
+ #ifdef HAS_SPECRES2
+-		if ((isar1 & ID_AA64ISAR1_EL1_SPECRES_MASK) >= ID_AA64ISAR1_EL1_SPECRES2_EN) {
++		if (pac.specres2) {
+ 			gARM_FEAT_SPECRES2 = 1;
+ 		}
+ #endif /* HAS_SPECRES2 */
+@@ -496,8 +499,11 @@ commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits)
+ 		gARM_FEAT_FRINTTS = 1;
+ 		bits |= kHasFeatFRINTTS;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_GPI_MASK) >= ID_AA64ISAR1_EL1_GPI_EN) {
++	if (pac.pacimp) {
+ 		gARM_FEAT_PACIMP = 1;
++	}
++	if (pac.generic_pac) {
++		gARM_armv8_gpi = 1;
+ 		bits |= kHasArmv8GPI;
+ 	}
+ 	if ((isar1 & ID_AA64ISAR1_EL1_LRCPC_MASK) >= ID_AA64ISAR1_EL1_LRCPC_EN) {
+@@ -516,17 +522,17 @@ commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits)
+ 		gARM_FEAT_JSCVT = 1;
+ 		bits |= kHasFeatJSCVT;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth_EN) {
++	if (pac.pauth) {
+ 		gARM_FEAT_PAuth = 1;
+ 		bits |= kHasFeatPAuth;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth2_EN) {
++	if (pac.pauth2) {
+ 		gARM_FEAT_PAuth2 = 1;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPAC_EN) {
++	if (pac.fpac) {
+ 		gARM_FEAT_FPAC = 1;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPACCOMBINE) {
++	if (pac.fpaccombine) {
+ 		gARM_FEAT_FPACCOMBINE = 1;
+ 	}
+ 	if ((isar1 & ID_AA64ISAR1_EL1_DPB_MASK) >= ID_AA64ISAR1_EL1_DPB_EN) {
+diff --git a/osfmk/arm64/arm64_commpage_timebase_policy.h b/osfmk/arm64/arm64_commpage_timebase_policy.h
+new file mode 100644
+index 0000000..cfa1aa8
+--- /dev/null
++++ b/osfmk/arm64/arm64_commpage_timebase_policy.h
+@@ -0,0 +1,115 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * Architectural PAC/SPECRES commpage feature decoding and exact 5/4 timebase
++ * counter scaling shared by osfmk/arm/commpage/commpage.c,
++ * osfmk/arm64/machine_routines.c, and host unit tests.
++ */
++#ifndef _ARM64_ARM64_COMMPAGE_TIMEBASE_POLICY_H_
++#define _ARM64_ARM64_COMMPAGE_TIMEBASE_POLICY_H_
++
++#ifndef __ASSEMBLER__
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define ARM64_ISAR1_APA_SHIFT      4u
++#define ARM64_ISAR1_API_SHIFT      8u
++#define ARM64_ISAR1_GPA_SHIFT      24u
++#define ARM64_ISAR1_GPI_SHIFT      28u
++#define ARM64_ISAR1_SPECRES_SHIFT  40u
++#define ARM64_ISAR2_GPA3_SHIFT     8u
++#define ARM64_ISAR2_APA3_SHIFT     12u
++#define ARM64_SCTLR_ENRCTX_BIT     (1ULL << 10)
++
++typedef struct {
++	bool pauth;
++	bool pauth2;
++	bool fpac;
++	bool fpaccombine;
++	bool pacimp;
++	bool generic_pac;
++	bool specres;
++	bool specres2;
++} arm64_pac_specres_features_t;
++
++/*
++ * Decode ARMv8.3-v8.8 Pointer Authentication (APA/API/APA3 and GPA/GPI/GPA3)
++ * and FEAT_SPECRES (gated on SCTLR_EL1.EnRCTX so EL0 never traps with SIGILL)
++ * per ARM DDI 0487.
++ */
++static inline arm64_pac_specres_features_t
++arm64_decode_pac_specres(uint64_t isar1, uint64_t isar2, uint64_t sctlr)
++{
++	uint64_t apa = (isar1 >> ARM64_ISAR1_APA_SHIFT) & 0xfULL;
++	uint64_t api = (isar1 >> ARM64_ISAR1_API_SHIFT) & 0xfULL;
++	uint64_t apa3 = (isar2 >> ARM64_ISAR2_APA3_SHIFT) & 0xfULL;
++	uint64_t gpa = (isar1 >> ARM64_ISAR1_GPA_SHIFT) & 0xfULL;
++	uint64_t gpi = (isar1 >> ARM64_ISAR1_GPI_SHIFT) & 0xfULL;
++	uint64_t gpa3 = (isar2 >> ARM64_ISAR2_GPA3_SHIFT) & 0xfULL;
++	uint64_t specres_ver = (isar1 >> ARM64_ISAR1_SPECRES_SHIFT) & 0xfULL;
++
++	uint64_t pauth_ver = apa;
++	if (api > pauth_ver) {
++		pauth_ver = api;
++	}
++	if (apa3 > pauth_ver) {
++		pauth_ver = apa3;
++	}
++
++	arm64_pac_specres_features_t out;
++	out.pauth = (pauth_ver >= 1ULL);
++	out.pauth2 = (pauth_ver >= 3ULL);
++	out.fpac = (pauth_ver >= 4ULL);
++	out.fpaccombine = (pauth_ver >= 5ULL);
++	/* ARM DDI 0487 & stock XNU commpage.c: FEAT_PACIMP covers IMPDEF API != 0 or GPI != 0. */
++	out.pacimp = (api >= 1ULL) || (gpi >= 1ULL);
++	out.generic_pac = (gpi >= 1ULL) || (gpa >= 1ULL) || (gpa3 >= 1ULL);
++	out.specres = (specres_ver >= 1ULL) && ((sctlr & ARM64_SCTLR_ENRCTX_BIT) != 0ULL);
++	out.specres2 = out.specres && (specres_ver >= 2ULL);
++	return out;
++}
++
++/*
++ * Scale hardware counter ticks by num/den (e.g., 24 MHz over 19.2 MHz = 5/4).
++ * For num == 5 && den == 4, write counter = 4q + r (0 <= r <= 3):
++ *   (counter / 4) * 5 + ((counter % 4) * 5) / 4 = 5q + floor(5r / 4)
++ *   = 5q + r = (4q + r) + q = counter + (counter >> 2)
++ * which is bit-for-bit identical in uint64_t arithmetic (including mod 2^64)
++ * and compiles to a single add-with-shift without division.
++ */
++static inline uint64_t
++arm64_timebase_from_counter(uint64_t counter, uint32_t num, uint32_t den)
++{
++	if (num == den) {
++		return counter;
++	}
++	if (__builtin_expect(num == 5u && den == 4u, 1)) {
++		return counter + (counter >> 2);
++	}
++	const uint64_t n = num, d = den;
++	return counter / d * n + counter % d * n / d;
++}
++
++/*
++ * Convert timebase decrementer ticks back to hardware counter ticks, rounded
++ * up so the timer fires at or after the requested deadline, clamped to INT32_MAX.
++ */
++static inline uint32_t
++arm64_decrementer_to_counter(uint32_t dec_value, uint32_t num, uint32_t den)
++{
++	uint64_t counter_value = dec_value;
++	if (num != den) {
++		if (__builtin_expect(num == 5u && den == 4u, 1)) {
++			counter_value = (counter_value * 4ULL + 4ULL) / 5ULL;
++		} else {
++			counter_value = (counter_value * (uint64_t)den + (uint64_t)num - 1ULL) / (uint64_t)num;
++		}
++		if (counter_value > 0x7fffffffULL) {
++			counter_value = 0x7fffffffULL;
++		}
++	}
++	return (uint32_t)counter_value;
++}
++
++#endif /* !__ASSEMBLER__ */
++#endif /* _ARM64_ARM64_COMMPAGE_TIMEBASE_POLICY_H_ */
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 44d6dcf..f184915 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -28,6 +28,7 @@
+ 
+ #include <arm64/machine_machdep.h>
+ #include <arm64/proc_reg.h>
++#include <arm64/arm64_commpage_timebase_policy.h>
+ #include <arm/machine_cpu.h>
+ #include <arm/cpu_internal.h>
+ #include <arm/cpuid.h>
+@@ -4081,12 +4082,7 @@ timebase_scaled(void)
+ static inline uint64_t
+ timebase_from_counter(uint64_t counter)
+ {
+-	const uint64_t num = ml_timebase_scale_num, den = ml_timebase_scale_den;
+-
+-	if (__probable(num == den)) {
+-		return counter;
+-	}
+-	return counter / den * num + counter % den * num / den;
++	return arm64_timebase_from_counter(counter, ml_timebase_scale_num, ml_timebase_scale_den);
+ }
+ 
+ /*
+@@ -4096,18 +4092,12 @@ void
+ ml_set_decrementer(uint32_t dec_value)
+ {
+ 	cpu_data_t      *cdp = getCpuDatap();
+-	uint64_t        counter_value = dec_value;
++	uint64_t        counter_value;
+ 
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+ 	cdp->cpu_decrementer = dec_value;
+ 
+-	if (timebase_scaled()) {
+-		/* Counter ticks, rounded up: the timer fires at the deadline or just after it, never before. */
+-		counter_value = (counter_value * ml_timebase_scale_den + ml_timebase_scale_num - 1) / ml_timebase_scale_num;
+-		if (counter_value > 0x7fffffff) {
+-			counter_value = 0x7fffffff;
+-		}
+-	}
++	counter_value = arm64_decrementer_to_counter(dec_value, ml_timebase_scale_num, ml_timebase_scale_den);
+ 
+ 	if (cdp->cpu_set_decrementer_func) {
+ 		cdp->cpu_set_decrementer_func((uint32_t)counter_value);
