@@ -750,6 +750,15 @@ c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "thermal-membw"
+paths = ["drivers/soc/thermal/", "drivers/common/include/Sm8750MmVotes.h", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/soc/thermal/board-header.py boards/erhai/board.toml "$OUT/ErhaiThermalConnectors.h"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/thermal -I"$OUT" -Idrivers/common/include drivers/soc/thermal/tests/membw.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "torch-core"
 paths = ["drivers/soc/torch/", "drivers/common/include/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/torch -Idrivers/common/include drivers/soc/torch/tests/torch_host.cpp -o $OUT/t && $OUT/t"

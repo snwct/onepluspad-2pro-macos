@@ -463,6 +463,10 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'camera', 'backlight', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [thermal] edit')
 
+        # 1b. Changing [adsp] cmd_db invalidates thermal_version() (ErhaiThermalConnectors.h).
+        board_path.write_text(original.replace('cmd_db = 0x81c60000', 'cmd_db = 0x81c80000'))
+        self.assertNotEqual(snap()['thermal'], base['thermal'])
+
         # 2. Changing [display.backlight] affects backlight, NOT turnip or touch.
         board_path.write_text(original.replace('default_level = 913', 'default_level = 900'))
         s = snap()

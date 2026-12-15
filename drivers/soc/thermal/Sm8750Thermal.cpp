@@ -7,6 +7,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -20,9 +21,11 @@
 #include <sys/reboot.h>
 #include <sys/sysctl.h>
 #include <machine/machine_routines.h>
+#include <Sm8750PowerContract.h>
 #include "Scmi.h"
+#include "Sm8750MemBw.h"
 #include "PmicAdc.h"
-#include "ErhaiThermalConnectors.h"   // generated from boards/erhai/board.toml [thermal] (board-header.py)
+#include "ErhaiThermalConnectors.h"   // generated from boards/erhai/board.toml [thermal] and [adsp] (board-header.py)
 #include "Governor.h"
 #include "ThermalEnvelope.h"
 using namespace sm8750thermal;
@@ -35,6 +38,8 @@ uint32_t erhai_gpu_levels_khz(uint32_t *khz, uint32_t capacity);
 // The reported thermal state (envelope::Stage), -1 while unknown: before the first poll and after stop.
 volatile int32_t sm8750_thermal_state = -1;
 int reboot_kernel(int howto, char *message);
+struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
+int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
 }
 
 namespace {
@@ -152,6 +157,11 @@ bool gpuCeiling(unsigned khz) {
     service->release();
     return ret == kIOReturnSuccess;
 }
+int rpmhWrite(void *, uint32_t state, const membw::RpmhCmd *cmds, uint32_t count) {
+    if (!cmds || count != 1u) return -22;
+    const sm8750_rpmh_cmd cmd{cmds[0].addr, cmds[0].data, cmds[0].wait};
+    return sm8750_rpmh_write_batch(state, &cmd, 1u);
+}
 }
 // The last good reading of the connector thermistor `name` (board.toml [thermal]) and its uptime in ms: 0, or -61 for
 // a channel without one (not read yet, or failed for the boot), -2 for a name that is not a connector.
@@ -178,6 +188,10 @@ class Sm8750Thermal : public IOService {
     MmioMap fcSetChanMap[2], fcSetDbMap[2], fcGetMap[2];
     adc::Adc adc;
     bool adcReady = false;
+    IOLock *memBwLock = nullptr;
+    membw::Controller memBw{};
+    struct { bool valid = false, ready = false; uint32_t ddrKhz = 0, llccKhz = 0, ddrVote = 0, llccVote = 0, lastError = 0; uint64_t updates = 0, errors = 0; } publishedMemBw{};
+    uint32_t lastDemandKhz[2]{};
     scmi::Channel channel;
     scmi::Domain domains[2]{};
     scmi::FastChannel fcGet[2]{};
@@ -200,6 +214,7 @@ class Sm8750Thermal : public IOService {
     const OSSymbol *symCpuPowerLimits = nullptr;
     adc::Err connectorErr[sizeof(adc::connectors) / sizeof(adc::connectors[0])]{};
     bool halting = false, attached = false;
+    bool powerJoined = false, suspended = false;
     uint64_t polls = 0;
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *timer = nullptr;
@@ -207,6 +222,10 @@ class Sm8750Thermal : public IOService {
     bool prepareHardware();
     void startPolling();
     void initScmi();
+    void initMemBw();
+    void publishMemBw(const membw::Controller &snap);
+    void updateMemBw(uint32_t goldKhz, bool goldActive, uint32_t primeKhz, bool primeActive);
+    void withdrawMemBw(bool setSuspended);
     void initAdc();
     void readConnectors();
     void publishThermalPressure(envelope::Stage stage, uint32_t speedLimitPct, int peakCpuDeciC);
@@ -217,6 +236,7 @@ class Sm8750Thermal : public IOService {
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    IOReturn setPowerState(unsigned long state, IOService *whatDevice) override;
 };
 OSDefineMetaClassAndStructors(Sm8750Thermal, IOService)
 
@@ -323,6 +343,63 @@ void Sm8750Thermal::initScmi() {
         setProperty("cpu-mode2-disabled-reason", fastSwitchReason);
         IOLog("Sm8750Thermal: mode 2 unavailable (%s); running in mode 0\n", fastSwitchReason);
     }
+}
+
+void Sm8750Thermal::publishMemBw(const membw::Controller &snap) {
+    auto &p = publishedMemBw;
+    auto set32 = [&](const char *k, uint32_t &dst, uint32_t v) { if (!p.valid || dst != v) { setProperty(k, v, 32); dst = v; } };
+    auto set64 = [&](const char *k, uint64_t &dst, uint64_t v) { if (!p.valid || dst != v) { setProperty(k, v, 64); dst = v; } };
+    if (!p.valid || p.ready != snap.ready) { setProperty("membw-ready", snap.ready); p.ready = snap.ready; }
+    set32("membw-ddr-khz", p.ddrKhz, snap.ddrKhz);
+    set32("membw-llcc-khz", p.llccKhz, snap.llccKhz);
+    set32("membw-ddr-vote", p.ddrVote, snap.ddrVote);
+    set32("membw-llcc-vote", p.llccVote, snap.llccVote);
+    set64("membw-updates", p.updates, snap.updates);
+    set64("membw-errors", p.errors, snap.errors);
+    set32("membw-last-error", p.lastError, uint32_t(snap.lastError));
+    p.valid = true;
+}
+void Sm8750Thermal::initMemBw() {
+    static_assert((membw::kCmdDbPa & 3u) == 0 && (membw::kCmdDbBytes & 3u) == 0, "cmd-db must be 4-byte aligned");
+    uint8_t *db = static_cast<uint8_t *>(IOMallocData(membw::kCmdDbBytes));
+    IODeviceMemory *mem = db ? IODeviceMemory::withRange(membw::kCmdDbPa, membw::kCmdDbBytes) : nullptr;
+    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapInhibitCache) : nullptr;
+    OSSafeReleaseNULL(mem);
+    int rc = -12;
+    if (map) {
+        const auto *words = reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress());
+        for (uint32_t i = 0; i + 4 <= membw::kCmdDbBytes; i += 4) {
+            const uint32_t w = words[i / 4];
+            memcpy(db + i, &w, 4);
+        }
+        OSSafeReleaseNULL(map);
+        rc = memBw.init(db, membw::kCmdDbBytes);
+    }
+    if (db) IOFreeData(db, membw::kCmdDbBytes);
+    IOLockLock(memBwLock);
+    publishMemBw(memBw);
+    IOLockUnlock(memBwLock);
+    if (!rc)
+        IOLog("Sm8750Thermal: membw MC4 %#x (u=%u w=%u vcd=%u), SH5 %#x (u=%u w=%u vcd=%u)\n",
+              memBw.mc4.addr, memBw.mc4.unit, memBw.mc4.width, memBw.mc4.vcd,
+              memBw.sh5.addr, memBw.sh5.unit, memBw.sh5.width, memBw.sh5.vcd);
+    else
+        IOLog("Sm8750Thermal: membw unavailable (%d)\n", rc);
+}
+void Sm8750Thermal::updateMemBw(uint32_t goldKhz, bool goldActive, uint32_t primeKhz, bool primeActive) {
+    if (!memBwLock) return;
+    IOLockLock(memBwLock);
+    memBw.update(goldKhz, goldActive, primeKhz, primeActive, rpmhWrite, nullptr);
+    publishMemBw(memBw);
+    IOLockUnlock(memBwLock);
+}
+void Sm8750Thermal::withdrawMemBw(bool setSuspended) {
+    if (!memBwLock) return;
+    IOLockLock(memBwLock);
+    if (setSuspended) memBw.suspended = true;
+    memBw.withdraw(rpmhWrite, nullptr);
+    publishMemBw(memBw);
+    IOLockUnlock(memBwLock);
 }
 
 void Sm8750Thermal::initAdc() {
@@ -442,6 +519,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     const uint32_t reqKhz = (taskDemand && !critical)
         ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d)
         : 0;
+    lastDemandKhz[d] = reqKhz;
 
     int status = 0;
     if (schedState.fcSet[d].ready()) {
@@ -527,6 +605,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
 }
 
 void Sm8750Thermal::poll() {
+    if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE)) return;
     const uint64_t tickNum = polls++;
     const bool doXo = adcReady && shouldPollXo(tickNum);
     const bool doLog = shouldLog(tickNum);
@@ -581,13 +660,14 @@ void Sm8750Thermal::poll() {
             }
         }
         publishThermalPressure(envelope::Stage::Critical, speedPct, erhai::criticalMilliC / 100);
+        withdrawMemBw(false);
         adreno830_dcvs_park();
         if (!halting) {
             halting = true;
             IOLog("Sm8750Thermal: critical trip, requesting halt\n");
             thread_call_enter(shutdownCall);
         }
-        timer->setTimeoutMS(1000);
+        if (!__atomic_load_n(&suspended, __ATOMIC_ACQUIRE)) timer->setTimeoutMS(1000);
         return;
     }
     if (doXo) {
@@ -613,16 +693,21 @@ void Sm8750Thermal::poll() {
         readConnectors();
     }
     const uint64_t now = mach_absolute_time();
-    uint32_t speedPct = 100u;
+    uint32_t speedPct = 100u, curKhz[2]{};
+    bool active[2]{};
+    const bool schedMode = taskDemand && __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) == 2;
     for (unsigned d = 0; d < 2; ++d) {
         if (!domains[d].count) continue;
         const unsigned state = zones.cdev[d].state;
         const unsigned level = envelope::cpuCeilingLevel(domains[d], state);
         scaleCpu(d, level, state, now, false);
+        curKhz[d] = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
+        active[d] = membw::clusterActive(curKhz[d], lastDemandKhz[d], domains[d].levels[0].khz, schedMode);
         const uint32_t pct = envelope::cpuSpeedLimitPercent(domains[d].levels[level].khz,
                                                             domains[d].levels[domains[d].count - 1].khz);
         if (pct < speedPct) speedPct = pct;
     }
+    updateMemBw(curKhz[0], active[0], curKhz[1], active[1]);
     const unsigned gpuState = zones.cdev[envelope::kGpu].state;
     const uint32_t gpuCap = envelope::gpuCeilingKhz(gpuLevels, gpuLevelCount, gpuState);
     gpuVote.update(gpuCap, gpuCap, gpuCeiling, adreno830_dcvs_park_if_above);
@@ -636,7 +721,7 @@ void Sm8750Thermal::poll() {
         IOLog("Sm8750Thermal: thermal state %d (CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz)\n",
               sm8750_thermal_state, hottestDeciC[0], hottestDeciC[1], zones.cdev[0].state, zones.cdev[1].state,
               hottestDeciC[2], gpuState, gpuCap);
-    timer->setTimeoutMS(kThermalPeriodMs);
+    if (!__atomic_load_n(&suspended, __ATOMIC_ACQUIRE)) timer->setTimeoutMS(kThermalPeriodMs);
 }
 
 void Sm8750Thermal::cleanup() {
@@ -669,6 +754,7 @@ void Sm8750Thermal::cleanup() {
     for (auto &r : tm) r.close();
     for (auto &r : spmi) r.close();
     shm.close(); mbox.close();
+    if (memBwLock) { IOLockFree(memBwLock); memBwLock = nullptr; }
 }
 
 bool Sm8750Thermal::prepareHardware() {
@@ -680,11 +766,12 @@ bool Sm8750Thermal::prepareHardware() {
     loop = IOWorkLoop::workLoop();
     timer = IOTimerEventSource::timerEventSource(this, tick);
     shutdownCall = thread_call_allocate(halt, nullptr);
+    memBwLock = IOLockAlloc();
     symThermalWarning = OSSymbol::withCStringNoCopy(kIOPMThermalLevelWarningKey);
     symCpuPowerLimits = OSSymbol::withCStringNoCopy(kIOPMCPUPowerLimitsKey);
     if (const auto *topo = ml_get_topology_info(); topo && topo->num_cpus)
         onlineCpuCount = topo->num_cpus;
-    const bool ready = loop && timer && shutdownCall &&
+    const bool ready = loop && timer && shutdownCall && memBwLock &&
                      loop->addEventSource(timer) == kIOReturnSuccess;
     __atomic_store_n(&attached, ready, __ATOMIC_RELEASE);
     if (!ready) {
@@ -692,6 +779,7 @@ bool Sm8750Thermal::prepareHardware() {
         return false;
     }
     initScmi();
+    initMemBw();
     for (auto *oid : controls) sysctl_register_oid(oid);
     for (unsigned d = 0; d < 2; ++d) {
         schedState.domains[d] = domains[d];
@@ -741,17 +829,40 @@ void Sm8750Thermal::startPolling() {
     applyClassPolicy();
     initAdc();
     IOLog("Sm8750Thermal: XO conversion %s\n", adcReady ? "available" : "unavailable");
+    powerJoined = sm8750power::join(this) == kIOReturnSuccess;
+    if (!powerJoined) PMstop();
     timer->setTimeoutMS(1);
     registerService();
+}
+
+IOReturn Sm8750Thermal::setPowerState(unsigned long state, IOService *) {
+    if (state == sm8750power::kOff) {
+        __atomic_store_n(&suspended, true, __ATOMIC_RELEASE);
+        if (timer && __atomic_load_n(&attached, __ATOMIC_ACQUIRE)) timer->cancelTimeout();
+        withdrawMemBw(true);
+        return sm8750power::kAckNow;
+    }
+    bool wasSuspended = false;
+    if (memBwLock) {
+        IOLockLock(memBwLock);
+        wasSuspended = memBw.suspended;
+        memBw.suspended = false;
+        IOLockUnlock(memBwLock);
+    }
+    __atomic_store_n(&suspended, false, __ATOMIC_RELEASE);
+    if (wasSuspended && timer && __atomic_load_n(&attached, __ATOMIC_ACQUIRE)) timer->setTimeoutMS(1);
+    return sm8750power::kAckNow;
 }
 #include "ThermalServiceStart.inc"
 
 void Sm8750Thermal::stop(IOService *provider) {
+    if (powerJoined) { PMstop(); powerJoined = false; }
     if (taskDemand) unregisterPerfcontrol();
     if (__atomic_exchange_n(&attached, false, __ATOMIC_ACQ_REL)) {
         timer->cancelTimeout();
         loop->removeEventSource(timer);
     }
+    withdrawMemBw(true);
     taskDemand = false;
     for (unsigned i = sizeof(controls) / sizeof(controls[0]); i > 0; --i) sysctl_unregister_oid(controls[i - 1]);
     for (unsigned d = 0; d < 2; ++d) {

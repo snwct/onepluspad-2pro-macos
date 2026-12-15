@@ -397,7 +397,8 @@ def wifi_tools():
 
 def thermal_version():
     state = hashlib.sha256(audio_tools()['compiler_inputs']('thermal'))
-    board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['thermal']
+    full = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
+    board = {'thermal': full['thermal'], 'cmd_db': full['adsp']['cmd_db'], 'cmd_db_size': full['adsp']['cmd_db_size']}
     state.update(json.dumps(board, sort_keys=True).encode())
     for path in sorted((REPO / 'drivers/soc/thermal').rglob('*')):
         if path.is_file() and path.suffix in ('.cpp', '.h', '.json', '.py'):
