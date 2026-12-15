@@ -70,6 +70,7 @@
 // until the next boot, which is what an attended bring-up level should do to the battery. The stop waits for the ladder's own
 // thread instead of racing it, so setPowerState answers with a deadline and acknowledges when it is done.
 #include <IOKit/IOService.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <LogLine.h>
@@ -4256,7 +4257,8 @@ sm8750_wifi_queue_handler gQueueHandler;
 bool gTxWaiting;              // under gTxLock
 bool gAwdlWorkPending;        // under gTxLock
 uint32_t gTxBudget, gNoBuffer, gRingFull, gTxStalls, gTxResumes;
-bool gNetAttached, gNetToldUp, gNetToldAny;
+bool gNetAttached, gNetToldAny;
+int gNetToldState = SM8750_WIFI_LINK_DOWN;
 NetQueue gTxQueue;       // frames of en0 and EAPOL frames of the port, for the ladder's thread to send
 uint32_t gNetSendDown, gNetSendFull, gNetSendSize, gNetSendOk;   // sm8750_wifi_net_send's answers (atomics)
 
@@ -4316,13 +4318,19 @@ void allocateLists()
        kScanEntriesMax, gTxQueue.slots, kNetQueueSlots,
        gLink.scan.capacity < kScanEntriesMax || gTxQueue.slots < kNetQueueSlots ? ": an allocation was refused" : "");
 }
-// The association as the other threads may read it (under gNetLock): what EAPOL_TX's frame needs and what a request must name.
+// The association as the other threads may read it (under gNetLock): what EAPOL_TX's frame needs,
+// what a request must name, and the atomic BSSID/SSID/auth identity for sm8750_wifi_assoc_snapshot().
 struct NetLink {
-  uint32_t state = SM8750_WIFI_8021X_STATE_IDLE, generation = 0, rateMbps = 0;
+  uint32_t state = SM8750_WIFI_8021X_STATE_IDLE, generation = 0, joinGeneration = 0, rateMbps = 0;
   uint8_t own[6] = {}, bssid[6] = {};
+  uint8_t ssidLength = 0;
+  uint8_t ssid[SM8750_WIFI_ASSOC_SSID_MAX] = {};
+  uint8_t authType = SM8750_WIFI_AUTH_OPEN;
   bool txEapol = false, txData = false;   // EAPOL frames may go out (associated); every frame may (authorized)
+  bool enterprise = false, eapReady = false;
 };
 NetLink gNetLink;
+IOService *gLevel7Owner;
 // The port (under gPortLock).
 kern_ctl_ref gCtlRef;
 bool gCtlRegistered;
@@ -4430,14 +4438,39 @@ extern "C" int sm8750_wifi_assoc_snapshot(struct sm8750_wifi_assoc_snapshot *out
   // its WPA2 port is still running, 1 only after authorization, 9 for a
   // timeout/no-answer, and 2 for every other completed failure.
   const bool live = gUserControl.allowed(gUserControl.read()) && stationLinkLive();
-  out->associated = live && gSta.vdevUp;
+  NetLink linkSnap;
+  if (gNetLock) {
+    IOLockLock(gNetLock);
+    linkSnap = gNetLink;
+    IOLockUnlock(gNetLock);
+  }
+  const bool staEnt = staEnterpriseActive(gSta);
+  const bool entReady = !staEnt || (linkSnap.state != SM8750_WIFI_8021X_STATE_IDLE && linkSnap.generation != 0 &&
+                                    linkSnap.enterprise && linkSnap.eapReady &&
+                                    (!request.nativeOwner || linkSnap.joinGeneration == stationGeneration));
+  out->associated = live && gSta.vdevUp && entReady;
   out->authorized = out->associated && gSta.authorized && (!request.nativeOwner || nativeResult == 1);
   if (out->associate_result == 1 && !out->authorized) out->associate_result = 2;
   out->state = out->associated ? (out->authorized ? 4 : 3) : 0;
   if (!out->associated) return 0;
-  out->ssid_length = gSta.choice.net.ssidLength <= SM8750_WIFI_ASSOC_SSID_MAX ? gSta.choice.net.ssidLength : SM8750_WIFI_ASSOC_SSID_MAX;
-  for (uint32_t i = 0; i < out->ssid_length; ++i) out->ssid[i] = gSta.choice.net.ssidRaw[i];
-  for (unsigned i = 0; i < 6; ++i) out->bssid[i] = gSta.bssid[i];
+  const bool linkSnapLive = linkSnap.state != SM8750_WIFI_8021X_STATE_IDLE && linkSnap.generation != 0;
+  out->link_generation = linkSnapLive ? linkSnap.generation : 0u;
+  if (linkSnapLive) {
+    out->ssid_length = linkSnap.ssidLength <= SM8750_WIFI_ASSOC_SSID_MAX ? linkSnap.ssidLength : SM8750_WIFI_ASSOC_SSID_MAX;
+    for (uint32_t i = 0; i < out->ssid_length; ++i) out->ssid[i] = linkSnap.ssid[i];
+    for (unsigned i = 0; i < 6; ++i) out->bssid[i] = linkSnap.bssid[i];
+    out->auth_type = linkSnap.authType;
+  } else {
+    out->ssid_length = gSta.choice.net.ssidLength <= SM8750_WIFI_ASSOC_SSID_MAX ? gSta.choice.net.ssidLength : SM8750_WIFI_ASSOC_SSID_MAX;
+    for (uint32_t i = 0; i < out->ssid_length; ++i) out->ssid[i] = gSta.choice.net.ssidRaw[i];
+    for (unsigned i = 0; i < 6; ++i) out->bssid[i] = gSta.bssid[i];
+    out->auth_type = gSta.saeActive ? SM8750_WIFI_AUTH_WPA3_SAE
+                     : gSta.akm == kRsnAkm8021xSha256 ? SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256
+                     : gSta.akm == kRsnAkm8021x ? SM8750_WIFI_AUTH_WPA2_ENTERPRISE
+                     : gSta.akm == kRsnAkmPskSha256 ? SM8750_WIFI_AUTH_WPA2_PSK_SHA256
+                     : gSta.rsn ? SM8750_WIFI_AUTH_WPA2_PSK
+                                : SM8750_WIFI_AUTH_OPEN;
+  }
   out->channel = uint16_t(gSta.choice.channel ? gSta.choice.channel : gSta.choice.net.channel);
   out->frequency_mhz = gSta.choice.freq ? gSta.choice.freq : gSta.choice.net.freq;
   const int32_t beacons = __atomic_load_n(&gL8.rssiDbm, __ATOMIC_RELAXED);
@@ -4450,7 +4483,6 @@ extern "C" int sm8750_wifi_assoc_snapshot(struct sm8750_wifi_assoc_snapshot *out
   out->nss = metrics.nss;
   out->mcs = metrics.mcs;
   out->guard_interval_ns = metrics.guardIntervalNs;
-  out->auth_type = gSta.saeActive ? 4 : gSta.akm == kRsnAkmPskSha256 ? 3 : gSta.rsn ? 2 : 1;
   out->cipher = gSta.rsn ? (gSta.pairwise ? uint8_t(gSta.pairwise) : 4) : 0;
   return 0;
 }
@@ -4736,19 +4768,19 @@ void netLinkSnapshot(uint32_t state, bool txEapol, bool txData, uint32_t rateMbp
 }
 
 // en0's link, told on the ladder's thread (and once by the attach itself).
-void netTellLink(bool up)
+void netTellLink(int state)
 {
   if (!gNetCallLock) return;
   IOLockLock(gNetCallLock);
   IOLockLock(gNetLock);
   const bool attached = gNetAttached;
   const sm8750_wifi_net_client client = gNetClient;
-  const uint32_t rateMbps = up ? gNetLink.rateMbps : 0;
+  const uint32_t rateMbps = state == SM8750_WIFI_LINK_DATA ? gNetLink.rateMbps : 0;
   uint8_t mac[6];
   for (unsigned i = 0; i < 6; ++i) mac[i] = gNetLink.own[i];
   IOLockUnlock(gNetLock);
-  if (attached && client.link) client.link(client.ctx, up ? 1 : 0, mac, rateMbps);
-  gNetToldUp = up;
+  if (attached && client.link) client.link(client.ctx, state, mac, rateMbps);
+  __atomic_store_n(&gNetToldState, state, __ATOMIC_RELEASE);
   gNetToldAny = true;
   IOLockUnlock(gNetCallLock);
 }
@@ -4774,12 +4806,15 @@ extern "C" int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client 
   gQueueHandler = handler;
   gNetClient = *client;
   gNetAttached = true;
-  const bool up = gNetLink.txData;
-  const uint32_t rateMbps = up ? gNetLink.rateMbps : 0;
+  const int state = gNetLink.txData ? SM8750_WIFI_LINK_DATA
+                    : (gNetLink.enterprise && gNetLink.eapReady && gNetLink.txEapol) ? SM8750_WIFI_LINK_EAP
+                                                                                     : SM8750_WIFI_LINK_DOWN;
+  const uint32_t rateMbps = state == SM8750_WIFI_LINK_DATA ? gNetLink.rateMbps : 0;
   uint8_t mac[6];
   for (unsigned i = 0; i < 6; ++i) mac[i] = gNetLink.own[i];
   IOLockUnlock(gNetLock);
-  client->link(client->ctx, up ? 1 : 0, mac, rateMbps);
+  client->link(client->ctx, state, mac, rateMbps);
+  __atomic_store_n(&gNetToldState, state, __ATOMIC_RELEASE);
   IOLockUnlock(gNetCallLock);
   return 0;
 }
@@ -4799,7 +4834,8 @@ extern "C" void sm8750_wifi_net_detach(void *ctx)
 }
 
 template <class Copy>
-static int offerFrame(void *ctx, uint32_t length, bool retry, uint32_t csumFlags, Copy copy)
+static int offerFrame(void *ctx, const uint8_t *header, uint32_t headerBytes, uint32_t length, bool retry,
+                      uint32_t csumFlags, Copy copy)
 {
   if (length < 14 || length > SM8750_WIFI_NET_FRAME_MAX) {
     __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
@@ -4808,10 +4844,12 @@ static int offerFrame(void *ctx, uint32_t length, bool retry, uint32_t csumFlags
   if (!gNetLock || !gTxLock) return ENETDOWN;
   IOLockLock(gTxLock);
   IOLockLock(gNetLock);
-  const bool open = gNetLink.txData && gUserControl.allowed(gUserControl.read()) &&
-                    (!ctx || (gNetAttached && gNetClient.ctx == ctx));
+  const bool allowed = gUserControl.allowed(gUserControl.read()) && (!ctx || (gNetAttached && gNetClient.ctx == ctx));
+  const NetInterfaceTx tx = allowed ? netInterfaceTx(gNetLink.enterprise, gNetLink.txData, gNetLink.txEapol, header,
+                                                     headerBytes, length, gNetLink.own, gNetLink.bssid)
+                                    : NetInterfaceTx{};
   IOLockUnlock(gNetLock);
-  const NetOffer result = netOffer(gTxQueue, open, false, retry, length, copy, csumFlags);
+  const NetOffer result = netOffer(gTxQueue, tx.open, tx.traffic, retry, length, copy, csumFlags);
   if (result == NetOffer::queued) wakeTx();
   if (result == NetOffer::retry) ++gTxStalls;
   IOLockUnlock(gTxLock);
@@ -4828,7 +4866,7 @@ static int offerFrame(void *ctx, uint32_t length, bool retry, uint32_t csumFlags
 extern "C" int sm8750_wifi_net_send(const uint8_t *frame, uint32_t length)
 {
   if (!frame) return EMSGSIZE;
-  return offerFrame(nullptr, length, false, 0, [&](NetFrame &f) {
+  return offerFrame(nullptr, frame, length, length, false, 0, [&](NetFrame &f) {
     netdetail::copy(f.bytes, frame, length);
     return true;
   });
@@ -4837,7 +4875,17 @@ extern "C" int sm8750_wifi_net_send(const uint8_t *frame, uint32_t length)
 extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t length, int can_retry, uint32_t csum_flags)
 {
   if (!ctx || !packet) return EINVAL;
-  return offerFrame(ctx, length, can_retry != 0, csum_flags, [&](NetFrame &f) {
+  if (length < 14 || length > SM8750_WIFI_NET_FRAME_MAX) {
+    __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
+    return EMSGSIZE;
+  }
+  uint8_t header[kNativeEapolHeaderBytes] = {};
+  const uint32_t headerBytes = length < sizeof header ? length : uint32_t(sizeof header);
+  if (mbuf_copydata(packet, 0, headerBytes, header) != 0) {
+    __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
+    return EMSGSIZE;
+  }
+  return offerFrame(ctx, header, headerBytes, length, can_retry != 0, csum_flags, [&](NetFrame &f) {
     return mbuf_copydata(packet, 0, length, f.bytes) == 0;
   });
 }
@@ -5398,7 +5446,11 @@ void portSendLink(uint32_t state)
   IOLockUnlock(gNetLock);
   l.aid = gSta.aid;
   l.freq = uint16_t(gSta.choice.freq);
-  l.security = gSta.saeActive ? Sm8750WifiSecSae : gSta.rsn ? Sm8750WifiSecWpa2Psk : Sm8750WifiSecOpen;
+  l.security = gSta.saeActive ? Sm8750WifiSecSae
+               : gSta.akm == kRsnAkm8021xSha256 ? Sm8750WifiSecWpa2EnterpriseSha256
+               : gSta.akm == kRsnAkm8021x ? Sm8750WifiSecWpa2Enterprise
+               : gSta.rsn ? Sm8750WifiSecWpa2Psk
+                          : Sm8750WifiSecOpen;
   l.pairwise = gSta.rsn ? gSta.pairwise : 0;
   l.group = gSta.rsn ? gSta.groupCipher : 0;
   l.akm = gSta.rsn ? gSta.akm : 0;
@@ -5416,7 +5468,8 @@ void portSendLink(uint32_t state)
     l.own_rsn_len = uint8_t(netRsnElement(l.own_rsn, sizeof l.own_rsn, gSta.groupCipher, gSta.pairwise, gSta.akm,
                                           staOwnRsnCaps(gSta), pmkid, gSta.saeActive && gSta.saeH2e));
   }
-  if (state == SM8750_WIFI_8021X_STATE_ASSOCIATED) portSendProfile(l.generation);
+  if (state == SM8750_WIFI_8021X_STATE_ASSOCIATED && !sm8750_wifi_security_is_enterprise(l.security))
+    portSendProfile(l.generation);
   uint8_t m[kNetHdrBytes + sizeof l];
   const uint32_t n = netBuildLink(m, sizeof m, ++gL8.portSeq, l);
   if (n) portEnqueue(m, n);
@@ -5761,11 +5814,18 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint32_
     const uint8_t *pdu = frame + 14;
     const uint32_t pduLength = length - 14;
     const EapolKind k = netEapolKind(pdu, pduLength);
+    const bool enterprise = staEnterpriseActive(gSta);
+    const int toldState = __atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE);
+    const bool nativeEap = enterprise && gL8.live && toldState != SM8750_WIFI_LINK_DOWN &&
+                           gUserControl.allowed(gUserControl.read()) &&
+                           netNativeEapol(frame, length, length, gSta.bssid, gLink.vdevMac, false);
+    const bool privateHandshake = !enterprise || (gL8.live && fromAp && pduLength >= 4 && k.type == kEapolTypeKey);
     if (k.message < 7) ++gL8.eapolMsg[k.message];
     if (!gL8.firstEapolAt) gL8.firstEapolAt = now;
     IOLockLock(gPortLock);
     const bool client = gCtlUnit != 0;
     IOLockUnlock(gPortLock);
+    const bool toPort = client && privateHandshake && pduLength <= SM8750_WIFI_8021X_EAPOL_MAX;
     if (gL8.eapolLogged < 24) {
       ++gL8.eapolLogged;
       note("level 8: EAPOL frame %u %s: %u bytes (PDU %u), %s (descriptor %u, key information %#x, key data %u bytes), "
@@ -5773,10 +5833,22 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint32_
            gDp.st.rxEapol, fromAp ? "from the access point" : "NOT from the access point", length, pduLength,
            netEapolMessageName(k.message), k.descriptor, k.keyInfo, k.keyDataLength,
            (unsigned long long)(gL8.associatedAt ? now - gL8.associatedAt : 0),
-           client ? "handed to the 802.1X port" : "no 802.1X client is connected: counted only");
+           nativeEap ? "handed to en0 for native 802.1X"
+                     : toPort ? "handed to the 802.1X port"
+                     : !privateHandshake ? "ignored"
+                                         : "no 802.1X client is connected: counted only");
       deferPhase();
     }
-    if (client && pduLength <= SM8750_WIFI_8021X_EAPOL_MAX) {
+    if (nativeEap) {
+      if (batch.deliver(frame, length, 0)) {
+        batch.flush();
+        ++gL8.toEn0;
+      } else {
+        ++gL8.en0Dropped;
+      }
+      return;
+    }
+    if (toPort) {
       static uint8_t m[kNetHdrBytes + sizeof(sm8750_wifi_8021x_eapol) + SM8750_WIFI_8021X_EAPOL_MAX];
       IOLockLock(gNetLock);
       const uint32_t generation = gNetLink.generation;
@@ -5786,12 +5858,12 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint32_
         portEnqueue(m, n);
         ++gL8.eapolToPort;
       }
-    } else {
+    } else if (privateHandshake) {
       ++gL8.eapolDropped;
     }
-    if (!(gArgs.l8 & kL8EapolToEn0)) return;
+    if (enterprise || !(gArgs.l8 & kL8EapolToEn0) || k.type == kEapolTypeKey) return;
   }
-  if (!gNetToldUp && kind != kDpRxEapol) {
+  if (__atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE) != SM8750_WIFI_LINK_DATA && kind != kDpRxEapol) {
     ++gL8.en0Dropped;
     return;
   }
@@ -5814,8 +5886,25 @@ void level8Follow(uint64_t now)
   if (live && !gL8.live) {
     gL8.live = true;
     gL8.associatedAt = now;
+    const bool enterprise = staEnterpriseActive(gSta);
+    const uint8_t authType = gSta.saeActive ? SM8750_WIFI_AUTH_WPA3_SAE
+                             : gSta.akm == kRsnAkm8021xSha256 ? SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256
+                             : gSta.akm == kRsnAkm8021x ? SM8750_WIFI_AUTH_WPA2_ENTERPRISE
+                             : gSta.akm == kRsnAkmPskSha256 ? SM8750_WIFI_AUTH_WPA2_PSK_SHA256
+                             : gSta.rsn ? SM8750_WIFI_AUTH_WPA2_PSK
+                                        : SM8750_WIFI_AUTH_OPEN;
+    const uint8_t ssidLen = gSta.choice.net.ssidLength <= SM8750_WIFI_ASSOC_SSID_MAX
+                                ? uint8_t(gSta.choice.net.ssidLength)
+                                : uint8_t(SM8750_WIFI_ASSOC_SSID_MAX);
     IOLockLock(gNetLock);
     gNetLink.generation = staAssociationGeneration(gL8.saeArmedGeneration, gNetLink.generation);
+    gNetLink.joinGeneration = gStaProfileGeneration;
+    gNetLink.enterprise = enterprise;
+    gNetLink.eapReady = false;
+    gNetLink.authType = authType;
+    gNetLink.ssidLength = ssidLen;
+    for (unsigned i = 0; i < SM8750_WIFI_ASSOC_SSID_MAX; ++i)
+      gNetLink.ssid[i] = i < ssidLen ? gSta.choice.net.ssidRaw[i] : 0;
     gL8.saeArmedGeneration = 0;
     for (unsigned i = 0; i < 6; ++i) {
       gNetLink.own[i] = gLink.vdevMac[i];
@@ -5831,8 +5920,9 @@ void level8Follow(uint64_t now)
     IOLockUnlock(gPortLock);
     netLinkSnapshot(SM8750_WIFI_8021X_STATE_ASSOCIATED, true, false);
     note("level 8: the association is live for the data path (generation %u, AID %u): %s", generation, gSta.aid,
-         gSta.rsn ? "the port is closed until the 802.1X client authorizes it (the four-way handshake)"
-                  : "an open network: the port opens once the station is up");
+         enterprise ? "enterprise 802.1X: EAPOL-EAP on en0 until eapolclient supplies PMK and four-way authorizes"
+         : gSta.rsn ? "the port is closed until the 802.1X client authorizes it (the four-way handshake)"
+                    : "an open network: the port opens once the station is up");
     gL8.lastState = SM8750_WIFI_8021X_STATE_ASSOCIATED;
     portSendLink(SM8750_WIFI_8021X_STATE_ASSOCIATED);
     level8Pointers(now, "at the association");
@@ -5843,6 +5933,17 @@ void level8Follow(uint64_t now)
     gL8.txUp = true;
     const HttPeerMap *peer = httPeerMapOf(gHtt, gLink.options.vdevId, gSta.bssid);
     if (gArgs.l8 & kL8Tx) dpTxSetupPeer(gDp, gChipIo, gLink.options.vdevId, kDpPdevSingle, peer);
+    if (staEnterpriseActive(gSta) && !gSta.authorized) {
+      if (gProfileLock) {
+        IOLockLock(gProfileLock);
+        gJoinRequest.enterEnterpriseEap(gStaProfileGeneration);
+        IOLockUnlock(gProfileLock);
+      }
+      netTellLink(SM8750_WIFI_LINK_EAP);
+      IOLockLock(gNetLock);
+      gNetLink.eapReady = true;
+      IOLockUnlock(gNetLock);
+    }
     note("level 8: the station is up %llu ms after the association: the transmit side %s (bank %#x, search index %s)",
          (unsigned long long)(now - gL8.associatedAt), gDp.txReady ? "ready" : "off (sm8750-wifi-l8 bit 4)", kDpBankStation,
          peer && peer->hasSearch ? "from the peer map" : "0: the peer map carried none");
@@ -5854,9 +5955,10 @@ void level8Follow(uint64_t now)
     gL8.disconnectGraceUntil = 0;
     gL8.disconnectGraceLogged = false;
     netLinkSnapshot(SM8750_WIFI_8021X_STATE_AUTHORIZED, true, gDp.txReady, phyMetrics(gSta.phy, gSta.choice.net).rateMbps);
-    netTellLink(true);
+    netTellLink(SM8750_WIFI_LINK_DATA);
     gL8.lastState = SM8750_WIFI_8021X_STATE_AUTHORIZED;
     portSendLink(SM8750_WIFI_8021X_STATE_AUTHORIZED);
+    if (staEnterpriseActive(gSta) && gLevel7Owner) gLevel7Owner->messageClients(kIOMessageServicePropertyChange);
     note("level 8: the port is open: en0's link is up%s", gNetAttached ? "" : " (en0 is not attached yet: it is told when it is)");
     deferPhase();
   }
@@ -5865,8 +5967,8 @@ void level8Follow(uint64_t now)
     // same scheduler turn as the final key completion.  Keep the public link
     // stable for a short, bounded grace window so airportd/configd do not
     // cancel DHCP on that transient edge; data TX is stopped immediately.
-    if (gUserControl.allowed(gUserControl.read()) && gL8.linkUpTold && !gL8.disconnectGraceUntil &&
-        sm8750_wifi_post_join_disconnect_grace(now, gL8.authorizedAt)) {
+    if (gUserControl.allowed(gUserControl.read()) && gL8.linkUpTold && !staEnterpriseActive(gSta) &&
+        !gL8.disconnectGraceUntil && sm8750_wifi_post_join_disconnect_grace(now, gL8.authorizedAt)) {
       gL8.disconnectGraceUntil = now + SM8750_WIFI_POST_JOIN_DISCONNECT_GRACE_MS;
       if (!gL8.disconnectGraceLogged) {
         gL8.disconnectGraceLogged = true;
@@ -5889,8 +5991,19 @@ void level8Follow(uint64_t now)
     gL8.linkUpTold = false;
     gL8.lastReason = uint16_t(gSta.disconnectReason);
     dpTxStop(gDp);
-    netLinkSnapshot(SM8750_WIFI_8021X_STATE_IDLE, false, false);
-    if (gNetToldUp) netTellLink(false);
+    IOLockLock(gNetLock);
+    gNetLink.state = SM8750_WIFI_8021X_STATE_IDLE;
+    gNetLink.txEapol = false;
+    gNetLink.txData = false;
+    gNetLink.enterprise = false;
+    gNetLink.eapReady = false;
+    gNetLink.authType = SM8750_WIFI_AUTH_OPEN;
+    gNetLink.ssidLength = 0;
+    for (unsigned i = 0; i < SM8750_WIFI_ASSOC_SSID_MAX; ++i) gNetLink.ssid[i] = 0;
+    gNetLink.joinGeneration = 0;
+    gNetLink.rateMbps = 0;
+    IOLockUnlock(gNetLock);
+    if (__atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE) != SM8750_WIFI_LINK_DOWN) netTellLink(SM8750_WIFI_LINK_DOWN);
     IOLockLock(gTxLock);
     netQueueClear(gTxQueue);
     IOLockUnlock(gTxLock);
@@ -6108,6 +6221,7 @@ void level8Requests(uint64_t now)
       IOLockLock(gPortLock);
       gPortAuthorizeWanted = false;
       IOLockUnlock(gPortLock);
+      if (staEnterpriseActive(gSta) && gLevel7Owner) gLevel7Owner->messageClients(kIOMessageServicePropertyChange);
       portResult(authorizeSeq, SM8750_WIFI_8021X_AUTHORIZE, 0, 0, generation);
     } else {
       WmiWriter w;
@@ -6147,8 +6261,10 @@ bool level8Transmit()
   const TxSlice slice = netDrain(kDpTxBuffers, [&] {
     const NetFrame *f = netQueuePeek(gTxQueue);
     if (!f) return TxStep::empty;
-    if (f->eapol && !gDp.txReady && gL8.live && (gArgs.l8 & kL8Tx)) return TxStep::blocked;
-    if (!gDp.txReady || (!f->eapol && !gSta.authorized)) {
+    if (f->traffic == NetTraffic::handshake && !gDp.txReady && gL8.live && (gArgs.l8 & kL8Tx)) return TxStep::blocked;
+    const bool allowNativeEap = f->traffic == NetTraffic::nativeEap && gL8.live && staEnterpriseActive(gSta);
+    const bool allowFrame = f->traffic == NetTraffic::handshake || allowNativeEap || gSta.authorized;
+    if (!gDp.txReady || !allowFrame) {
       netQueuePop(gTxQueue, false);
       return TxStep::advanced;
     }
@@ -6202,8 +6318,6 @@ void waitForTx(bool blocked)
   }
   IOLockUnlock(gTxLock);
 }
-
-IOService *gLevel7Owner;
 
 // One turn of level 8 on the ladder's thread.
 bool level8Turn(uint64_t now)
@@ -6288,8 +6402,19 @@ void level8End(IOService *owner, uint64_t now)
     gL8.saeArmedGeneration = 0;
     gSaeRelayDrained = 0;
     dpTxStop(gDp);
-    netLinkSnapshot(SM8750_WIFI_8021X_STATE_IDLE, false, false);
-    if (gNetToldUp) netTellLink(false);
+    IOLockLock(gNetLock);
+    gNetLink.state = SM8750_WIFI_8021X_STATE_IDLE;
+    gNetLink.txEapol = false;
+    gNetLink.txData = false;
+    gNetLink.enterprise = false;
+    gNetLink.eapReady = false;
+    gNetLink.authType = SM8750_WIFI_AUTH_OPEN;
+    gNetLink.ssidLength = 0;
+    for (unsigned i = 0; i < SM8750_WIFI_ASSOC_SSID_MAX; ++i) gNetLink.ssid[i] = 0;
+    gNetLink.joinGeneration = 0;
+    gNetLink.rateMbps = 0;
+    IOLockUnlock(gNetLock);
+    if (__atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE) != SM8750_WIFI_LINK_DOWN) netTellLink(SM8750_WIFI_LINK_DOWN);
     gL8.lastState = SM8750_WIFI_8021X_STATE_IDLE;
     portSendLink(SM8750_WIFI_8021X_STATE_IDLE);
   }
@@ -6358,8 +6483,7 @@ __attribute__((noinline)) bool clientWaitHold(uint64_t now, uint64_t &waitFrom, 
       !gCtlRegistered)
     return false;
   IOLockLock(gProfileLock);
-  const bool wpa2 = gProfileSet && gProfileGeneration != generationSeen &&
-                    (gProfile.security == Sm8750WifiSecWpa2Psk || gProfile.security == Sm8750WifiSecSae);
+  const bool wpa2 = gProfileSet && gProfileGeneration != generationSeen && gProfile.security != Sm8750WifiSecOpen;
   IOLockUnlock(gProfileLock);
   if (!wpa2) return false;
   IOLockLock(gPortLock);
@@ -7364,7 +7488,8 @@ int level7(IOService *owner)
     if (notOurs && gArgs.level >= 8 && gArgs.rejoin && rejoinStep < 3 && gProfileLock) {
       IOLockLock(gProfileLock);
       const uint64_t at = nowMs();
-      if (gProfileSet && gProfileFromMenu && gUserControl.allowed(gUserControl.read()) && !gJoinRequest.canStart(at)) {
+      if (gProfileSet && gProfileFromMenu && !sm8750_wifi_security_is_enterprise(gProfile.security) &&
+          gUserControl.allowed(gUserControl.read()) && !gJoinRequest.canStart(at)) {
         gJoinRequest.rearm(at, __atomic_load_n(&gRestarts, __ATOMIC_ACQUIRE));
         rearmed = true;
       }
@@ -7407,6 +7532,8 @@ int level7(IOService *owner)
   note("level 7: %s after %llu ms (step %d: %s%s%s); %s; %u join(s)", done ? "done" : stoppedOnRequest ? "stopped on request" : "stopped",
        (unsigned long long)(nowMs() - started), at, staStepName(at), done ? "" : ", ", done ? "" : staErrorName(gSta.error),
        gSta.saeActive ? "WPA3-SAE (CCMP, SAE)"
+                      : gSta.akm == kRsnAkm8021xSha256 ? "WPA2-Enterprise-SHA256 (CCMP, PMF)"
+                      : gSta.akm == kRsnAkm8021x ? "WPA2-Enterprise (CCMP, 802.1X)"
                       : gSta.akm == kRsnAkmPskSha256 ? "WPA2-PSK-SHA256 (CCMP, PMF)"
                       : gSta.rsn ? "WPA2-PSK (CCMP, PSK)" : gSta.profileSet ? "open" : "no profile", joins);
   note("level 7: %u command(s) (%u transport wait(s)), %u event(s), %u management frame(s) of the join and %u of others, %u "
@@ -8295,7 +8422,8 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
     if (woke && gProfileLock) {
       IOLockLock(gProfileLock);
       const uint64_t at = nowMs();
-      if (gProfileSet && gProfileFromMenu && gUserControl.allowed(gUserControl.read()) && !gJoinRequest.canStart(at))
+      if (gProfileSet && gProfileFromMenu && !sm8750_wifi_security_is_enterprise(gProfile.security) &&
+          gUserControl.allowed(gUserControl.read()) && !gJoinRequest.canStart(at))
         gJoinRequest.rearm(at, __atomic_load_n(&gRestarts, __ATOMIC_ACQUIRE));
       IOLockUnlock(gProfileLock);
     }

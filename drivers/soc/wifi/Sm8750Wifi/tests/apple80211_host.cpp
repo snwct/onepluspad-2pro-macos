@@ -1293,6 +1293,31 @@ int main()
     CHECK(mLeg.bandwidthMhz == 20 && mLeg.nss == 1 && mLeg.mcs == 0 && mLeg.rateMbps == 54u);
   }
 
+  // ---- Enterprise SET 20 (0x0004 / 0x0800 with zero credential) and GET 2 AUTH_TYPE reporting
+  {
+    Rig r;
+    r.wpaFlags = 0x0004;
+    Answer a = r.associate(sizeof(AssociateRequest27), 0, 0);
+    CHECK(a.error == 0 && a.associationProfile &&
+          a.associationProfileData.security == Sm8750WifiSecWpa2Enterprise && a.associationProfileData.psk_len == 0);
+    r.wpaFlags = 0x0800;
+    a = r.associate(sizeof(AssociateRequest27), 0, 0);
+    CHECK(a.error == 0 && a.associationProfile &&
+          a.associationProfileData.security == Sm8750WifiSecWpa2EnterpriseSha256 && a.associationProfileData.psk_len == 0);
+    // Reject enterprise flags carrying a PSK or non-zero cipher
+    a = r.associate(sizeof(AssociateRequest27), 10, 13);
+    CHECK(a.error == kErrInval && !a.associationProfile);
+    r.wpaFlags = 0x0004;
+    a = r.associate(sizeof(AssociateRequest27), 10, 13);
+    CHECK(a.error == kErrInval && !a.associationProfile);
+    // GET 2 AUTH_TYPE reports 0x0004 for WPA2-Enterprise and 0x0800 for WPA2-Enterprise-SHA256
+    r.st.association.associated = true;
+    r.st.association.authType = SM8750_WIFI_AUTH_WPA2_ENTERPRISE;
+    CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(8) == 0x0004u);
+    r.st.association.authType = SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256;
+    CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(8) == 0x0800u);
+  }
+
   if (failures) {
     std::printf("apple80211_host: %d failure(s)\n", failures);
     return 1;

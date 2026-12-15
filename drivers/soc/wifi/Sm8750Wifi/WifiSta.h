@@ -314,7 +314,12 @@ inline void staPmfReset(Sta &s)
 
 inline bool staPmfActive(const Sta &s)
 {
-  return s.rsn && (s.akm == kRsnAkmPskSha256 || s.akm == kRsnAkmSae);
+  return s.rsn && (s.akm == kRsnAkm8021xSha256 || s.akm == kRsnAkmPskSha256 || s.akm == kRsnAkmSae);
+}
+
+inline bool staEnterpriseActive(const Sta &s)
+{
+  return s.rsn && (s.akm == kRsnAkm8021x || s.akm == kRsnAkm8021xSha256);
 }
 
 inline uint16_t staOwnRsnCaps(const Sta &s)
@@ -526,22 +531,24 @@ inline StaChoice choose(const Sta &s)
 
 // The security the profile wants against the network's: open needs an open network; WPA2-PSK prefers
 // PSK-SHA256 (AKM 6) + PMF when offered with BIP-CMAC-128 and CCMP group and otherwise falls back to
-// PSK (AKM 2) when PMF is not required; WPA3-SAE requires AKM 8, CCMP pairwise & group, MFPC, BIP-CMAC-128,
-// a valid RSNXE (if present), and an AP RSN[+RSNXE] that fits the 802.1X LINK buffer.
+// PSK (AKM 2) when PMF is not required; WPA2-Enterprise mirrors this with 802.1X-SHA256 (AKM 5) + PMF
+// and 802.1X (AKM 1), while WPA2-Enterprise-SHA256 requires AKM 5 + PMF without downgrade; WPA3-SAE
+// requires AKM 8, CCMP pairwise & group, MFPC, BIP-CMAC-128, a valid RSNXE (if present), and an AP
+// RSN[+RSNXE] that fits the 802.1X LINK buffer.
 inline bool securityFits(Sta &s)
 {
   const ScanEntry &n = s.choice.net;
   const ScanSecurity &sec = n.security;
   s.saeActive = false;
   s.saeH2e = false;
-  if (s.security == 0) {   // open
+  if (s.security == Sm8750WifiSecOpen) {   // open
     s.rsn = false;
     s.groupCipher = s.pairwise = s.akm = 0;
     return !(n.capability & kDot11CapPrivacy) && !sec.rsn && !sec.wpa1;
   }
   if (!sec.rsn || sec.truncated) return false;
   if (!(sec.pairwise & (1u << kRsnCipherCcmp))) return false;
-  if (s.security == 2) {   // WPA3-SAE
+  if (s.security == Sm8750WifiSecSae) {   // WPA3-SAE
     if (!(sec.akm & (1u << kRsnAkmSae))) return false;
     if (sec.groupCipher != kRsnCipherCcmp) return false;
     if (!(sec.rsnCaps & kRsnCapMfpCapable) || sec.mgmtCipher != kRsnMgmtCipherBipCmac128) return false;
@@ -558,7 +565,28 @@ inline bool securityFits(Sta &s)
     s.akm = kRsnAkmSae;
     return true;
   }
-  if (s.security != 1) return false;
+  if (sm8750_wifi_security_is_enterprise(s.security)) {
+    if (!n.rsnElementLength || n.rsnElementLength > sizeof(sm8750_wifi_8021x_link::ap_rsn)) return false;
+    if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip) return false;
+    const bool canEntPmf = (sec.akm & (1u << kRsnAkm8021xSha256)) != 0 && (sec.rsnCaps & kRsnCapMfpCapable) != 0 &&
+                           sec.mgmtCipher == kRsnMgmtCipherBipCmac128 && sec.groupCipher == kRsnCipherCcmp;
+    if (canEntPmf) {
+      s.rsn = true;
+      s.groupCipher = kRsnCipherCcmp;
+      s.pairwise = kRsnCipherCcmp;
+      s.akm = kRsnAkm8021xSha256;
+      return true;
+    }
+    if (s.security == Sm8750WifiSecWpa2EnterpriseSha256) return false;
+    if (sec.rsnCaps & kRsnCapMfpRequired) return false;
+    if (!(sec.akm & (1u << kRsnAkm8021x))) return false;
+    s.rsn = true;
+    s.groupCipher = sec.groupCipher;
+    s.pairwise = kRsnCipherCcmp;
+    s.akm = kRsnAkm8021x;
+    return true;
+  }
+  if (s.security != Sm8750WifiSecWpa2Psk) return false;
   if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip) return false;
   const bool canPmf = (sec.akm & (1u << kRsnAkmPskSha256)) != 0 && (sec.rsnCaps & kRsnCapMfpCapable) != 0 &&
                       sec.mgmtCipher == kRsnMgmtCipherBipCmac128 && sec.groupCipher == kRsnCipherCcmp;
@@ -1020,11 +1048,11 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
   stadetail::enter(s, kStaProfileWait, nowMs, options.profileWaitMs);
 }
 
-// The profile: the network's name (1-32 bytes), its security (0 open, 1 WPA2-PSK, 2 WPA3-SAE) and, when given, the
+// The profile: the network's name (1-32 bytes), its security (Sm8750WifiSec*) and, when given, the
 // access point to prefer. The passphrase is not the kernel's business at this level (user space runs SAE and 4-way).
 inline bool staSetProfile(Sta &s, const uint8_t *ssid, uint32_t ssidLength, uint8_t security, const uint8_t *bssid)
 {
-  if (!ssid || !ssidLength || ssidLength > kSsidMax || security > 2) return false;
+  if (!ssid || !ssidLength || ssidLength > kSsidMax || security > Sm8750WifiSecWpa2EnterpriseSha256) return false;
   s.ssidLength = uint8_t(ssidLength);
   for (uint32_t i = 0; i < kSsidMax; ++i) s.ssid[i] = i < ssidLength ? ssid[i] : 0;
   s.security = security;

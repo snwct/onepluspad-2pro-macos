@@ -157,6 +157,18 @@ int main()
   CHECK(request.canStart(20003) && request.result(20003) == 0);
   request.consume(20003);
   CHECK(request.finish(12, 2, 20004, 0) && request.result(20004) == 2);
+  // Enterprise EAP suspends the driver join timeout while eapolclient/airportd own interactive EAP
+  // and certificate trust, restores the 9.5 s four-way budget once PMK arrives, and cancels on SET 22.
+  request.accept(13, 30000, 0);
+  request.consume(30000);
+  request.enterEnterpriseEap(13);
+  CHECK(request.enterpriseEap && request.result(30500 + WifiJoinRequest::kTimeoutMs + 1000) == 0);
+  CHECK(request.result(300000) == 0);
+  request.armFourWay(13, 45000);
+  CHECK(!request.enterpriseEap && request.result(45000 + WifiJoinRequest::kTimeoutMs - 1) == 0);
+  CHECK(request.result(45000 + WifiJoinRequest::kTimeoutMs) == 9);
+  request.cancel();
+  CHECK(!request.enterpriseEap && request.result(45001) == 2);
   const uint32_t first = u.disconnect();
   CHECK(u.join());
   const uint32_t later = u.disconnect();

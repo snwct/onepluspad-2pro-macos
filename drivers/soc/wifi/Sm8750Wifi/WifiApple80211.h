@@ -623,11 +623,12 @@ struct Association {
   int32_t rssi = -95;
   int32_t noise = -95;
   uint32_t rate = 0;
-  uint8_t authType = 1;
+  uint8_t authType = SM8750_WIFI_AUTH_OPEN;
   uint8_t cipher = 0;
   uint8_t opMode = kOpModeStation;
   uint32_t result = 0;
   uint32_t generation = 0;
+  uint32_t linkGeneration = 0;
   uint32_t state = kStateInit;
   uint8_t phyKind = 0;         // 0=legacy, 1=HT, 2=VHT, 3=HE
   uint8_t bandwidthMhz = 20;
@@ -935,13 +936,15 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   // Associate2's selector is open-system (1); the upper word is the upper
   // authentication bit field of a keyed request: WPA_PSK 0x02, WPA2_PSK 0x08
   // (27.3 menu join), SHA256_PSK 0x0400, WPA3_SAE 0x1000, and the 0x10 / 0x40
-  // encodings of the host fixtures.  Reject a keyed request without one of them
-  // and an open request with any.
+  // encodings of the host fixtures. Enterprise requests carry WPA2_8021X
+  // (0x0004) or SHA256_8021X / WPA3-Enterprise 128-bit (0x0800) with zero
+  // credential because macOS eapolclient owns EAP and delivers the MSK later.
   const uint32_t selector = layout == sizeof(AssociateRequest27) ? a.associationHeader8 : uint32_t(wire.legacy.auth_lower);
   const uint32_t flags = layout == sizeof(AssociateRequest27) ? a.associationHeaderC : uint32_t(wire.legacy.auth_upper);
   const bool wpa2Flags = flags == 0x02 || flags == 0x08 || flags == 0x10 || flags == 0x40 || flags == 0x0400;
   const bool saeFlags = flags == 0x1000;
-  if (selector != 1 || (network->key_length ? (!wpa2Flags && !saeFlags) : flags != 0)) {
+  const bool enterprise = (flags == 0x0004 || flags == 0x0800) && network->key_length == 0 && network->key_cipher == 0;
+  if (selector != 1 || (network->key_length ? (!wpa2Flags && !saeFlags) : (flags != 0 && !enterprise))) {
     associateProblem(a, kAssociateProblemAuth, layout);
     wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
@@ -969,7 +972,10 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   sm8750_wifi_profile &p = a.associationProfileData;
   p.magic = SM8750_WIFI_PROFILE_MAGIC;
   p.version = SM8750_WIFI_PROFILE_VERSION;
-  p.security = !network->key_length ? Sm8750WifiSecOpen : saeFlags ? Sm8750WifiSecSae : Sm8750WifiSecWpa2Psk;
+  p.security = enterprise ? (flags == 0x0800 ? Sm8750WifiSecWpa2EnterpriseSha256 : Sm8750WifiSecWpa2Enterprise)
+             : !network->key_length ? Sm8750WifiSecOpen
+             : saeFlags ? Sm8750WifiSecSae
+                        : Sm8750WifiSecWpa2Psk;
   p.ssid_len = uint8_t(network->ssid_length);
   for (uint32_t i = 0; i < network->ssid_length; ++i) p.ssid[i] = network->ssid[i];
   bool bssid = false;
@@ -1313,10 +1319,12 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       a.error = copyOut(rq, io, r, resultBytes(*r), a); }
     return a;
   case kAuthType: {
-    const uint32_t upper = s.association.authType == 4 ? 0x1000u
-                         : s.association.authType == 3 ? 0x0400u
-                         : s.association.authType == 2 ? 0x0008u
-                                                       : 0u;
+    const uint32_t upper = s.association.authType == SM8750_WIFI_AUTH_WPA3_SAE ? 0x1000u
+                         : s.association.authType == SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256 ? 0x0800u
+                         : s.association.authType == SM8750_WIFI_AUTH_WPA2_PSK_SHA256 ? 0x0400u
+                         : s.association.authType == SM8750_WIFI_AUTH_WPA2_PSK ? 0x0008u
+                         : s.association.authType == SM8750_WIFI_AUTH_WPA2_ENTERPRISE ? 0x0004u
+                                                                                      : 0u;
     w[0] = 1; w[1] = 1; w[2] = upper; w[3] = 0;
     a.error = copyOut(rq, io, w, 16, a);
     return a;

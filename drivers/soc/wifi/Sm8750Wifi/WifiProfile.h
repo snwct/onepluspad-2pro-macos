@@ -20,8 +20,19 @@
 #define SM8750_WIFI_CURRENT_JOIN_SYSCTL "machdep." SM8750_WIFI_CURRENT_JOIN_OID
 #define SM8750_WIFI_PROFILE_PATH "/private/var/db/sm8750-wifi/profile"
 
-enum { Sm8750WifiSecOpen = 0, Sm8750WifiSecWpa2Psk = 1, Sm8750WifiSecSae = 2 };
+enum {
+  Sm8750WifiSecOpen = 0,
+  Sm8750WifiSecWpa2Psk = 1,
+  Sm8750WifiSecSae = 2,
+  Sm8750WifiSecWpa2Enterprise = 3,
+  Sm8750WifiSecWpa2EnterpriseSha256 = 4,
+};
 enum { Sm8750WifiProfileBssid = 1u << 0, Sm8750WifiProfileMac = 1u << 1 };
+
+static inline int sm8750_wifi_security_is_enterprise(uint8_t security)
+{
+  return security == Sm8750WifiSecWpa2Enterprise || security == Sm8750WifiSecWpa2EnterpriseSha256;
+}
 
 struct sm8750_wifi_profile {
   uint32_t magic, version, flags;
@@ -89,6 +100,8 @@ static inline const char *sm8750_wifi_profile_problem(const struct sm8750_wifi_p
   if (p->ssid_len < 1 || p->ssid_len > 32) return "a network name that is not 1 to 32 bytes";
   if (p->security == Sm8750WifiSecOpen) {
     if (p->psk_len) return "a passphrase for an open network";
+  } else if (sm8750_wifi_security_is_enterprise(p->security)) {
+    if (p->psk_len) return "a passphrase for an enterprise network";
   } else if (p->security == Sm8750WifiSecSae) {
     const char *problem = sm8750_wifi_sae_password_problem(p->psk, p->psk_len);
     if (problem) return problem;
@@ -121,7 +134,9 @@ static inline const char *sm8750_wifi_security_name(uint8_t security)
   return security == Sm8750WifiSecOpen ? "open"
          : security == Sm8750WifiSecWpa2Psk ? "WPA2-PSK"
          : security == Sm8750WifiSecSae ? "WPA3-SAE"
-                                        : "unknown";
+         : security == Sm8750WifiSecWpa2Enterprise ? "WPA2-Enterprise"
+         : security == Sm8750WifiSecWpa2EnterpriseSha256 ? "WPA2-Enterprise-SHA256"
+                                                         : "unknown";
 }
 
 // The profile file's text (the owner's file, root:wheel 600 in a root 700 directory) into the structure: lines `key=value`,

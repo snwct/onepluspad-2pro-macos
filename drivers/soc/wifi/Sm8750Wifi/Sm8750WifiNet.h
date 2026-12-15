@@ -35,11 +35,20 @@ extern "C" {
  * bits verified by hardware.
  * Sent frames: sm8750_wifi_net_send / sm8750_wifi_net_send_mbuf copy the frame into Sm8750Wifi's queue and return at once; the
  * queue is drained by Sm8750Wifi's thread. Only while the link is up (after the authorization): ENETDOWN otherwise.
- * The link: `link(ctx, 1, mac, rate_mbps)` when the port is authorized (open networks: right after the association; WPA2:
- * when the 802.1X client sends SM8750_WIFI_8021X_AUTHORIZE), `link(ctx, 0, mac, 0)` when the association ends. */
-#define SM8750_WIFI_NET_VERSION 2u
+ * The link: `link(ctx, SM8750_WIFI_LINK_DATA, mac, rate_mbps)` when the port is authorized (open networks: right after
+ * the association; WPA2/WPA3/Enterprise: when the 802.1X client sends SM8750_WIFI_8021X_AUTHORIZE),
+ * `link(ctx, SM8750_WIFI_LINK_EAP, mac, 0)` during an enterprise association before authorization (opens en0's TX queue
+ * for PF_NDRV EAPOL-EAP frames only, keeping IFF_RUNNING and kIONetworkLinkActive clear), and
+ * `link(ctx, SM8750_WIFI_LINK_DOWN, mac, 0)` when the association ends. */
+#define SM8750_WIFI_NET_VERSION 3u
 #define SM8750_WIFI_NET_FRAME_MAX 1600u
 #define SM8750_WIFI_NET_QUEUE_SLOTS 512u
+
+enum {
+  SM8750_WIFI_LINK_DOWN = 0,
+  SM8750_WIFI_LINK_DATA = 1,
+  SM8750_WIFI_LINK_EAP = 2
+};
 
 /* Hardware TCP/IP checksum offload flags shared across the kext boundary (RX verified / TX requested). */
 #define SM8750_WIFI_CSUM_IP4  (1u << 0)
@@ -55,7 +64,7 @@ struct sm8750_wifi_net_client {
   void *ctx;                                                                             /* given back to callbacks */
   void (*input)(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid);  /* a received frame */
   void (*flush)(void *ctx);                                                              /* submit queued input frames */
-  void (*link)(void *ctx, int up, const uint8_t *mac, uint32_t rate_mbps);               /* link state, MAC (6 B), PHY rate */
+  void (*link)(void *ctx, int state, const uint8_t *mac, uint32_t rate_mbps);            /* SM8750_WIFI_LINK_*, MAC (6 B), rate */
 };
 
 /* 0, or EBUSY (a client is attached already), EINVAL (a field missing, another version). The client is called as soon as
@@ -197,7 +206,7 @@ struct sm8750_wifi_8021x_link {
   uint8_t bssid[6];        /* the access point's (the authenticator's AA) */
   uint16_t aid;
   uint16_t freq;           /* MHz */
-  uint8_t security;        /* 0 open, 1 WPA2-PSK, 2 WPA3-SAE (the join profile's) */
+  uint8_t security;        /* 0 open, 1 WPA2-PSK, 2 WPA3-SAE, 3 WPA2-Enterprise, 4 WPA2-Enterprise-SHA256 */
   uint8_t pairwise;        /* the pairwise cipher's suite type */
   uint8_t group;           /* the group cipher's suite type */
   uint8_t akm;             /* the key management suite type */

@@ -10,13 +10,16 @@ namespace sm8750wifi {
 // Serialized with the profile store. Native control is sticky across radio
 // restarts, while every accepted SET20 grants exactly one station attempt.
 struct WifiJoinRequest {
-  static constexpr uint64_t kTimeoutMs = 9500; // handshake after the worker takes the profile
-  static constexpr uint64_t kAcceptTimeoutMs = 22000; // cold radio startup and scan
+  // Join/four-way timeout (Sm8750Wifi80211::kAssociateWaitMs + 1.5 s margin) and cold startup budget
+  // from Sm8750Wifi.cpp / WifiUserControl.h.
+  static constexpr uint64_t kTimeoutMs = 9500;
+  static constexpr uint64_t kAcceptTimeoutMs = 22000;
   bool nativeOwner = false;
   uint32_t generation = 0;
   uint32_t radioRestart = 0;
   uint64_t deadline = 0;
   bool consumed = false;
+  bool enterpriseEap = false;
   uint32_t terminal = 2;
 
   void accept(uint32_t gen, uint64_t now, uint32_t restart) {
@@ -25,9 +28,10 @@ struct WifiJoinRequest {
     radioRestart = restart;
     deadline = now + kAcceptTimeoutMs;
     consumed = false;
+    enterpriseEap = false;
     terminal = 0;
   }
-  void cancel() { nativeOwner = true; terminal = 2; }
+  void cancel() { nativeOwner = true; enterpriseEap = false; terminal = 2; }
   // The same request again on the pass that runs it (a wake's restart, a rejoin after the access point
   // ended the association): its receipt belongs to that pass.
   void rearm(uint64_t now, uint32_t restart) {
@@ -35,16 +39,30 @@ struct WifiJoinRequest {
     radioRestart = restart;
     deadline = now + kAcceptTimeoutMs;
     consumed = false;
+    enterpriseEap = false;
     terminal = 0;
   }
-  uint32_t result(uint64_t now) const { return !terminal && now >= deadline ? 9u : terminal; }
+  uint32_t result(uint64_t now) const { return (!terminal && !enterpriseEap && now >= deadline) ? 9u : terminal; }
   bool canStart(uint64_t now) const { return !nativeOwner || (!consumed && !result(now)); }
   void consume(uint64_t now) {
-    if (nativeOwner) { consumed = true; deadline = now + kTimeoutMs; }
+    if (nativeOwner) { consumed = true; enterpriseEap = false; deadline = now + kTimeoutMs; }
+  }
+  // Once an enterprise 802.11 association is live, native eapolclient and airportd own EAP and any
+  // interactive certificate-trust dialog (canceling via SET 22 on abort/failure, matching stock
+  // IO80211Family). Suspend the driver-side join timeout until PMK arrival arms the four-way budget.
+  void enterEnterpriseEap(uint32_t gen) {
+    if (!nativeOwner || !consumed || terminal || gen != generation) return;
+    enterpriseEap = true;
+  }
+  // Once eapolclient delivers a PMK, restore the four-way handshake budget.
+  void armFourWay(uint32_t gen, uint64_t now) {
+    if (!nativeOwner || !consumed || terminal || gen != generation) return;
+    enterpriseEap = false;
+    deadline = now + kTimeoutMs;
   }
   bool finish(uint32_t gen, uint32_t status, uint64_t now, uint32_t restart) {
     if (!gen || gen != generation || terminal) return false;
-    terminal = (status == 1u) ? 1u : (now >= deadline ? 9u : status);
+    terminal = (status == 1u) ? 1u : (!enterpriseEap && now >= deadline ? 9u : status);
     // A request queued during a restart belongs to the new pass once it authorizes there.
     if (terminal == 1) radioRestart = restart;
     return terminal != 0;

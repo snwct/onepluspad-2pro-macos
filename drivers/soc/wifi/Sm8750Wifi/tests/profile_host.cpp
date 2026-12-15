@@ -93,6 +93,20 @@ int main()
   CHECK(clean);
   CHECK(std::strcmp(sm8750_wifi_security_name(Sm8750WifiSecWpa2Psk), "WPA2-PSK") == 0);
   CHECK(std::strcmp(sm8750_wifi_security_name(Sm8750WifiSecSae), "WPA3-SAE") == 0);
+  CHECK(std::strcmp(sm8750_wifi_security_name(Sm8750WifiSecWpa2Enterprise), "WPA2-Enterprise") == 0);
+  CHECK(std::strcmp(sm8750_wifi_security_name(Sm8750WifiSecWpa2EnterpriseSha256), "WPA2-Enterprise-SHA256") == 0);
+  CHECK(sm8750_wifi_security_is_enterprise(Sm8750WifiSecWpa2Enterprise));
+  CHECK(sm8750_wifi_security_is_enterprise(Sm8750WifiSecWpa2EnterpriseSha256));
+  CHECK(!sm8750_wifi_security_is_enterprise(Sm8750WifiSecWpa2Psk));
+  // Enterprise profiles carry no PSK (macOS eapolclient supplies MSK after association)
+  const uint8_t entSecs[] = {Sm8750WifiSecWpa2Enterprise, Sm8750WifiSecWpa2EnterpriseSha256};
+  for (uint8_t sec : entSecs) {
+    p = base(sec);
+    CHECK(!sm8750_wifi_profile_problem(&p, sizeof p));
+    p.psk_len = 8;
+    std::memset(p.psk, 'a', 8);
+    CHECK(sm8750_wifi_profile_problem(&p, sizeof p) != nullptr);
+  }
   // WPA3-SAE: 8..64 non-control bytes; 64-hex raw PSK reserved for WPA2
   p = base(Sm8750WifiSecSae);
   CHECK(!sm8750_wifi_profile_problem(&p, sizeof p));

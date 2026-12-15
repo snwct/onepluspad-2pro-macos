@@ -232,9 +232,9 @@ int main()
     while (netQueuePut(q, frame, sizeof frame, put == 0)) ++put;
     CHECK(put == kNetQueueSlots - 1 && q.full == 1 && netQueueCount(q) == kNetQueueSlots - 1);
     const NetFrame *f = netQueuePeek(q);
-    CHECK(f && f->eapol && f->length == 100);
+    CHECK(f && f->traffic == NetTraffic::handshake && f->isControl() && f->length == 100);
     netQueuePop(q, true);
-    CHECK(!netQueuePeek(q)->eapol && q.sent == 1);
+    CHECK(!netQueuePeek(q)->isControl() && q.sent == 1);
     netQueueClear(q);
     CHECK(!netQueuePeek(q) && q.dropped == kNetQueueSlots - 2 && netQueueCount(q) == 0);
   }

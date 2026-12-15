@@ -124,7 +124,7 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   void postEvent(uint32_t code, const sm8750wifi::a80211::LinkEvent &link = {});
   void postDriverAvailable(bool available, const char *why);
   void syncDriverAvailable(bool force, const char *why);
-  void waitAssociationOutcome();
+  void waitAssociationOutcome(bool enterprise);
   void scanStarted(sm8750wifi::a80211::ScanEndKind kind, uint32_t serial);
   void radioScanEnds();
   void noteOtherIoctl(unsigned long cmd);
@@ -705,6 +705,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
   if (traceJoin) note80211("Sm8750WifiAppleJoinV1 GET21 generation %u result %u", generation, result);
   if (set && type == kAssociate) {
     if (a.associationProfile) {
+      const bool enterprise = sm8750_wifi_security_is_enterprise(a.associationProfileData.security) != 0;
       const int e = sm8750_wifi_net_menu_join_profile(&a.associationProfileData);
       sm8750_wifi_profile_wipe(&a.associationProfileData);
       if (e) {
@@ -714,7 +715,8 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
         char caller[32] = {};
         proc_selfname(caller, sizeof caller);
         note80211("Sm8750WifiSET20SourceV1 accepted caller=%s", !strcmp(caller, "airportd") ? "airportd" : "other");
-        waitAssociationOutcome();
+        waitAssociationOutcome(enterprise);
+        syncAssociation(true);
       }
     } else if (a.error) {
       if (a.associationHeaderValid) {
@@ -975,7 +977,7 @@ void Sm8750Wifi80211::syncDriverAvailable(bool force, const char *why)
 // saw no current network, passed airportd's AlreadyAssoc gate, and its own association began with "Will disassociate due to new
 // association request": every join was cut ~170 ms in (generations 4..11+ after a toggle). Waiting here, outside every lock, until
 // the station is authorized, failed, superseded or powered off (bounded) lets the next request find the network current.
-void Sm8750Wifi80211::waitAssociationOutcome()
+void Sm8750Wifi80211::waitAssociationOutcome(bool enterprise)
 {
   const unsigned waitMs = sm8750_wifi_assoc_radio_usable() ? kAssociateWaitMs : 20000;
   struct sm8750_wifi_assoc_snapshot raw = {};
@@ -993,6 +995,7 @@ void Sm8750Wifi80211::waitAssociationOutcome()
     if (raw.join_generation != generation) { outcome = "superseded"; break; }
     if (!raw.power) { outcome = "power off"; break; }
     if (raw.authorized) { outcome = "authorized"; break; }
+    if (enterprise && raw.associated && sm8750_wifi_auth_type_is_enterprise(raw.auth_type)) { outcome = "associated (EAP)"; break; }
     if (raw.associate_result == 2 || raw.associate_result == 9) { outcome = raw.associate_result == 9 ? "timed out" : "failed"; break; }
     if (elapsedNs >= uint64_t(waitMs) * 1000000ull) { outcome = raw.associated ? "associated, not yet authorized" : "timeout"; break; }
   }
@@ -1196,6 +1199,7 @@ void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   next.opMode = raw.op_mode ? raw.op_mode : kOpModeStation;
   next.result = raw.associate_result;
   next.generation = raw.join_generation;
+  next.linkGeneration = raw.link_generation;
   next.state = raw.state;
   next.phyKind = raw.phy_kind;
   next.bandwidthMhz = raw.bandwidth_mhz ? raw.bandwidth_mhz : 20;

@@ -435,6 +435,48 @@ static void testChoice()
   sec.choice.net.security.rsnCaps = 0;
   sec.choice.net.security.akm = 1u << kRsnAkmSae;
   CHECK(!stadetail::securityFits(sec));                      // WPA3 only
+
+  // WPA2-Enterprise (AKM 1) and WPA2-Enterprise-SHA256 / WPA3-Enterprise 128-bit (AKM 5 + PMF)
+  {
+    Sta ent = sec;
+    ent.choice.net.rsnElementLength = 22;
+    ent.choice.net.security.groupCipher = kRsnCipherCcmp;
+    ent.choice.net.security.pairwise = 1u << kRsnCipherCcmp;
+    ent.choice.net.security.mgmtCipher = kRsnMgmtCipherBipCmac128;
+    // AKM 1 only, no PMF
+    ent.security = Sm8750WifiSecWpa2Enterprise;
+    ent.choice.net.security.akm = 1u << kRsnAkm8021x;
+    ent.choice.net.security.rsnCaps = 0;
+    CHECK(stadetail::securityFits(ent) && ent.rsn && ent.akm == kRsnAkm8021x && staEnterpriseActive(ent) && !staPmfActive(ent));
+    // AKM 1 with TKIP group cipher (non-PMF) allowed
+    ent.choice.net.security.groupCipher = kRsnCipherTkip;
+    CHECK(stadetail::securityFits(ent) && ent.akm == kRsnAkm8021x && ent.groupCipher == kRsnCipherTkip);
+    // AKM 1 + MFP_REQUIRED without AKM 5 rejected
+    ent.choice.net.security.groupCipher = kRsnCipherCcmp;
+    ent.choice.net.security.rsnCaps = kRsnCapMfpCapable | kRsnCapMfpRequired;
+    CHECK(!stadetail::securityFits(ent));
+    // Mixed AKM 1 + AKM 5 with MFPC upgrades WPA2-Enterprise to AKM 5 + PMF
+    ent.choice.net.security.akm = (1u << kRsnAkm8021x) | (1u << kRsnAkm8021xSha256);
+    ent.choice.net.security.rsnCaps = kRsnCapMfpCapable;
+    CHECK(stadetail::securityFits(ent) && ent.akm == kRsnAkm8021xSha256 && staEnterpriseActive(ent) && staPmfActive(ent) &&
+          staOwnRsnCaps(ent) == kRsnCapMfpCapable);
+    // Mandatory PMF AKM 5 (WPA3-Enterprise 128-bit) sets MFPC|MFPR
+    ent.security = Sm8750WifiSecWpa2EnterpriseSha256;
+    ent.choice.net.security.akm = 1u << kRsnAkm8021xSha256;
+    ent.choice.net.security.rsnCaps = kRsnCapMfpCapable | kRsnCapMfpRequired;
+    CHECK(stadetail::securityFits(ent) && ent.akm == kRsnAkm8021xSha256 && staPmfActive(ent) &&
+          staOwnRsnCaps(ent) == (kRsnCapMfpCapable | kRsnCapMfpRequired));
+    // Explicit SHA256 enterprise profile must NOT downgrade to AKM 1
+    ent.choice.net.security.akm = 1u << kRsnAkm8021x;
+    ent.choice.net.security.rsnCaps = 0;
+    CHECK(!stadetail::securityFits(ent));
+    // staSetProfile accepts enterprise security values and rejects out-of-range
+    Sta profSta;
+    const uint8_t name[4] = {'c', 'o', 'r', 'p'};
+    CHECK(staSetProfile(profSta, name, 4, Sm8750WifiSecWpa2Enterprise, nullptr));
+    CHECK(staSetProfile(profSta, name, 4, Sm8750WifiSecWpa2EnterpriseSha256, nullptr));
+    CHECK(!staSetProfile(profSta, name, 4, 5, nullptr));
+  }
 }
 
 // ================================================================================================ the machine, end to end
