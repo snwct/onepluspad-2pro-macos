@@ -46,6 +46,24 @@ constexpr bool shouldPollXo(uint64_t tickNum) { return (tickNum % kXoPollTicks) 
 constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) == 0; }
 static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
               "periodic log ticks must coincide with XO ADC poll ticks");
+// CPU residency arrays are published every second (matching userland/bench/erhai-bench.c).
+constexpr bool shouldPublishResidency(uint64_t tickNum) { return (tickNum % kXoPollTicks) == 0; }
+template <typename T>
+struct PublishedVal {
+    T val{};
+    bool valid = false;
+    bool update(T next) {
+        if (valid && val == next) return false;
+        val = next;
+        valid = true;
+        return true;
+    }
+    bool clear() {
+        if (!valid) return false;
+        valid = false;
+        return true;
+    }
+};
 int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0;
 int config SYSCTL_HANDLER_ARGS;
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
@@ -195,6 +213,14 @@ class Sm8750Thermal : public IOService {
     int publishedThermalState = -1;
     uint32_t publishedWarningLevel = UINT32_MAX;
     uint32_t publishedSpeedLimitPct = 0;
+    PublishedVal<int32_t> pubThermalState{};
+    PublishedVal<uint32_t> pubWarningLevel{}, pubSpeedLimit{};
+    PublishedVal<int> pubHottestCpu{}, pubGpuTemp{}, pubCpuTemp[2]{};
+    PublishedVal<uint32_t> pubGpuState{}, pubGpuCap{};
+    PublishedVal<uint64_t> pubInputBoosts{};
+    PublishedVal<uint32_t> pubCpuTarget[2]{}, pubCpuCeiling[2]{}, pubCpuCoolState[2]{};
+    PublishedVal<uint32_t> pubCpuCurKhz[2]{}, pubCpuScmiStatus[2]{}, pubCpuDemandKhz[2]{};
+    PublishedVal<uint64_t> pubCpuBoostSamples[2]{}, pubCpuLevelChanges[2]{}, pubCpuCswUpdates[2]{};
     unsigned onlineCpuCount = 8;
     const OSSymbol *symThermalWarning = nullptr;
     const OSSymbol *symCpuPowerLimits = nullptr;
@@ -210,7 +236,8 @@ class Sm8750Thermal : public IOService {
     void initAdc();
     void readConnectors();
     void publishThermalPressure(envelope::Stage stage, uint32_t speedLimitPct, int peakCpuDeciC);
-    void scaleCpu(unsigned domain, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical);
+    void scaleCpu(unsigned domain, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical,
+                  bool publishResidency);
     void poll();
     void cleanup();
     static void tick(OSObject *owner, IOTimerEventSource *) { static_cast<Sm8750Thermal *>(owner)->poll(); }
@@ -379,10 +406,10 @@ void Sm8750Thermal::publishThermalPressure(envelope::Stage stage, uint32_t speed
     const int32_t stateVal = static_cast<int32_t>(stage);
     const uint32_t warnLevel = envelope::iopmThermalWarningLevel(stage);
     __atomic_store_n(&sm8750_thermal_state, stateVal, __ATOMIC_RELEASE);
-    setProperty("thermal-state", uint64_t(uint32_t(stateVal)), 32);
-    setProperty("thermal-warning-level", warnLevel, 32);
-    setProperty("cpu-speed-limit", speedLimitPct, 32);
-    if (peakCpuDeciC > -2049)
+    if (pubThermalState.update(stateVal)) setProperty("thermal-state", uint64_t(uint32_t(stateVal)), 32);
+    if (pubWarningLevel.update(warnLevel)) setProperty("thermal-warning-level", warnLevel, 32);
+    if (pubSpeedLimit.update(speedLimitPct)) setProperty("cpu-speed-limit", speedLimitPct, 32);
+    if (peakCpuDeciC > -2049 && pubHottestCpu.update(peakCpuDeciC))
         setProperty("hottest-cpu-deci-c", uint64_t(uint32_t(peakCpuDeciC)), 32);
 
     IOPMrootDomain *root = getPMRootDomain();
@@ -415,7 +442,8 @@ void Sm8750Thermal::publishThermalPressure(envelope::Stage stage, uint32_t speed
     }
 }
 
-void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical) {
+void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical,
+                             bool publishResidency) {
     auto &dom = domains[d];
     if (!dom.count) return;
     const int rawMode = __atomic_load_n(&cpuMode, __ATOMIC_RELAXED);
@@ -504,32 +532,69 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     if (!status && current == int(dom.count - 1) && publishedTarget == dom.count - 1) ++boostSamples[d];
 
     char name[48];
-    snprintf(name, sizeof(name), "cpu%u-target-khz", d); setProperty(name, dom.levels[publishedTarget].khz, 32);
-    snprintf(name, sizeof(name), "cpu%u-ceiling-khz", d); setProperty(name, dom.levels[ceiling].khz, 32);
-    snprintf(name, sizeof(name), "cpu%u-cooling-state", d); setProperty(name, coolingState, 32);
-    if (hottestDeciC[d] > -2049) {
+    const uint32_t targetKhz = dom.levels[publishedTarget].khz;
+    const uint32_t ceilingKhz = dom.levels[ceiling].khz;
+    const uint64_t levelChanges = __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED);
+    const uint64_t cswUpdates = __atomic_load_n(&schedState.cswUpdates[d], __ATOMIC_RELAXED);
+    if (pubCpuTarget[d].update(targetKhz)) {
+        snprintf(name, sizeof(name), "cpu%u-target-khz", d);
+        setProperty(name, targetKhz, 32);
+    }
+    if (pubCpuCeiling[d].update(ceilingKhz)) {
+        snprintf(name, sizeof(name), "cpu%u-ceiling-khz", d);
+        setProperty(name, ceilingKhz, 32);
+    }
+    if (pubCpuCoolState[d].update(coolingState)) {
+        snprintf(name, sizeof(name), "cpu%u-cooling-state", d);
+        setProperty(name, coolingState, 32);
+    }
+    if (hottestDeciC[d] > -2049 && pubCpuTemp[d].update(hottestDeciC[d])) {
         snprintf(name, sizeof(name), "cpu%u-temp-deci-c", d);
         setProperty(name, uint64_t(uint32_t(hottestDeciC[d])), 32);
     }
-    snprintf(name, sizeof(name), "cpu%u-boost-samples", d); setProperty(name, boostSamples[d], 64);
-    snprintf(name, sizeof(name), "cpu%u-level-changes", d);
-    setProperty(name, __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
-    snprintf(name, sizeof(name), "cpu%u-csw-updates", d);
-    setProperty(name, __atomic_load_n(&schedState.cswUpdates[d], __ATOMIC_RELAXED), 64);
-    uint64_t ms[scmi::kMaxLevels];
-    for (unsigned i = 0; i < dom.count; ++i) { absolutetime_to_nanoseconds(residency[d][i], &ms[i]); ms[i] /= 1000000; }
-    snprintf(name, sizeof(name), "cpu%u-residency-ms", d); setArray(this, name, ms, dom.count);
-    snprintf(name, sizeof(name), "cpu%u-current-khz", d);
-    if (!status && current >= 0) setProperty(name, dom.levels[current].khz, 32);
-    else removeProperty(name);
-    snprintf(name, sizeof(name), "cpu%u-scmi-status", d); setProperty(name, uint32_t(status), 32);
-    snprintf(name, sizeof(name), "cpu%u-demand-khz", d); setProperty(name, reqKhz, 32);
+    if (pubCpuBoostSamples[d].update(boostSamples[d])) {
+        snprintf(name, sizeof(name), "cpu%u-boost-samples", d);
+        setProperty(name, boostSamples[d], 64);
+    }
+    if (pubCpuLevelChanges[d].update(levelChanges)) {
+        snprintf(name, sizeof(name), "cpu%u-level-changes", d);
+        setProperty(name, levelChanges, 64);
+    }
+    if (pubCpuCswUpdates[d].update(cswUpdates)) {
+        snprintf(name, sizeof(name), "cpu%u-csw-updates", d);
+        setProperty(name, cswUpdates, 64);
+    }
+    if (publishResidency) {
+        uint64_t ms[scmi::kMaxLevels];
+        for (unsigned i = 0; i < dom.count; ++i) { absolutetime_to_nanoseconds(residency[d][i], &ms[i]); ms[i] /= 1000000; }
+        snprintf(name, sizeof(name), "cpu%u-residency-ms", d);
+        setArray(this, name, ms, dom.count);
+    }
+    if (!status && current >= 0) {
+        const uint32_t curLevelKhz = dom.levels[current].khz;
+        if (pubCpuCurKhz[d].update(curLevelKhz)) {
+            snprintf(name, sizeof(name), "cpu%u-current-khz", d);
+            setProperty(name, curLevelKhz, 32);
+        }
+    } else if (pubCpuCurKhz[d].clear()) {
+        snprintf(name, sizeof(name), "cpu%u-current-khz", d);
+        removeProperty(name);
+    }
+    if (pubCpuScmiStatus[d].update(uint32_t(status))) {
+        snprintf(name, sizeof(name), "cpu%u-scmi-status", d);
+        setProperty(name, uint32_t(status), 32);
+    }
+    if (pubCpuDemandKhz[d].update(reqKhz)) {
+        snprintf(name, sizeof(name), "cpu%u-demand-khz", d);
+        setProperty(name, reqKhz, 32);
+    }
 }
 
 void Sm8750Thermal::poll() {
     const uint64_t tickNum = polls++;
     const bool doXo = adcReady && shouldPollXo(tickNum);
     const bool doLog = shouldLog(tickNum);
+    const bool doResidency = shouldPublishResidency(tickNum);
     const uint64_t nowMs = nowUs(nullptr) / 1000;
     applyClassPolicy();
     uint32_t gpuLevels[scmi::kMaxLevels];
@@ -573,7 +638,7 @@ void Sm8750Thermal::poll() {
         const uint64_t critNow = mach_absolute_time();
         uint32_t speedPct = 100u;
         for (unsigned d = 0; d < 2; ++d) {
-            scaleCpu(d, 0u, 0u, critNow, true);
+            scaleCpu(d, 0u, 0u, critNow, true, false);
             if (domains[d].count) {
                 const uint32_t pct = envelope::cpuSpeedLimitPercent(domains[d].levels[0].khz,
                                                                     domains[d].levels[domains[d].count - 1].khz);
@@ -618,7 +683,7 @@ void Sm8750Thermal::poll() {
         if (!domains[d].count) continue;
         const unsigned state = zones.cdev[d].state;
         const unsigned level = envelope::cpuCeilingLevel(domains[d], state);
-        scaleCpu(d, level, state, now, false);
+        scaleCpu(d, level, state, now, false, doResidency);
         const uint32_t pct = envelope::cpuSpeedLimitPercent(domains[d].levels[level].khz,
                                                             domains[d].levels[domains[d].count - 1].khz);
         if (pct < speedPct) speedPct = pct;
@@ -626,11 +691,13 @@ void Sm8750Thermal::poll() {
     const unsigned gpuState = zones.cdev[envelope::kGpu].state;
     const uint32_t gpuCap = envelope::gpuCeilingKhz(gpuLevels, gpuLevelCount, gpuState);
     gpuVote.update(gpuCap, gpuCap, gpuCeiling, adreno830_dcvs_park_if_above);
-    setProperty("gpu-cooling-state", gpuState, 32);
-    setProperty("gpu-ceiling-khz", gpuCap, 32);
-    if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
+    if (pubGpuState.update(gpuState)) setProperty("gpu-cooling-state", gpuState, 32);
+    if (pubGpuCap.update(gpuCap)) setProperty("gpu-ceiling-khz", gpuCap, 32);
+    if (hottestDeciC[2] > -2049 && pubGpuTemp.update(hottestDeciC[2]))
+        setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
     const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
-    setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
+    const uint64_t inputBoosts = __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED);
+    if (pubInputBoosts.update(inputBoosts)) setProperty("cpu-input-boosts", inputBoosts, 64);
     publishThermalPressure(zones.stage(), speedPct, peakCpu);
     if (doLog)
         IOLog("Sm8750Thermal: thermal state %d (CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz)\n",

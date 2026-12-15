@@ -360,8 +360,18 @@ class Tracker {
     return 0u;
   }
 
+  bool domainActive(uint64_t coreMask) const
+  {
+    for (uint64_t m = coreMask; m; m &= m - 1) {
+      const unsigned cpu = unsigned(__builtin_ctzll(m));
+      if (cpu < kCores && (__atomic_load_n(&cores[cpu].slot, __ATOMIC_RELAXED) >> 11 & 1)) return true;
+    }
+    return false;
+  }
+
   // Max requested frequency across all cores in a shared-clock domain (sugov_next_freq_shared),
-  // incorporating the interactive burst floor while staying strictly subordinate to thermalCapKhz.
+  // incorporating the interactive burst and input boost floors only while at least one core in
+  // the domain is actively running, while staying strictly subordinate to thermalCapKhz.
   uint32_t domainDemandKhz(uint64_t coreMask, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
                            uint32_t thermalCapKhz = 0, unsigned domain = 0) const
   {
@@ -371,8 +381,9 @@ class Tracker {
       const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz);
       if (req > peak) peak = req;
     }
-    const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now);
-    const uint32_t inputFloor = inputBoostFloorKhz(domain, now);
+    const bool active = domainActive(coreMask);
+    const uint32_t burstFloor = active ? domainInteractiveFloorKhz(coreMask, now) : 0u;
+    const uint32_t inputFloor = active ? inputBoostFloorKhz(domain, now) : 0u;
     const uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;
     const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
     return effectiveTargetKhz(cap, peak, floorKhz);
@@ -412,12 +423,16 @@ struct SchedutilDomain {
     return target > cap ? cap : target;
   }
 
-  // sugov_hold_freq: maintain current OPP when reducing frequency without an intervening idle.
-  bool holdFreq(unsigned cpu, uint32_t idleNow)
+  // sugov_hold_freq: read-only check so a rate-limited skip cannot prematurely overwrite savedIdle.
+  bool shouldHoldFreq(unsigned cpu, uint32_t idleNow) const
   {
     if (cpu >= Tracker::kCores) return false;
-    const uint32_t prev = __atomic_exchange_n(&savedIdle[cpu], idleNow, __ATOMIC_RELAXED);
-    return idleNow == prev;
+    return idleNow == __atomic_load_n(&savedIdle[cpu], __ATOMIC_RELAXED);
+  }
+
+  void recordIdle(unsigned cpu, uint32_t idleNow)
+  {
+    if (cpu < Tracker::kCores) __atomic_store_n(&savedIdle[cpu], idleNow, __ATOMIC_RELAXED);
   }
 
   // Caller holds the domain lock. Measure the firmware interval from the completed

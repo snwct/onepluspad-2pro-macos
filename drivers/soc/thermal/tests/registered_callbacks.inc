@@ -107,10 +107,12 @@ struct Sm8750Thermal : IOService {
     bool prepareHardware() {
         schedState = {};
         tracker = {};
+        for (auto &cd : schedState.coreDomain) cd = -1;
         auto &domain = schedState.domains[0];
         domain = makeDomain(kPerfOpps);
         schedState.fcLock[0] = &lock;
         schedState.fcSet[0].chan = &mmio;
+        schedState.coreDomain[0] = 0;
         schedState.domainMask[0] = 1;
         schedState.curKhz[0] = kPerfOpps[0];
         schedState.maxKhz[0] = kPerfOpps[15];
@@ -121,6 +123,7 @@ struct Sm8750Thermal : IOService {
         prime = makeDomain(kPrimeOpps);
         schedState.fcLock[1] = &lock1;
         schedState.fcSet[1].chan = &mmio1;
+        schedState.coreDomain[6] = 1;
         schedState.domainMask[1] = 1ULL << 6;
         schedState.curKhz[1] = kPrimeOpps[0];
         schedState.maxKhz[1] = kPrimeOpps[15];
@@ -252,26 +255,60 @@ void testInputBoost()
     CHECK(wantPerf > 0 && perf.levels[wantPerf].khz == governor::kInputBoostFloorPerfKhz);
     CHECK(wantPrime > 0 && prime.levels[wantPrime].khz == governor::kInputBoostFloorPrimeKhz);
 
-    // Idle domains immediately jump to per-domain input boost floors on touch/keyboard event.
+    // Completely idle domains do not receive an immediate FastChannel jump; the boost window is
+    // recorded so the next thread scheduled onto either domain picks it up immediately.
     clockNow = 500000;
     boostInputNow();
-    CHECK(hw.mmio == perf.levels[wantPerf].key && hw.mmio1 == prime.levels[wantPrime].key);
-    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 1 && schedState.inputBoosts == 1);
+    CHECK(hw.mmio == 0 && hw.mmio1 == 0);
+    CHECK(schedState.levelChanges[0] == 0 && schedState.levelChanges[1] == 0 && schedState.inputBoosts == 1);
     CHECK(tracker.inputBoostFloorKhz(0, clockNow) == governor::kInputBoostFloorPerfKhz);
     CHECK(tracker.inputBoostFloorKhz(1, clockNow) == governor::kInputBoostFloorPrimeKhz);
-    CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], 0, 0) == governor::kInputBoostFloorPerfKhz);
-    CHECK(tracker.domainDemandKhz(1ULL << 6, clockNow, kPrimeOpps[0], kPrimeOpps[15], 0, 1) ==
-          governor::kInputBoostFloorPrimeKhz);
+    CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], 0, 0) == 0u);
+    CHECK(tracker.domainDemandKhz(1ULL << 6, clockNow, kPrimeOpps[0], kPrimeOpps[15], 0, 1) == 0u);
 
-    // Continuous drag extends the 200 ms deadline without issuing redundant MMIO writes.
+    // Cluster 0 active (CPU 0 running), Cluster 1 completely idle: boostInputNow jumps Cluster 0
+    // immediately to 3072 MHz while leaving idle Cluster 1 untouched (preserving cl5 residency).
+    clockNow += 250000;
+    governor::ThreadLoad uiPerf{clockNow - 50000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    perfcontrol_thread_data perfThread{PERFCONTROL_CLASS_NONUI, &uiPerf}, idle{PERFCONTROL_CLASS_IDLE, &uiPerf};
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idle, &perfThread, nullptr, nullptr);
+    CHECK(tracker.domainActive(schedState.domainMask[0]) && !tracker.domainActive(schedState.domainMask[1]));
+    boostInputNow();
+    CHECK(hw.mmio == perf.levels[wantPerf].key && hw.mmio1 == 0);
+    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 0 && schedState.inputBoosts == 2);
+    CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], 0, 0) == governor::kInputBoostFloorPerfKhz);
+    CHECK(tracker.domainDemandKhz(1ULL << 6, clockNow, kPrimeOpps[0], kPrimeOpps[15], 0, 1) == 0u);
+
+    // Active input boost is NOT wiped out by a 60 us micro-idle gap (downRateLimitAbs = 5000 us holds).
+    clockNow += 60;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &perfThread, &idle, nullptr, nullptr);
+    CHECK(!tracker.domainActive(schedState.domainMask[0]));
+    CHECK(hw.mmio == perf.levels[wantPerf].key && schedState.sched[0].nextLevel == wantPerf);
+    CHECK(schedState.levelChanges[0] == 1);
+    clockNow += 60;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idle, &perfThread, nullptr, nullptr);
+    CHECK(tracker.domainActive(schedState.domainMask[0]));
+    CHECK(hw.mmio == perf.levels[wantPerf].key && schedState.sched[0].nextLevel == wantPerf);
+    CHECK(schedState.levelChanges[0] == 1);
+
+    // Continuous drag extends the 200 ms deadline without issuing redundant MMIO writes or waking Cluster 1.
     clockNow += 50000;
     boostInputNow();
-    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 1 && schedState.inputBoosts == 2);
+    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 0 && schedState.inputBoosts == 3);
     CHECK(tracker.inputBoostFloorKhz(0, clockNow + 199999) == governor::kInputBoostFloorPerfKhz);
     CHECK(tracker.inputBoostFloorKhz(0, clockNow + 200000) == 0u);
     CHECK(tracker.inputBoostFloorKhz(1, clockNow + 200000) == 0u);
 
-    // Thermal ceiling strictly caps input boost.
+    // Once a real thread context-switches onto Cluster 1 within the boost window, Cluster 1 jumps to 3801.6 MHz.
+    clockNow += 1000;
+    governor::ThreadLoad uiPrime{clockNow - 50000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    perfcontrol_thread_data primeThread{PERFCONTROL_CLASS_NONUI, &uiPrime};
+    installed.csw(CONTEXT_SWITCH, 6, clockNow, 0, &idle, &primeThread, nullptr, nullptr);
+    CHECK(hw.mmio1 == prime.levels[wantPrime].key && schedState.levelChanges[1] == 1);
+    CHECK(tracker.domainDemandKhz(1ULL << 6, clockNow, kPrimeOpps[0], kPrimeOpps[15], 0, 1) ==
+          governor::kInputBoostFloorPrimeKhz);
+
+    // Thermal ceiling strictly caps input boost on an active domain.
     schedState.sched[0].maxLevel = 3;
     schedState.sched[0].nextLevel = 0;
     hw.mmio = 0;
@@ -280,6 +317,111 @@ void testInputBoost()
     CHECK(hw.mmio == perf.levels[3].key);
     CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], perf.levels[3].khz, 0) ==
           perf.levels[3].khz);
+}
+
+void testIdleRampDownAndMicroIdleProtection()
+{
+    TestDomain hw;
+    const auto &perf = schedState.domains[0];
+    const unsigned interactiveOpp = scmi::slowestAtLeast(perf, governor::kInteractiveFloorKhz);
+    CHECK(interactiveOpp > 0);
+
+    // 1. Short interactive handoff burst followed by idle after 100 us:
+    //    downRateLimitAbs (5000 us) holds OPP across the micro-idle gap without corrupting savedIdle,
+    //    so an interactive wake 100 us later is NOT blocked at OPP 0, and once 5 ms elapses after
+    //    the burst, the domain drops cleanly to OPP 0.
+    clockNow = 1000000;
+    governor::ThreadLoad uiA{clockNow - 50000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    governor::ThreadLoad uiB{clockNow - 50000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    perfcontrol_thread_data tA{PERFCONTROL_CLASS_NONUI, &uiA}, tB{PERFCONTROL_CLASS_NONUI, &uiB};
+    perfcontrol_thread_data idle{PERFCONTROL_CLASS_IDLE, &uiA};
+
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idle, &tA, nullptr, nullptr);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tA, &tB, nullptr, nullptr);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tB, &tA, nullptr, nullptr);
+    CHECK(hw.mmio == perf.levels[interactiveOpp].key && schedState.sched[0].nextLevel == interactiveOpp);
+    const uint32_t savedAtRise = schedState.sched[0].savedIdle[0];
+
+    // Enter all-idle 100 us after the rise (< 5 ms downRateLimitAbs): must stay at interactiveOpp
+    // and must NOT prematurely overwrite savedIdle[0].
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tA, &idle, nullptr, nullptr);
+    CHECK(!tracker.domainActive(schedState.domainMask[0]));
+    CHECK(hw.mmio == perf.levels[interactiveOpp].key && schedState.sched[0].nextLevel == interactiveOpp);
+    CHECK(schedState.sched[0].savedIdle[0] == savedAtRise);
+    CHECK(tracker.idleCount(0) == savedAtRise + 1u);
+
+    // Interactive wake 100 us after going idle: still at interactiveOpp (NOT starved at OPP 0).
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idle, &tA, nullptr, nullptr);
+    CHECK(tracker.domainActive(schedState.domainMask[0]));
+    CHECK(hw.mmio == perf.levels[interactiveOpp].key && schedState.sched[0].nextLevel == interactiveOpp);
+
+    // Enter idle again and let downRateLimitAbs (5000 us) elapse -> next switch drops cleanly to OPP 0.
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tA, &idle, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel == interactiveOpp);
+    CHECK(schedState.sched[0].savedIdle[0] == savedAtRise);
+
+    clockNow += 5000;
+    governor::ThreadLoad bg0{clockNow - 50000, governor::kUtilOne / 64, governor::kUtilOne / 64, 0, 0};
+    perfcontrol_thread_data tBg0{PERFCONTROL_CLASS_NONUI, &bg0};
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idle, &tBg0, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel == 0u && hw.mmio == perf.levels[0].key);
+    CHECK(schedState.sched[0].savedIdle[0] == tracker.idleCount(0));
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tBg0, &idle, nullptr, nullptr);
+
+    // 2. Non-idle rate-limited ramp-down with another core active must not prematurely mutate savedIdle[cpu].
+    schedState.coreDomain[1] = 0;
+    schedState.domainMask[0] = 0x3ULL;
+    clockNow += 100000;
+    governor::ThreadLoad bg1{clockNow - 50000, governor::kUtilOne / 64, governor::kUtilOne / 64, 0, 0};
+    perfcontrol_thread_data tBg1{PERFCONTROL_CLASS_NONUI, &bg1};
+    installed.csw(CONTEXT_SWITCH, 1, clockNow, 0, &idle, &tBg1, nullptr, nullptr);
+    clockNow += 600;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idle, &tA, nullptr, nullptr);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tA, &tB, nullptr, nullptr);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tB, &tA, nullptr, nullptr);
+    CHECK(hw.mmio == perf.levels[interactiveOpp].key && schedState.sched[0].nextLevel == interactiveOpp);
+    const uint32_t savedBefore = schedState.sched[0].savedIdle[0];
+
+    clockNow += 1000;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tA, &idle, nullptr, nullptr);
+    CHECK(tracker.domainActive(schedState.domainMask[0]));
+    CHECK(schedState.sched[0].nextLevel == interactiveOpp);
+    CHECK(schedState.sched[0].savedIdle[0] == savedBefore);
+    CHECK(tracker.idleCount(0) == savedBefore + 1u);
+
+    clockNow += 5000;
+    bg0 = {clockNow - 50000, governor::kUtilOne / 64, governor::kUtilOne / 64, 0, 0};
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idle, &tBg0, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel == 0u && hw.mmio == perf.levels[0].key);
+    CHECK(schedState.sched[0].savedIdle[0] == tracker.idleCount(0));
+
+    // 3. When target clamps down to curTarget (thermal cap == curTarget), recordIdle still runs.
+    installed.csw(CONTEXT_SWITCH, 1, clockNow, 0, &tBg1, &idle, nullptr, nullptr);
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tBg0, &idle, nullptr, nullptr);
+    clockNow += 100000;
+    schedState.sched[0].maxLevel = 3;
+    schedState.sched[0].nextLevel = 3;
+    schedState.sched[0].lastUpdate = clockNow;
+    hw.mmio = perf.levels[3].key;
+    clockNow += 1000;   // < 5 ms downRateLimitAbs: idle drop is deferred, savedIdle[0] stays stale.
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idle, &idle, nullptr, nullptr);
+    const uint32_t idleAfterClampGap = tracker.idleCount(0);
+    CHECK(schedState.sched[0].nextLevel == 3u && schedState.sched[0].savedIdle[0] != idleAfterClampGap);
+    clockNow += 1000;   // >= 500 us upRateLimitAbs: heavy thread clamps to maxLevel == curTarget (3).
+    governor::ThreadLoad heavy{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+    perfcontrol_thread_data tHeavy{PERFCONTROL_CLASS_NONUI, &heavy};
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idle, &tHeavy, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel == 3u && hw.mmio == perf.levels[3].key);
+    CHECK(schedState.sched[0].savedIdle[0] == idleAfterClampGap);
 }
 
 }  // namespace registered_callbacks

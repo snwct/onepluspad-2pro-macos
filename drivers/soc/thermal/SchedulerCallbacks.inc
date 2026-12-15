@@ -67,15 +67,14 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
         tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d));
     unsigned target = scmi::slowestAtLeast(schedState.domains[d], reqKhz);
     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
-    if (!quantum) {
-        const uint32_t idleNow = tracker.idleCount(cpu);
-        if (target < curTarget) {
-            if (ds.holdFreq(cpu, idleNow)) target = curTarget;
-        } else {
-            __atomic_store_n(&ds.savedIdle[cpu], idleNow, __ATOMIC_RELAXED);
-        }
+    const uint32_t idleNow = !quantum ? tracker.idleCount(cpu) : 0u;
+    if (!quantum && target < curTarget && ds.shouldHoldFreq(cpu, idleNow)) {
+        target = curTarget;
     }
     target = ds.clampLevel(target);
+    if (!quantum && target == curTarget) {
+        ds.recordIdle(cpu, idleNow);
+    }
     const bool rising = target > curTarget;
     if (target == curTarget || (quantum && !rising) || !ds.shouldUpdate(now, rising)) return;
     auto commit = [&] {
@@ -87,6 +86,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
         const int appliedTarget = ds.commitFast(schedState.fcSet[d], schedState.domains[d], target,
                                                 mach_absolute_time, request);
         if (appliedTarget >= 0) {
+            if (!quantum) ds.recordIdle(cpu, idleNow);
             __atomic_store_n(&schedState.curKhz[d], schedState.domains[d].levels[appliedTarget].khz, __ATOMIC_RELEASE);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
             if (!quantum) __atomic_fetch_add(&schedState.cswUpdates[d], 1u, __ATOMIC_RELAXED);
@@ -129,6 +129,9 @@ void boostInputNow() {
     for (unsigned d = 0; d < 2; ++d) {
         const auto &dom = schedState.domains[d];
         if (!dom.count || !schedState.fcSet[d].ready() || !schedState.fcLock[d]) continue;
+        // Do not wake a completely idle domain (e.g., Prime in cl5) with an immediate FastChannel
+        // jump; the next context switch onto that domain picks up the recorded input boost window.
+        if (!tracker.domainActive(schedState.domainMask[d])) continue;
         auto &ds = schedState.sched[d];
         const unsigned target = ds.clampLevel(scmi::slowestAtLeast(dom, governor::inputBoostTargetKhz(d)));
         if (target <= __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED)) continue;

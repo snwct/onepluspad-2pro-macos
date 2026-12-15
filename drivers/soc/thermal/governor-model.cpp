@@ -100,10 +100,11 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
   bool prevValid = false;
   for (auto &t : threads) t.nextRelease = uint64_t(t.phaseMs * 1000) * kTicksPerUs;
   Result result;
-  auto switchLevel = [&](unsigned d, uint64_t now, unsigned target) {
+  auto switchLevel = [&](unsigned d, uint64_t now, unsigned target) -> int {
     const scmi::FastChannel fc{&level[d]};  // The model's firmware keys equal their OPP indices.
-    if (sched[d].commitFast(fc, dom[d], target, [now] { return now; }) >= 0)
-      result.trace[d].push_back({now, level[d]});
+    const int applied = sched[d].commitFast(fc, dom[d], target, [now] { return now; });
+    if (applied >= 0) result.trace[d].push_back({now, level[d]});
+    return applied;
   };
   double khzTime[2]{};
   unsigned counted = 0, top[2]{}, low[2]{};
@@ -170,12 +171,15 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
         unsigned target = scmi::slowestAtLeast(dom[d], reqKhz);
         const uint32_t curTarget = sched[d].nextLevel;
         const uint32_t idleNow = tracker.idleCount(c);
-        if (target < curTarget) {
-          if (sched[d].holdFreq(c, idleNow)) target = curTarget;
-        } else {
-          sched[d].savedIdle[c] = idleNow;
+        if (target < curTarget && sched[d].shouldHoldFreq(c, idleNow)) {
+          target = curTarget;
         }
-        switchLevel(d, now, target);
+        target = sched[d].clampLevel(target);
+        if (target == curTarget) {
+          sched[d].recordIdle(c, idleNow);
+        } else if (switchLevel(d, now, target) >= 0) {
+          sched[d].recordIdle(c, idleNow);
+        }
       }
     }
     for (unsigned c = 0; c < kCores; ++c) {
@@ -500,6 +504,32 @@ int main()
     check(pureIdleSched.lowFraction[0] >= pureIdleCore.lowFraction[0] &&
               pureIdleSched.lowFraction[1] >= pureIdleCore.lowFraction[1],
           "schedutil: idle low-level fraction unchanged vs core estimator");
+  }
+  {
+    // Sub-5ms interactive handoff burst followed by a short 100-200 us idle gap + wake, then a
+    // light wake after the 5 ms downRateLimitAbs window: must hold OPP across the micro-idle gap
+    // (respecting 5 ms downRateLimitAbs) and drop cleanly to OPP 0 once 5 ms elapses (savedIdle
+    // not prematurely overwritten during the rate-limited idle).
+    std::vector<Thread> threads = {periodic("uiA", 31, {0}, kNone, 500.0, 0.02, 210.0),
+                                   periodic("uiB", 32, {0}, kNone, 500.0, 0.02, 210.1),
+                                   periodic("uiC", 33, {0}, kNone, 500.0, 0.02, 210.2),
+                                   periodic("uiWake", 34, {0}, kNone, 500.0, 0.02, 210.5),
+                                   periodic("bg", 30, {0}, kNone, 500.0, 0.05, 216.0)};
+    auto r = scenario("short handoff burst: hold across micro-idle, drop cleanly after 5 ms", threads, 2.0, 0);
+    const uint64_t burstBegin = uint64_t(1210000ULL) * kTicksPerUs;
+    const uint64_t downLimit = uint64_t(governor::kDownRateLimitUs) * kTicksPerUs;
+    const uint64_t maxDropLatency = uint64_t(10000ULL) * kTicksPerUs;
+    uint64_t roseAt = 0, droppedAt = 0;
+    for (const auto &ev : r.task.trace[0]) {
+      if (ev.first >= burstBegin && ev.second >= 7 && !roseAt) roseAt = ev.first;
+      if (roseAt && ev.first > roseAt && ev.second == 0) {
+        droppedAt = ev.first;
+        break;
+      }
+    }
+    check(roseAt != 0 && droppedAt != 0 &&
+              droppedAt - roseAt >= downLimit && droppedAt - roseAt <= maxDropLatency,
+          "schedutil: respects 5 ms downRateLimit across micro-idle and drops cleanly to OPP 0 once elapsed");
   }
   printf("\n%s\n", failures ? "FAILED" : "all checks passed");
   return failures != 0;
