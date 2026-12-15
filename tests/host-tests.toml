@@ -1896,6 +1896,31 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "turnip-va-segregation"
+paths = [
+  "userland/turnip/patches/0054-turnip-darwin-va-segregate-small-bos.patch",
+  "tests/turnip/test_va_segregation.cpp",
+]
+run = '''
+git init -q "$OUT/mesa"
+for p in userland/turnip/patches/00*.patch; do
+  if grep -q 'src/freedreno/vulkan/tu_knl_darwin\.cc' "$p"; then
+    git -C "$OUT/mesa" apply --include=src/freedreno/vulkan/tu_knl_darwin.cc "$PWD/$p"
+  fi
+done
+python3 - "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc" > "$OUT/tu_va_slice.inc" <<'PY'
+import sys
+src = open(sys.argv[1]).read()
+start = src.index("static int\ndarwin_va_cmp_address(")
+end = src.index("\nstatic void\ndarwin_free_iova(", start)
+print(src[start:end])
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" tests/turnip/test_va_segregation.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "kernel-armcpu-spi-counts"
 paths = [
   "kernel/patches/xnu-12377.121.6/platform/armcpu-spi-counts.patch",

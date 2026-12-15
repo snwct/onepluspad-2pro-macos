@@ -1,0 +1,52 @@
+SPDX-License-Identifier: MIT
+
+Segregate small BOs (<= 1 MiB, matching darwin_small() / patch 0018 and 0051)
+to highest-address top-down VA allocation while keeping large BOs (> 1 MiB)
+on best-fit low-end allocation. Prevents small cached command-stream and
+descriptor BOs from pinning inside freed 12-95 MiB IOSurface / render-target
+holes and shattering WindowServer's 3.50 GiB VA window during 4K playback.
+
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index f40858d..d14fb7c 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -916,6 +916,30 @@ darwin_va_alloc(struct darwin_va *va, uint64_t size, uint64_t alignment, bool hi
+    return 0;
+ }
+ 
++/* From the highest-address hole that fits, taking the top of it. Keeps small (<= 1 MiB) BOs and the non-aging
++ * small BO cache packed at the high end of the VA window so they do not pin inside freed large-surface holes. */
++static uint64_t
++darwin_va_alloc_high(struct darwin_va *va, uint64_t size, uint64_t alignment)
++{
++   if (!size || !alignment || (alignment & (alignment - 1)))
++      return 0;
++   struct rb_node *biggest = rb_tree_last(&va->size);
++   if (!biggest || rb_node_data(struct darwin_va_hole, biggest, by_size)->size < size)
++      return 0;
++   for (struct rb_node *node = rb_tree_last(&va->address); node; node = rb_node_prev(node)) {
++      struct darwin_va_hole *hole = rb_node_data(struct darwin_va_hole, node, by_address);
++      if (hole->size < size)
++         continue;
++      const uint64_t end = hole->start + hole->size;
++      const uint64_t at = (end - size) & ~(alignment - 1);
++      if (at >= hole->start) {
++         darwin_va_carve(va, hole, at, size);
++         return at;
++      }
++   }
++   return 0;
++}
++
+ /* The range at a client-chosen address, when it is all free. */
+ static bool
+ darwin_va_alloc_at(struct darwin_va *va, uint64_t address, uint64_t size)
+@@ -980,6 +1004,8 @@ darwin_allocate_iova(struct tu_device *dev, uint64_t size, uint64_t client_iova,
+       } else {
+          *iova = darwin_va_alloc(va, size, os_page_size, true);
+       }
++   } else if (size <= ((uint64_t)1 << 20)) {
++      *iova = darwin_va_alloc_high(va, size, os_page_size);
+    } else {
+       *iova = darwin_va_alloc(va, size, os_page_size, false);
+    }
