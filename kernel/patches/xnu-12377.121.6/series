@@ -150,3 +150,4 @@ local/arm64-hotpath-cache-idle.patch
 local/arm64-pmap-remove-batch.patch
 local/host-vm-stats-count-ratelimit.patch
 local/config-adopt-macos-vm-options-and-encrypted-swap.patch
+local/vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch

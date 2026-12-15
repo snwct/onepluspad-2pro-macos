@@ -1262,7 +1262,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         config = firmware_lock['erhai']
         console = config['ramoops_base'] + config['console_offset']
         args = (f'sheng-smp=1 pstore-console={console:#x} pstore-console-size={config["console_size"]:#x} '
-                'vm_compression_limit=1572864 vm_compressor=4 '
+                'vm_compressor=4 '
                 'sm8750-usb=2 sm8750-usb-net=1 sm8750-usb-net-txflow=1 droidvm-timebase-hz=24000000 native-ufs-root=1 offline-apfs-load=1 '
                 'rootauth=0 sm8750-gpu=2 sm8750-gpu-user-vm=1 '
                 'k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices '
@@ -1311,7 +1311,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
     else:
         config = firmware_lock['erhai']
         console = config['ramoops_base'] + config['console_offset']
-        args = f'-v pstore-console={console:#x} pstore-console-size={config["console_size"]:#x} vm_compression_limit=1572864'
+        args = f'-v pstore-console={console:#x} pstore-console-size={config["console_size"]:#x}'
     args += f' sm8750-usb-shell={int(development)} sm8750-usb-hid={int(development)}'
     if development:
         args += ' erhai-touch-inject=1'

@@ -1723,6 +1723,21 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "kernel-vm-compressor-kva"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch",
+  "tests/kernel/test_vm_compressor_kva.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/vm/vm_compressor_kva_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/vm" tests/kernel/test_vm_compressor_kva.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "turnip-cs-reset"
 paths = ["userland/turnip/patches/", "tests/turnip/test_cs_reset.cpp"]
 needs = ["MESA_SOURCE"]
