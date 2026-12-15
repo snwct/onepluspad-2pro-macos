@@ -104,7 +104,7 @@ inline bool sps(const uint8_t *p, uint32_t n, Sps &s) {
   if (!caps::dimensionsSupported(s.width, s.height)) return false;
   s.maxReorder = s.pocType ? 0 : s.refs; s.maxDpb = s.refs;
   if (b.read(1)) {
-    if (b.read(1)) { const uint32_t aspect = b.read(8); if (aspect == 255) { if (!b.read(16) || !b.read(16)) return false; } else if (!aspect || aspect > 16) return false; }
+    if (b.read(1)) { const uint32_t aspect = b.read(8); if (aspect == 255) { if (!b.read(16) || !b.read(16)) return false; } else if (aspect > 16) return false; }
     if (b.read(1)) b.read(1);
     if (b.read(1)) {
       const uint32_t format=b.read(3); if (b.read(1)) return false; // 420v is video-range

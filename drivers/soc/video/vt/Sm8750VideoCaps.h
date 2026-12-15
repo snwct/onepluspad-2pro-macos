@@ -73,9 +73,9 @@ constexpr CodecCaps kCodecs[kCodecCount] = {
     10u,
     32u,
     4u,          // output_min_count() for HEVC (iris_vpu_buffer.c:2375)
-    2u,
-    {1u, 2u, 0u, 0u},
-    {"1", "2", "", ""},
+    3u,
+    {1u, 2u, 3u, 0u},
+    {"1", "2", "3", ""},
     "hvc1",
     "hvcC",
     "Sm8750Video native HEVC Main Main10",

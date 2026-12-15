@@ -178,4 +178,102 @@ static void x265Tests() {
     assert(!c::parseHevc(badHvcc.data(), badHvcc.size(), bad) && !bad.valid());
   }
 }
-int main(int argc, char **argv) { unit(); x265Tests(); if (argc == 3) corpus(argv[1], argv[2]); else assert(argc == 1); }
+static void iso14496Tests() {
+  // ISO/IEC 14496-15 §8.3.3.1.2 hvcC byte 21: Apple VideoToolbox (0x0b), unknown layers (0x03/0x07),
+  // 0 < numTemporalLayers < sps.subLayers, and rejection of hvSubLayers > sps.subLayers or false nested.
+  Fixture f;
+  {
+    Bytes apple = f.hvcc; apple[21] = 0x0b;
+    c::Config out; assert(c::parseHevc(apple.data(), apple.size(), out) && out.valid());
+    Bytes unknown = f.hvcc; unknown[21] = 0x03;
+    assert(c::parseHevc(unknown.data(), unknown.size(), out) && out.valid());
+    Bytes unknownNested = f.hvcc; unknownNested[21] = 0x07;
+    assert(c::parseHevc(unknownNested.data(), unknownNested.size(), out) && out.valid());
+    Bytes badLayers = f.hvcc; badLayers[21] = 0x17;
+    assert(!c::parseHevc(badLayers.data(), badLayers.size(), out));
+    // 2-sublayer non-nested SPS: hvSubLayers=1 (0x0b) accepted, hvSubLayers=0/nested=1 (0x07) rejected.
+    Writer v2; v2.put(0, 4); v2.put(3, 2); v2.put(0, 6); v2.put(1, 3); v2.put(0, 1); v2.put(0xffff, 16);
+    ptl(v2, 8, 120); v2.put(0, 1); v2.put(0, 1); for (int k = 0; k < 7; ++k) v2.put(0, 2);
+    ordering(v2); v2.put(0, 6); v2.ue(0); v2.put(0, 1); v2.put(0, 1); v2.end();
+    const Bytes vps2 = v2.nal(32);
+    Writer s2; s2.put(0, 4); s2.put(1, 3); s2.put(0, 1);
+    ptl(s2, 8, 120); s2.put(0, 1); s2.put(0, 1); for (int k = 0; k < 7; ++k) s2.put(0, 2);
+    s2.ue(0); s2.ue(1); s2.ue(1920); s2.ue(1080); s2.put(0, 1);
+    s2.ue(0); s2.ue(0); s2.ue(4); ordering(s2); s2.ue(0); s2.ue(3); s2.ue(0); s2.ue(3); s2.ue(0); s2.ue(0);
+    s2.put(0, 1); s2.put(1, 1); s2.put(0, 1); s2.put(0, 1); s2.ue(1); s2.ue(1); s2.ue(0); s2.ue(0); s2.put(1, 1);
+    s2.put(0, 1); s2.put(0, 1); s2.put(1, 1); s2.put(0, 1); s2.put(0, 1); s2.end();
+    const Bytes sps2 = s2.nal(33);
+    Bytes hv2 = {1, 1, 0x40, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 120, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 0x0b, 3};
+    for (const auto &n : {vps2, sps2, f.pps}) {
+      hv2.push_back(0x80 | (n[0] >> 1)); hv2.push_back(0); hv2.push_back(1);
+      hv2.push_back(uint8_t(n.size() >> 8)); hv2.push_back(uint8_t(n.size()));
+      hv2.insert(hv2.end(), n.begin(), n.end());
+    }
+    assert(c::parseHevc(hv2.data(), hv2.size(), out) && out.valid() && out.hevc.s.subLayers == 2 && !out.hevc.s.nested);
+    hv2[21] = 0x07;
+    assert(!c::parseHevc(hv2.data(), hv2.size(), out));
+    hv2[21] = 0x1b; // hvSubLayers=3 > sps.subLayers=2
+    assert(!c::parseHevc(hv2.data(), hv2.size(), out));
+  }
+  // HEVC Main Still Picture (profile=3, HFI enum 1, H.265 Annex A.3.4 maxDpb=1/reorder=0):
+  // 8-bit with bit 36 (general_one_picture_only_constraint_flag, 0xb010) accepted when compat[2]==1
+  // (0x70000000), rejected when compat[2]==0 (0x50000000) per H.265 §7.3.3, and 10-bit rejected.
+  struct StillCase { unsigned bits; uint32_t compat; bool expectOk; };
+  for (const auto &sc : {
+      StillCase{8u, 0x70000000u, true},
+      StillCase{8u, 0x50000000u, false},
+      StillCase{10u, 0x70000000u, false},
+  }) {
+    auto writeStillPtl = [&](Writer &w, uint32_t compat) {
+      w.put(0, 2); w.put(0, 1); w.put(3, 5); w.put(compat, 32);
+      w.put(0xb010, 16); w.put(0, 32); w.put(90, 8);
+    };
+    auto stillOrdering = [&](Writer &w) { w.put(0, 1); w.ue(0); w.ue(0); w.ue(0); };
+    Writer v; v.put(0, 4); v.put(3, 2); v.put(0, 6); v.put(0, 3); v.put(1, 1); v.put(0xffff, 16); writeStillPtl(v, sc.compat);
+    stillOrdering(v); v.put(0, 6); v.ue(0); v.put(0, 1); v.put(0, 1); v.end();
+    const Bytes vps = v.nal(32);
+    Writer s; s.put(0, 4); s.put(0, 3); s.put(1, 1); writeStillPtl(s, sc.compat); s.ue(0); s.ue(1); s.ue(1920); s.ue(1080); s.put(0, 1);
+    s.ue(sc.bits - 8); s.ue(sc.bits - 8); s.ue(4); stillOrdering(s); s.ue(0); s.ue(3); s.ue(0); s.ue(3); s.ue(0); s.ue(0);
+    s.put(0, 1); s.put(1, 1); s.put(0, 1); s.put(0, 1); s.ue(0);
+    s.put(0, 1); s.put(0, 1); s.put(1, 1);
+    // VUI present with aspect_ratio_info_present_flag=1, aspect_ratio_idc=0 (Unspecified, H.265 Table E.1).
+    s.put(1, 1); s.put(1, 1); s.put(0, 8);
+    s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1);
+    s.put(0, 1); s.end();
+    const Bytes sps = s.nal(33);
+    Bytes hvcc = {1, 3, uint8_t(sc.compat >> 24), 0, 0, 0, 0xb0, 0x10, 0, 0, 0, 0, 90,
+      0xf0, 0, 0xfc, 0xfd, uint8_t(0xf8 + sc.bits - 8), uint8_t(0xf8 + sc.bits - 8), 0, 0, 0x0b, 3};
+    for (const auto &n : {vps, sps, f.pps}) {
+      hvcc.push_back(0x80 | (n[0] >> 1)); hvcc.push_back(0); hvcc.push_back(1);
+      hvcc.push_back(uint8_t(n.size() >> 8)); hvcc.push_back(uint8_t(n.size()));
+      hvcc.insert(hvcc.end(), n.begin(), n.end());
+    }
+    c::Config out;
+    if (sc.expectOk) {
+      assert(c::parseHevc(hvcc.data(), hvcc.size(), out) && out.valid() && out.s.profile == 3 && out.hfiProfile() == 1);
+      assert(out.s.maxDpb == 1 && out.s.maxReorder == 0);
+    } else {
+      assert(!c::parseHevc(hvcc.data(), hvcc.size(), out));
+    }
+  }
+  // AVC SPS VUI with aspect_ratio_idc == 0 (Unspecified, H.264 Table E-1) accepted.
+  {
+    Writer s;
+    s.put(100, 8); s.put(0, 8); s.put(40, 8); s.ue(0);
+    s.ue(1); s.ue(0); s.ue(0); s.put(0, 1); s.put(0, 1); // High 4:2:0 8-bit
+    s.ue(0); s.ue(0); s.ue(0); s.ue(2); s.put(0, 1);
+    s.ue(119); s.ue(67); s.put(1, 1); s.put(1, 1); s.put(0, 1); // 1920x1088 progressive
+    s.put(1, 1); // vui_parameters_present_flag
+    s.put(1, 1); s.put(0, 8); // aspect_ratio_info_present=1, aspect_ratio_idc=0
+    s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1);
+    s.end();
+    const Bytes nal = [&]() {
+      Bytes out{0x67}; unsigned zeros = 0;
+      for (uint8_t v : s.data) { if (zeros >= 2 && v <= 3) { out.push_back(3); zeros = 0; } out.push_back(v); zeros = v ? 0 : zeros + 1; }
+      return out;
+    }();
+    sm8750video::avc::Sps parsed;
+    assert(sm8750video::avc::sps(nal.data(), nal.size(), parsed) && parsed.width == 1920 && parsed.height == 1088);
+  }
+}
+int main(int argc, char **argv) { unit(); x265Tests(); iso14496Tests(); if (argc == 3) corpus(argv[1], argv[2]); else assert(argc == 1); }

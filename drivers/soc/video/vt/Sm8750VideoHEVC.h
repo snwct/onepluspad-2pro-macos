@@ -85,10 +85,11 @@ inline uint32_t level(uint32_t value) {
 inline bool profile(Bits &b, Ptl &p) {
   const uint32_t space = b.read(2); p.tier = b.read(1); p.profile = b.read(5);
   p.compatibility = b.read(32); p.constraints = uint64_t(b.read(16)) << 32; p.constraints |= b.read(32);
-  // No interlaced source or profile extension. Main10 reserves one additional
-  // one-picture constraint bit; the final inbld flag is defined for both.
-  const uint64_t reserved = p.profile == 2 ? 0x0feffffffffeull : 0x0ffffffffffeull;
-  return b.good && !space && (p.profile == 1 || p.profile == 2) && !(p.constraints & reserved) &&
+  // No interlaced source or profile extension. Per H.265 §7.3.3, the one-picture
+  // constraint flag (bit 36) is defined for Main10 or Main10-compatible streams;
+  // the final inbld flag (bit 0) is defined for all three profiles.
+  const uint64_t reserved = (p.profile == 2 || (p.compatibility & (1u << 29))) ? 0x0feffffffffeull : 0x0ffffffffffeull;
+  return b.good && !space && (p.profile == 1 || p.profile == 2 || p.profile == 3) && !(p.constraints & reserved) &&
     !(p.constraints & (1ull << 46));
 }
 inline bool ptl(Bits &b, uint32_t subLayers, Ptl &p) {
@@ -217,7 +218,7 @@ struct Sps {
   uint32_t ctbs() const { return ctbWidth() * ctbHeight(); }
 };
 inline bool vui(Bits &b, Sps &s) {
-  if (b.read(1)) { const uint32_t aspect = b.read(8); if (aspect == 255) { if (!b.read(16) || !b.read(16)) return false; } else if (!aspect || aspect > 16) return false; }
+  if (b.read(1)) { const uint32_t aspect = b.read(8); if (aspect == 255) { if (!b.read(16) || !b.read(16)) return false; } else if (aspect > 16) return false; }
   if (b.read(1)) b.read(1);
   if (b.read(1)) {
     const uint32_t format = b.read(3); if (format > 5 || b.read(1)) return false; // video-range output
@@ -254,7 +255,7 @@ inline bool sps(const uint8_t *p, uint32_t n, const Vps &v, Sps &s) {
   if (!b.good || s.left + s.right >= s.codedWidth || s.top + s.bottom >= s.codedHeight) return false;
   s.width = s.codedWidth - s.left - s.right; s.height = s.codedHeight - s.top - s.bottom;
   if (!caps::dimensionsSupported(s.width, s.height)) return false;
-  s.depth = b.ue(2) + 8; if ((s.depth != 8 && s.depth != 10) || b.ue() + 8 != s.depth || (s.pt.profile == 1 && s.depth != 8)) return false;
+  s.depth = b.ue(2) + 8; if ((s.depth != 8 && s.depth != 10) || b.ue() + 8 != s.depth || (s.pt.profile != 2 && s.depth != 8)) return false;
   s.pocBits = b.ue(12) + 4;
   if (!ordering(b, s.subLayers, s.maxDpb, s.maxReorder) || s.maxDpb > v.maxDpb || s.maxReorder > v.maxReorder) return false;
   s.minCbLog2 = b.ue(3) + 3; s.ctbLog2 = s.minCbLog2 + b.ue(3);
@@ -323,7 +324,7 @@ struct Config {
   bool same(const Config &c) const { return valid() && c.valid() && vpsBytes == c.vpsBytes && spsBytes == c.spsBytes && ppsBytes == c.ppsBytes &&
     !memcmp(vps, c.vps, vpsBytes) && !memcmp(sps, c.sps, spsBytes) && !memcmp(pps, c.pps, ppsBytes); }
   uint32_t parameterBytes() const { return 12 + vpsBytes + spsBytes + ppsBytes; }
-  uint32_t hfiProfile() const { return s.pt.profile == 2 ? 2 : 0; }
+  uint32_t hfiProfile() const { return s.pt.profile == 2 ? 2u : s.pt.profile == 3 ? 1u : 0u; }
   uint32_t hfiLevel() const { return level(s.pt.level); }
   uint32_t hfiTier() const { return s.pt.tier; }
 };
@@ -359,9 +360,14 @@ inline bool config(const uint8_t *p, uint32_t n, Config &c) {
   Ptl hv; hv.profile = p[1] & 31; hv.tier = (p[1] >> 5) & 1;
   hv.compatibility = uint32_t(p[2]) << 24 | uint32_t(p[3]) << 16 | uint32_t(p[4]) << 8 | p[5];
   for (unsigned i = 6; i < 12; ++i) hv.constraints = (hv.constraints << 8) | p[i]; hv.level = p[12];
+  // ISO/IEC 14496-15 §8.3.3.1.2: numTemporalLayers == 0 means unknown, otherwise
+  // it reports the count present in the stream (<= sps.subLayers); temporalIdNested
+  // is defined independently (0 = unknown/non-nested, 1 = nested per SPS).
+  const uint32_t hvSubLayers = (p[21] >> 3) & 7u;
+  const bool hvNested = (p[21] & 4u) != 0;
   if ((p[1] >> 6) || !hv.same(c.s.pt) || (p[16] & 3) != 1 || (p[17] & 7) + 8 != c.s.depth ||
-      (p[18] & 7) + 8 != c.s.depth || ((p[21] >> 3) & 7) != c.s.subLayers ||
-      bool(p[21] & 4) != c.s.nested) return false;
+      (p[18] & 7) + 8 != c.s.depth ||
+      hvSubLayers > c.s.subLayers || (hvNested && !c.s.nested)) return false;
   memcpy(c.vps, sets[0], lengths[0]); memcpy(c.sps, sets[1], lengths[1]); memcpy(c.pps, sets[2], lengths[2]);
   c.vpsBytes = lengths[0]; c.spsBytes = lengths[1]; c.ppsBytes = lengths[2]; return true;
 }
