@@ -16,7 +16,7 @@ texture = between(source, '@implementation NBTexture {', '\n@end')
 )
 (out / 'view_methods.inc').write_text(
     between(texture, '- (MTLPixelFormat)pixelFormat ', '- (NSUInteger)width ') +
-    between(texture, '- (id<MTLBuffer>)buffer ', '- (NSUInteger)rotation ') +
+    between(texture, '- (IOSurfaceRef)iosurface ', '- (NSUInteger)rotation ') +
     between(texture, '- (id<MTLTexture>)view:', '- (void)replaceRegion:')
 )
 (out / 'view_external.inc').write_text(

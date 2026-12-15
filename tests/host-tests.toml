@@ -2058,3 +2058,20 @@ YCBCR_IN_PLACE_PATCH="$OUT/ycbcr_in_place_patch.rs" rustc --edition 2021 -D warn
   tests/metal/test_ycbcr_in_place_patch.rs -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "metal-ycbcr-in-place-frontend"
+paths = [
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs",
+  "userland/metal/macOS-DroidVM/overlay/metal/NativeAdrenoMetalPlugin.mm",
+  "tests/metal/submit_frontend.py",
+  "tests/metal/ycbcr_in_place_frontend.py",
+  "tests/metal/test_ycbcr_in_place_frontend.cpp",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/ycbcr_in_place_frontend.py "$OUT"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" tests/metal/test_ycbcr_in_place_frontend.cpp -o "$OUT/t"
+"$OUT/t"
+'''

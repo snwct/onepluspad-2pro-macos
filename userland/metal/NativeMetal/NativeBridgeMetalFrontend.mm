@@ -618,9 +618,47 @@ static constexpr bool kMacOS=true;
 #else
 static constexpr bool kMacOS=false;
 #endif
-// METAL2VULKAN_YCBCR_PLANES_ONLY: the plugin sets it in macOS's WindowServer and WallpaperAerialsExtension, whose 4:2:0 surface
-// textures the runtime reads over their planes in place.
-static bool ycbcrPlanesInPlace() {static const bool on=getenv("METAL2VULKAN_YCBCR_PLANES_ONLY")!=nullptr;return on;}
+// macOS reads 4:2:0 YCbCr IOSurface textures (500, 505, 540, 543) over their planes in place by default;
+// NATIVE_METAL_YCBCR_PLANES=0 (the existing bridge switch, also set by /private/var/ngpu/debug/no-ycbcr-planes) disables it.
+static bool ycbcrPlanesInPlace(bool macOS,const char *nativeEnv) {
+ if(!macOS)return false;
+ if(nativeEnv && strcmp(nativeEnv,"0")==0)return false;
+ return true;
+}
+static bool ycbcrPlanesInPlace() {
+ static const bool on=ycbcrPlanesInPlace(kMacOS,getenv("NATIVE_METAL_YCBCR_PLANES"));
+ return on;
+}
+static bool isYCbCr420InPlaceFormat(uint64_t format) {
+ return format==500 || format==505 || format==540 || format==543;
+}
+static bool isP3YCbCrMatrix(const char *matrix) {
+ return matrix && (strcmp(matrix,"DCI_P3")==0 || strcmp(matrix,"P3_D65")==0);
+}
+static bool isDefaultSwizzle(MTLTextureSwizzleChannels s) {
+ return s.red==MTLTextureSwizzleRed && s.green==MTLTextureSwizzleGreen &&
+        s.blue==MTLTextureSwizzleBlue && s.alpha==MTLTextureSwizzleAlpha;
+}
+static bool isInPlaceYCbCr420Request(bool enabled,size_t planes,MTLTextureType type,uint64_t format,NSUInteger plane,
+                                     MTLTextureUsage usage,MTLTextureSwizzleChannels swizzle,const char *ycbcrMatrix) {
+ if(!enabled || planes<2 || type!=MTLTextureType2D || plane!=0 || !isYCbCr420InPlaceFormat(format))return false;
+ if(usage!=MTLTextureUsageShaderRead && usage!=(MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView))return false;
+ if(!isDefaultSwizzle(swizzle))return false;
+ if((format==500 || format==505) && isP3YCbCrMatrix(ycbcrMatrix))return false;
+ return true;
+}
+static const char *copyIOSurfaceYCbCrMatrix(IOSurfaceRef surface,char *buf,size_t cap) {
+ if(!surface || !buf || !cap)return nullptr;
+ buf[0]=0;
+ const char *out=nullptr;
+ if(CFTypeRef value=IOSurfaceCopyValue(surface,CFSTR("IOSurfaceYCbCrMatrix"))) {
+  if(CFGetTypeID(value)==CFStringGetTypeID() &&
+     CFStringGetCString((CFStringRef)value,buf,cap,kCFStringEncodingUTF8) && buf[0])
+   out=buf;
+  CFRelease(value);
+ }
+ return out;
+}
 static void endRenderServerAfterGpuLoss() {
  static std::atomic<bool> ending{false};
  if(!isRenderServer() || ending.exchange(true))return;
@@ -1356,6 +1394,8 @@ static NBAsked *askedToken(unsigned kind,uint64_t bytes,const NmbTextureDescript
 @property(nonatomic) NmbTextureDescriptor descriptor;
 @property(nonatomic,strong) NBBuffer *buffer;
 @property(nonatomic) IOSurfaceRef surface;
+@property(nonatomic) NSUInteger surfacePlane;
+@property(nonatomic) BOOL ycbcrInPlace;
 @property(nonatomic) NSUInteger offset,rowBytes;
 @property(nonatomic,strong) id<MTLTexture> parent;
 @property(nonatomic,strong) id<MTLHeap> parentHeap;
@@ -1737,7 +1777,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
 - (BOOL)isDrawable {return _descriptor.is_drawable!=0;}
 - (BOOL)allowGPUOptimizedContents {return _descriptor.allow_gpu_optimized_contents!=0;}
 - (IOSurfaceRef)iosurface {return _surface;}
-- (NSUInteger)iosurfacePlane {return 0;}
+- (NSUInteger)iosurfacePlane {return _surfacePlane;}
 - (id<MTLBuffer>)buffer {return _surface?nil:(id<MTLBuffer>)_buffer;}
 - (NSUInteger)bufferOffset {return _offset;}
 - (NSUInteger)bufferBytesPerRow {return _rowBytes;}
@@ -1754,7 +1794,7 @@ NB_RESOURCE_SPI
  if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
  view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
- if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);[view countUse];}
+ if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;view.ycbcrInPlace=_ycbcrInPlace;[view countUse];}
  return (id<MTLTexture>)view;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
@@ -1871,14 +1911,12 @@ static bool b3a8Planes(IOSurfaceRef surface,size_t allocation,size_t planes[4]) 
  return true;
 }
 // Each explicitly described plane uses planar layout, including plane 0 of a one-plane BGRA surface.
-static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger planes,NSUInteger plane,NSUInteger offset,NSUInteger row) {
+static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger planes,NSUInteger plane,NSUInteger offset,NSUInteger row,bool inPlace,const char *ycbcrMatrix) {
  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
  // macOS: the runtime converts a two-plane YCbCr texture on the CPU at every encoder that uses it (planes to staging, then a dispatch):
  // WindowServer's 4096x2160 wallpaper frames took the guest into jetsam. Above 1 Mpx such a texture is refused here unless it is read
  // in place; the 8-bit formats were converted once per surface contents before this (convertedYCbCrTexture).
- if(planes>=2 && kMacOS && d.pixelFormat>=500 && d.pixelFormat<600 && (uint64_t)d.width*d.height>1024*1024 &&
-    !(ycbcrPlanesInPlace() && plane==0 && (d.pixelFormat==500 || d.pixelFormat==505 ||
-    d.pixelFormat==540 || d.pixelFormat==543))){
+ if(planes>=2 && kMacOS && d.pixelFormat>=500 && d.pixelFormat<600 && (uint64_t)d.width*d.height>1024*1024 && !inPlace){
   static std::atomic<unsigned> refusals;   // the server asks again at every frame
   if(refusals++<4)NBLOG(@"native-metal: surface texture refused: %lux%lu YCbCr format %lu converts on the CPU",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat);
   return nil;}
@@ -1891,7 +1929,7 @@ static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSu
   if(!chromaRow && b3a8Planes(surface,IOSurfaceGetAllocSize(surface),computed)){chromaOffset=computed[2];chromaRow=computed[3];}
  }
  NmbTexture *handle=nmb_texture_new_on_surface(buffer.handle,&descriptor,offset,row,IOSurfaceGetPixelFormat(surface),plane,
-  IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chromaOffset,chromaRow);
+  IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chromaOffset,chromaRow,ycbcrMatrix);
  if(!handle){NBLOG(@"native-metal: texture over surface refused: %@",lastError());return nil;}
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;
@@ -5514,10 +5552,11 @@ static void noteSampleBuffers(id attachments,const char *what) {
  // displayed slots while IOSurfaceIsInUse stays true, and the lock screen's video decoder pool grew to 44 surfaces (1.2 GB). Every
  // compositor surface, and in-place video imports in other clients, is counted from commit until the GPU completed (failed
  // submissions too), recorded on the caller's thread so queued work is covered before the encoding thread submits it.
- if((kMacOS && isRenderServer()) || ycbcrPlanesInPlace()) {
+ const bool countAllSurfaces=kMacOS && isRenderServer();
+ if(countAllSurfaces || ycbcrPlanesInPlace()) {
   NSMutableArray *counted=nil;
   for(NBTexture *texture in _surfaces)
-   if(texture.surface) {
+   if(texture.surface && (countAllSurfaces || texture.ycbcrInPlace)) {
     if(!counted)counted=[NSMutableArray array];
     IOSurfaceIncrementUseCount(texture.surface);[counted addObject:texture];
    }
@@ -6717,8 +6756,9 @@ static void fillBaseLimits(id device);
  // Where the runtime reads 4:2:0 planes in place (ycbcrPlanesInPlace), YCBCR8_420_2P and YCBCR10_420_2P (500, 505) over plane 0 go to
  // it, neither converted on the CPU nor refused; so do RGB8_420_2P and RGB10_420_2P (540, 543), read as codes in place:
  // WallpaperAerialsExtension's 4480x3088 RGB10_420_2P frames, refused before, left the login and lock screen a flat colour.
- const bool inPlace=ycbcrPlanesInPlace() && plane==0 && (d.pixelFormat==500 || d.pixelFormat==505 || d.pixelFormat==540 || d.pixelFormat==543);
- if(inPlace){static std::atomic<unsigned> made;if(made++<4)NBLOG(@"native-metal: surface texture %lux%lu YCbCr format %lu read in place",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat);}
+ char matrixBuf[64]={};
+ const char *ycbcrMatrix=planes>=2?copyIOSurfaceYCbCrMatrix(surface,matrixBuf,sizeof(matrixBuf)):nullptr;
+ const bool inPlace=isInPlaceYCbCr420Request(ycbcrPlanesInPlace(),planes,d.textureType,(uint64_t)d.pixelFormat,plane,d.usage,d.swizzle,ycbcrMatrix);
  if(id<MTLTexture> converted=inPlace?nil:convertedYCbCrTexture(self,d,surface,plane))return converted;
  const uint64_t rotation=textureRotation(d);if(rotation<5)gSurfaceRotations[rotation]++;
  if(planes)gSurfacePlanar++;
@@ -6730,10 +6770,11 @@ static void fillBaseLimits(id device);
  if(!row && plane<2 && b3a8Planes(surface,allocation,computed)){start=(uintptr_t)base+computed[plane*2];row=computed[plane*2+1];}
  if(start<(uintptr_t)base || start-(uintptr_t)base>=allocation || !row){refuseSurface(3,surface,d,plane,start-(uintptr_t)base,row);return nil;}
  NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}
- NBTexture *texture=planes?textureOnSurface(buffer,d,surface,planes,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
+ NBTexture *texture=planes?textureOnSurface(buffer,d,surface,planes,plane,start-(uintptr_t)base,row,inPlace,ycbcrMatrix):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+ if(inPlace){static std::atomic<unsigned> made;if(made++<4)NBLOG(@"native-metal: surface texture %lux%lu YCbCr format %lu read in place",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat);}
  if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
- gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];return (id<MTLTexture>)texture;
+ gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;texture.ycbcrInPlace=inPlace;[texture countUse];return (id<MTLTexture>)texture;
 }
 // One L line per library made (its source, size and function names), and with /private/var/ngpu/debug/dump-libraries each library made
 // from data written beside the journal (libs/<size>-<hash>.metallib): RenderBox links a function of a library it builds at run time

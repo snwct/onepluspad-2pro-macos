@@ -21,7 +21,7 @@ use metal2vulkan::pipeline::{
 };
 use metal2vulkan_runtime::{
     BinaryArchive, BinaryArchiveDescriptor, BlitCommandEncoder, FamilyRow, FeatureRow, GpuFamily, RowState, BlitOption, Buffer, ClearColor, CommandBuffer, CommandQueue, ComputeCommandEncoder,
-    ComputePipelineState, Deallocator, DebugMessage, DepthStencilState, Device, DeviceOptions, MessageSeverity, MessageSink, Event, EventRef, Fence, Function, Heap, HeapDescriptor, HeapType, HostMemory, IoSurfacePlane, IoSurfaceYCbCr, Library, LoadAction,
+    ComputePipelineState, Deallocator, DebugMessage, DepthStencilState, Device, DeviceOptions, MessageSeverity, MessageSink, Event, EventRef, Fence, Function, Heap, HeapDescriptor, HeapType, HostMemory, IoSurfacePlane, IoSurfaceYCbCr, Library, LoadAction, SurfaceYCbCrMatrix,
     Origin, PipelineOption, PipelineOptions, PurgeableState, PrivateCount, PrivateFlag, PrivateProperties, MAX_COLOR_ATTACHMENTS, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
     SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size, StoreAction, Texture, TextureDescriptor, Viewport, VisibilityResultMode,
 };
@@ -2118,18 +2118,28 @@ pub extern "C" fn nmb_texture_new_on_buffer(buffer: *mut NmbBuffer, descriptor: 
 }
 
 /// `newTextureWithDescriptor:iosurface:plane:` over a surface with planes: `offset` and `bytes_per_row` are the asked plane's, and a
-/// two-plane surface also gives its OSType, the asked plane, its size and plane 1's offset and rows (`chroma`, 0 and 0 for one plane),
-/// which a two-plane texture reads its second plane from.
+/// two-plane surface also gives its OSType, the asked plane, its size, plane 1's offset and rows (`chroma`, 0 and 0 for one plane),
+/// and its optional `kIOSurfaceYCbCrMatrix` attachment string (null if absent), which a two-plane texture reads its second plane
+/// and color matrix from.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_texture_new_on_surface(buffer: *mut NmbBuffer, descriptor: *const NmbTextureDescriptor, offset: u64,
                                              bytes_per_row: u64, pixel_format: u32, plane: u64, width: u64, height: u64,
-                                             chroma_offset: u64, chroma_bytes_per_row: u64) -> *mut NmbTexture {
+                                             chroma_offset: u64, chroma_bytes_per_row: u64,
+                                             ycbcr_matrix: *const c_char) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || {
         let descriptor = texture_descriptor(descriptor)?;
         let (tie, buffer) = (get(buffer)?.0.tie(), get(buffer)?.0.live()?);
         let mut surface = IoSurfacePlane::new(offset, bytes_per_row, true);
         if chroma_bytes_per_row != 0 {
-            let facts = IoSurfaceYCbCr::new(pixel_format, plane, [width, height], chroma_offset, chroma_bytes_per_row);
+            let mut facts = IoSurfaceYCbCr::new(pixel_format, plane, [width, height], chroma_offset, chroma_bytes_per_row);
+            if !ycbcr_matrix.is_null() {
+                // SAFETY: caller passes a NUL-terminated UTF-8 string (IOSurfaceYCbCrMatrix) or null.
+                if let Ok(name) = unsafe { CStr::from_ptr(ycbcr_matrix) }.to_str() {
+                    if !name.is_empty() {
+                        facts = facts.with_matrix(SurfaceYCbCrMatrix::from_attachment(name));
+                    }
+                }
+            }
             // A two-plane YCbCr texture that is only sampled is made over the surface's planes alone where the runtime can
             // (bridge patch 0035): no converted image of the picture's size is made or kept for it. Any call but a slot binding
             // makes the texture with its image, as it was always made, and uses that from then on.
@@ -2150,8 +2160,9 @@ pub extern "C" fn nmb_texture_new_on_surface(buffer: *mut NmbBuffer, descriptor:
     })
 }
 
-/// False where `NATIVE_METAL_YCBCR_PLANES=0` (the boot argument `gpu-ycbcr-planes=0`): every two-plane YCbCr surface texture is then
-/// made with its converted image, as before bridge patch 0035, for a comparison on the same image. Read once.
+/// False where `NATIVE_METAL_YCBCR_PLANES=0` (the boot argument `gpu-ycbcr-planes=0` or `/private/var/ngpu/debug/no-ycbcr-planes`):
+/// every two-plane YCbCr surface texture is then made with its converted image, as before bridge patch 0035, for a comparison on
+/// the same image. Read once.
 fn ycbcr_planes_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("NATIVE_METAL_YCBCR_PLANES").is_none_or(|value| value != "0"))

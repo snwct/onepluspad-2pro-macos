@@ -72,6 +72,8 @@ NmbTexture *nmb_texture_new_linear(NmbBuffer *, const NmbTextureDescriptor *d, u
 @property(nonatomic,strong) NBBuffer *buffer;
 @property(nonatomic,strong) id<MTLTexture> parent;
 @property(nonatomic) IOSurfaceRef surface;
+@property(nonatomic) NSUInteger surfacePlane;
+@property(nonatomic) BOOL ycbcrInPlace;
 @property(nonatomic) NSUInteger offset, rowBytes;
 - (void)countUse;
 @end
@@ -145,7 +147,13 @@ int main() {
         });
         if (!surface) return 2;
         base.surface = surface; // The texture owns it.
+        base.surfacePlane = 1;
+        base.ycbcrInPlace = YES;
         check([metal respondsToSelector:@selector(rootResource)] && root(metal) == nil, "IOSurface texture must not expose its import buffer");
+        check(metal.iosurfacePlane == 1, "IOSurface texture must report its requested surface plane");
+        id<MTLTexture> surfaceView = [metal newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+        check(surfaceView.iosurface == surface && surfaceView.iosurfacePlane == 1 && [(NBTexture *)surfaceView ycbcrInPlace],
+              "view over IOSurface texture must preserve iosurfacePlane and ycbcrInPlace");
 
         MTLTextureViewDescriptor *desc = [MTLTextureViewDescriptor new];
         const bool hasDescriptor = [metal respondsToSelector:@selector(newTextureViewWithDescriptor:)];
@@ -169,6 +177,9 @@ int main() {
         checkParentRange(rangedChild, 1, 0, "the nested view must report offsets relative to the immediate parent");
         check([rangedChild respondsToSelector:@selector(rootResource)] && root(rangedChild) == ranged,
               "the nested descriptor view must report its immediate parent");
+        check(ranged.iosurfacePlane == 1 && rangedChild.iosurfacePlane == 1 &&
+              [(NBTexture *)ranged ycbcrInPlace] && [(NBTexture *)rangedChild ycbcrInPlace],
+              "descriptor views must preserve iosurfacePlane and ycbcrInPlace through nested views");
         if (hasDescriptor) {
             MTLTextureViewDescriptor *absent = nil;
             check([metal newTextureViewWithDescriptor:absent] == nil, "nil descriptor must be refused");
