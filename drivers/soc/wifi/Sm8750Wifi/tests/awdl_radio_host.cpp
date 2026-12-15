@@ -611,6 +611,331 @@ static void testAwdlRx()
     assert(dp.st.errDstBufRecycled == recBefore + kChainLen);
     assert(dp.st.excLinksReturned == retBefore + kChainLen);
 
+    // (f2) Multi-subframe en0 A-MSDU rx_mpdu_start propagation under strictEn0 (kHttErrDst + REO2SW1):
+    // QCC2072 populates rx_mpdu_start only on sub0, and httRefillFlush zeroes kRxDescMpduInfo4 while leaving stale
+    // addr1/2/3, fctrl, peerId, and tid on recycled buffers. Verify sub1/sub2 inherit sub0's DpMpduMeta and every
+    // negative/error/cross-mode path remains fail-closed even when sub1/sub2 carry stale valid rx_mpdu_start fields.
+    {
+      const uint8_t srcMac[6] = {0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc};
+      auto prepAmsduSub = [&](uint32_t c, bool isFirst, bool isLast, uint32_t mpdu4, const uint8_t a1[6],
+                              const uint8_t a2[6], const uint8_t a3[6], uint16_t fctrl, uint16_t peerId, uint8_t tid,
+                              uint8_t tag, uint16_t extraInfo5, uint32_t info13, uint32_t info7, uint16_t ethType) {
+        uint8_t *b = rx.refillVa[c];
+        std::memset(b, 0, kRxBufferBytes);
+        uint16_t info5 = extraInfo5;
+        if (isFirst) info5 |= kRxDescFirstMsdu;
+        if (isLast) info5 |= kRxDescLastMsdu;
+        if (mpdu4 & kRxMpduFromDs) info5 |= kRxDescInfo5FromDs;
+        put16(b + kRxDescInfo5, info5);
+        put32(b + kRxDescInfo7, info7);
+        put32(b + kRxDescInfo10, 64u);
+        put32(b + kRxDescInfo11, kRxDecapEthernet << kRxDescDecapShift);
+        put32(b + kRxDescInfo13, info13);
+        put32(b + kRxDescInfo14, kRxDescMsduDone);
+        put16(b + kRxDescPeerId, peerId);
+        put32(b + kRxDescMpduInfo2, uint32_t(tid) << kRxDescTidShift);
+        put32(b + kRxDescMpduInfo4, mpdu4);
+        put16(b + kRxDescMpduFctrl, fctrl);
+        std::memcpy(b + kRxDescMpduAddr1, a1, 6u);
+        std::memcpy(b + kRxDescMpduAddr2, a2, 6u);
+        std::memcpy(b + kRxDescMpduAddr3, a3, 6u);
+        b[kRxDescBytes + 0] = staSelf[0];
+        b[kRxDescBytes + 12] = uint8_t(ethType >> 8);
+        b[kRxDescBytes + 13] = uint8_t(ethType & 0xffu);
+        b[kRxDescBytes + 14] = tag;
+      };
+      auto enqueueErrLink = [&](uint32_t lid, const std::vector<std::pair<uint32_t, uint32_t>> &msdus) {
+        uint8_t *lk = dp.linkVa + uint64_t(lid) * kDpLinkDescBytes;
+        std::memset(lk, 0, kDpLinkDescBytes);
+        for (size_t s = 0; s < msdus.size(); ++s) {
+          uint8_t *det = lk + kDpLinkMsduAt + s * kDpLinkMsduBytes;
+          const uint32_t c = msdus[s].first;
+          const uint64_t mb = rx.refillBus[c];
+          put32(det + 0, uint32_t(mb));
+          put32(det + 4, (uint32_t(mb >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (c << 12));
+          put32(det + kDpLinkMsduInfoAt, msdus[s].second);
+        }
+        uint8_t *ent = errors.va + errors.ours * errors.entryWords * 4;
+        std::memset(ent, 0, errors.entryWords * 4);
+        const uint64_t lb = dp.linkBus + uint64_t(lid) * kDpLinkDescBytes;
+        put32(ent + 0, uint32_t(lb));
+        put32(ent + 4, (uint32_t(lb >> 32) & 0xffu) | (kDpRbmIdleDescDev0 << 8) | (lid << 12));
+        put32(ent + kDpEntrInfo1At, kDpEntrPushRouting);
+        *errors.head = ((errors.ours + 1u) % errors.entries) * errors.entryWords;
+        *dp.linkReturn.theirs = dp.linkReturn.ours * dp.linkReturn.words;
+        *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      };
+      auto pushReo = [&](uint32_t cookie, uint32_t msduFlags) {
+        const uint32_t head = dpdetail::slotOf(dp.reo, *dp.reo.theirs);
+        uint8_t *e = dp.reo.va + head * dp.reo.words * 4;
+        std::memset(e, 0, dp.reo.words * 4);
+        const uint64_t mb = rx.refillBus[cookie];
+        put32(e + 0, uint32_t(mb));
+        put32(e + 4, (uint32_t(mb >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (cookie << 12));
+        put32(e + 16, msduFlags);
+        *dp.reo.theirs = ((head + 1u) % dp.reo.entries) * dp.reo.words;
+      };
+
+      // (f2.1) 3-subframe encrypted AP->STA A-MSDU on kHttErrDst: sub1/sub2 have mpduInfo4=0 and poisoned stale
+      // addr1/2/3/fctrl/peerId/tid -> all 3 inherit sub0's DpMpduMeta and pass dpAllowEn0Frame.
+      prepAmsduSub(70u, true, false, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 3u, 0x11u, 0u, 0u, 0u, 0x0800u);
+      prepAmsduSub(71u, false, false, 0u, otherSta, otherSta, otherSta, 0xdeadu, 0x1234u, 6u, 0x22u, 0u, 0u, 0u, 0x0800u);
+      prepAmsduSub(72u, false, true, 0u, otherSta, otherSta, otherSta, 0xbeefu, 0x5678u, 5u, 0x33u, 0u, 0u, 0u, 0x0800u);
+      enqueueErrLink(70u, {{70u, kDpMsduFirst}, {71u, 0u}, {72u, kDpMsduLast}});
+      std::vector<uint8_t> gotTags;
+      uint32_t rejected = 0;
+      assert(dpPollEx(
+                 dp, io,
+                 [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t len) {
+                   assert(kind == kDpRxEthernet && meta.fromErrDst && len == 64u);
+                   assert(meta.encrypted && meta.addrValid && meta.fromDs && !meta.toDs);
+                   assert(macEquals(meta.addr1, staSelf) && macEquals(meta.addr2, apBssid) && macEquals(meta.addr3, srcMac));
+                   assert(meta.fctrl == 0x4288u && meta.peerId == 7u && meta.tid == 3u);
+                   if (dpAllowEn0Frame(kind, meta, true, true, apBssid, staSelf, true))
+                     gotTags.push_back(frame[14]);
+                   else
+                     ++rejected;
+                 }, false) == 1u);
+      assert(rejected == 0u && gotTags.size() == 3u && gotTags[0] == 0x11u && gotTags[1] == 0x22u && gotTags[2] == 0x33u);
+
+      // (f2.2) Unencrypted or foreign-BSSID sub0 with POISONED VALID kGoodWpa2+staSelf+apBssid on sub1:
+      // sub1 must inherit sub0's bad DpMpduMeta and be rejected (cannot bypass via stale buffer header).
+      prepAmsduSub(73u, true, false, kRxMpduCoreAddrValid | kRxMpduFromDs, staSelf, apBssid, srcMac, 0x0288u, 7u, 0u,
+                   0x41u, 0u, 0u, 0u, 0x0800u);
+      prepAmsduSub(74u, false, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0x42u, 0u, 0u, 0u, 0x0800u);
+      enqueueErrLink(71u, {{73u, kDpMsduFirst}, {74u, kDpMsduLast}});
+      gotTags.clear();
+      rejected = 0;
+      assert(dpPollEx(
+                 dp, io,
+                 [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t) {
+                   assert(!meta.encrypted);
+                   if (dpAllowEn0Frame(kind, meta, true, true, apBssid, staSelf, true))
+                     gotTags.push_back(frame[14]);
+                   else
+                     ++rejected;
+                 }, false) == 1u);
+      assert(gotTags.empty() && rejected == 2u);
+
+      prepAmsduSub(75u, true, false, kGoodWpa2, staSelf, otherSta, srcMac, 0x4288u, 9u, 0u, 0x43u, 0u, 0u, 0u, 0x0800u);
+      prepAmsduSub(76u, false, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0x44u, 0u, 0u, 0u, 0x0800u);
+      enqueueErrLink(72u, {{75u, kDpMsduFirst}, {76u, kDpMsduLast}});
+      gotTags.clear();
+      rejected = 0;
+      assert(dpPollEx(
+                 dp, io,
+                 [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t) {
+                   assert(macEquals(meta.addr2, otherSta));
+                   if (dpAllowEn0Frame(kind, meta, true, true, apBssid, staSelf, true))
+                     gotTags.push_back(frame[14]);
+                   else
+                     ++rejected;
+                 }, false) == 1u);
+      assert(gotTags.empty() && rejected == 2u);
+
+      // (f2.3) Bogus ToDS on sub1 msdu_end is rejected; RFC 1042 DA on sub0 blocks sub0 and poisoned valid sub1.
+      prepAmsduSub(77u, true, false, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0x51u, 0u, 0u, 0u, 0x0800u);
+      prepAmsduSub(78u, false, true, 0u, otherSta, otherSta, otherSta, 0u, 0u, 0u, 0x52u, kRxDescInfo5ToDs, 0u, 0u, 0x0800u);
+      enqueueErrLink(73u, {{77u, kDpMsduFirst}, {78u, kDpMsduLast}});
+      gotTags.clear();
+      rejected = 0;
+      assert(dpPollEx(
+                 dp, io,
+                 [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t) {
+                   if (dpAllowEn0Frame(kind, meta, true, true, apBssid, staSelf, true))
+                     gotTags.push_back(frame[14]);
+                   else
+                     ++rejected;
+                 }, false) == 1u);
+      assert(gotTags.size() == 1u && gotTags[0] == 0x51u && rejected == 1u);
+
+      prepAmsduSub(79u, true, false, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0x61u, 0u, 0u, 0u, 0x0800u);
+      static const uint8_t kRfc1042Da[6] = {0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00};
+      std::memcpy(rx.refillVa[79u] + kRxDescBytes, kRfc1042Da, 6u);
+      prepAmsduSub(80u, false, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0x62u, 0u, 0u, 0u, 0x0800u);
+      enqueueErrLink(74u, {{79u, kDpMsduFirst}, {80u, kDpMsduLast}});
+      uint32_t calls = 0;
+      assert(dpPollEx(dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++calls; }, false) == 1u);
+      assert(calls == 0u);
+
+      // (f2.4) Mid-A-MSDU deliverBuffer failure on sub1 (kRxDescAmsduParserErr) on kHttErrDst drops poisoned valid sub2.
+      prepAmsduSub(81u, true, false, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0x71u, 0u, 0u, 0u, 0x0800u);
+      prepAmsduSub(82u, false, false, 0u, otherSta, otherSta, otherSta, 0u, 0u, 0u, 0x72u, 0u, 0u, kRxDescAmsduParserErr,
+                   0x0800u);
+      prepAmsduSub(83u, false, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0x73u, 0u, 0u, 0u, 0x0800u);
+      enqueueErrLink(75u, {{81u, kDpMsduFirst}, {82u, 0u}, {83u, kDpMsduLast}});
+      gotTags.clear();
+      assert(dpPollEx(
+                 dp, io,
+                 [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t) {
+                   assert(dpAllowEn0Frame(kind, meta, true, true, apBssid, staSelf, true));
+                   gotTags.push_back(frame[14]);
+                 }, false) == 1u);
+      assert(gotTags.size() == 1u && gotTags[0] == 0x71u);
+
+      // (f2.5) REO2SW1 3-subframe A-MSDU split across kDpRxBudget (64) poll boundary: sub1/sub2 carry poisoned stale
+      // addr1/2/3/fctrl/peerId/tid and mpduInfo4=0, yet inherit sub0's DpMpduMeta across the poll turn.
+      for (uint32_t i = 0; i < kDpRxBudget - 1u; ++i) {
+        prepAmsduSub(100u + i, true, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 1u, 0x01u, 0u, 0u, 0u, 0x0800u);
+        pushReo(100u + i, kDpMsduFirst | kDpMsduLast);
+      }
+      prepAmsduSub(170u, true, false, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 4u, 0xa1u, 0u, 0u, 0u, 0x0800u);
+      prepAmsduSub(171u, false, false, 0u, otherSta, otherSta, otherSta, 0xdeadu, 0x1111u, 2u, 0xa2u, 0u, 0u, 0u, 0x0800u);
+      prepAmsduSub(172u, false, true, 0u, otherSta, otherSta, otherSta, 0xbeefu, 0x2222u, 2u, 0xa3u, 0u, 0u, 0u, 0x0800u);
+      pushReo(170u, kDpMsduFirst);
+      pushReo(171u, 0u);
+      pushReo(172u, kDpMsduLast);
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      gotTags.clear();
+      rejected = 0;
+      uint32_t allowed = 0;
+      assert(dpPollEx(
+                 dp, io,
+                 [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t) {
+                   assert(!meta.fromErrDst);
+                   if (dpAllowEn0Frame(kind, meta, true, true, apBssid, staSelf, true)) {
+                     ++allowed;
+                     if (frame[14] >= 0xa0u) gotTags.push_back(frame[14]);
+                   } else {
+                     ++rejected;
+                   }
+                 }, true) == kDpRxBudget);
+      assert(allowed == kDpRxBudget && rejected == 0u && gotTags.size() == 1u && gotTags[0] == 0xa1u);
+      assert(dp.rxAmsduActive && dp.rxAmsduMpdu.encrypted && dp.rxAmsduMpdu.addrValid);
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      assert(dpPollEx(
+                 dp, io,
+                 [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t) {
+                   assert(!meta.fromErrDst && meta.encrypted && meta.addrValid);
+                   assert(macEquals(meta.addr1, staSelf) && macEquals(meta.addr2, apBssid) && macEquals(meta.addr3, srcMac));
+                   assert(meta.fctrl == 0x4288u && meta.peerId == 7u && meta.tid == 4u);
+                   if (dpAllowEn0Frame(kind, meta, true, true, apBssid, staSelf, true))
+                     gotTags.push_back(frame[14]);
+                   else
+                     ++rejected;
+                 }, true) == 2u);
+      assert(rejected == 0u && !dp.rxAmsduActive && !dp.rxAmsduMpdu.addrValid);
+      assert(gotTags.size() == 3u && gotTags[0] == 0xa1u && gotTags[1] == 0xa2u && gotTags[2] == 0xa3u);
+
+      // (f2.6) Mid-A-MSDU deliverBuffer failure on sub1 (kRxDescAmsduParserErr) on REO2SW1 drops poisoned valid sub2.
+      prepAmsduSub(173u, true, false, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xb1u, 0u, 0u, 0u, 0x0800u);
+      prepAmsduSub(174u, false, false, 0u, otherSta, otherSta, otherSta, 0u, 0u, 0u, 0xb2u, 0u, 0u, kRxDescAmsduParserErr,
+                   0x0800u);
+      prepAmsduSub(175u, false, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xb3u, 0u, 0u, 0u, 0x0800u);
+      pushReo(173u, kDpMsduFirst);
+      pushReo(174u, 0u);
+      pushReo(175u, kDpMsduLast);
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      gotTags.clear();
+      assert(dpPollEx(
+                 dp, io,
+                 [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t) {
+                   assert(dpAllowEn0Frame(kind, meta, true, true, apBssid, staSelf, true));
+                   gotTags.push_back(frame[14]);
+                 }, true) == 3u);
+      assert(gotTags.size() == 1u && gotTags[0] == 0xb1u && !dp.rxAmsduActive && !dp.rxAmsduMpdu.addrValid);
+
+      // (f2.7) dpTxStop clears saved rxAmsduMpdu so a subsequent orphaned sub1 (even poisoned valid) is dropped.
+      prepAmsduSub(176u, true, false, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xc1u, 0u, 0u, 0u, 0x0800u);
+      pushReo(176u, kDpMsduFirst);
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      assert(dpPollEx(dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) {}, true) == 1u);
+      assert(dp.rxAmsduActive && dp.rxAmsduMpdu.addrValid);
+      dpTxStop(dp);
+      assert(!dp.rxAmsduActive && !dp.rxAmsduMpdu.addrValid);
+      prepAmsduSub(177u, false, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xc2u, 0u, 0u, 0u, 0x0800u);
+      pushReo(177u, kDpMsduLast);
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      calls = 0;
+      assert(dpPollEx(dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++calls; }, true) == 1u);
+      assert(calls == 0u);
+
+      // (f2.8) Cross-mode dpAwdlRx(dp, false / true) transition clears rxAmsduActive/rxAmsduMpdu so a sub0 rejected by
+      // dpAllowEn0Frame at a poll boundary cannot leak sub1 into unfiltered dpPoll (and vice versa).
+      prepAmsduSub(178u, true, false, kRxMpduCoreAddrValid | kRxMpduFromDs, staSelf, apBssid, srcMac, 0x0288u, 7u, 0u,
+                   0xd1u, 0u, 0u, 0u, 0x0800u);
+      pushReo(178u, kDpMsduFirst);
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      rejected = 0;
+      assert(dpPollEx(
+                 dp, io,
+                 [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *, uint32_t) {
+                   assert(!dpAllowEn0Frame(kind, meta, true, true, apBssid, staSelf, true));
+                   ++rejected;
+                 }, true) == 1u);
+      assert(rejected == 1u && dp.rxAmsduActive);
+      dpAwdlRx(dp, false);
+      assert(!dp.rxAmsduActive && !dp.rxAmsduMpdu.addrValid);
+      prepAmsduSub(179u, false, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xd2u, 0u, 0u, 0u, 0x0800u);
+      pushReo(179u, kDpMsduLast);
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      calls = 0;
+      assert(dpPoll(dp, io, [&](uint32_t, const uint8_t *, uint32_t, uint32_t) { ++calls; }) == 1u);
+      assert(calls == 0u);
+
+      // Reverse transition (dpPoll -> dpAwdlRx(true) -> dpPollEx) is equally fail-closed and restores dpAwdlRx(true).
+      prepAmsduSub(180u, true, false, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xd3u, 0u, 0u, 0u, 0x0800u);
+      pushReo(180u, kDpMsduFirst);
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      calls = 0;
+      assert(dpPoll(dp, io, [&](uint32_t, const uint8_t *, uint32_t, uint32_t) { ++calls; }) == 1u);
+      assert(calls == 1u && dp.rxAmsduActive);
+      dpAwdlRx(dp, true);
+      assert(!dp.rxAmsduActive && !dp.rxAmsduMpdu.addrValid);
+      prepAmsduSub(181u, false, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xd4u, 0u, 0u, 0u, 0x0800u);
+      pushReo(181u, kDpMsduLast);
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      calls = 0;
+      assert(dpPollEx(dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++calls; }, true) == 1u);
+      assert(calls == 0u);
+
+      // (f2.9) Diverted A-MSDU member consumed on REO2SW0 (dp.reoExc) or WBM2SW3 (dp.rel3) between REO2SW1 sub0 and sub2
+      // clears dp.rxAmsduActive/dp.rxAmsduMpdu so later sub2 cannot inherit sub0's cached metadata across a gap.
+      auto pushReoExc = [&](uint32_t cookie, uint32_t info0) {
+        const uint32_t head = dpdetail::slotOf(dp.reoExc, *dp.reoExc.theirs);
+        uint8_t *e = dp.reoExc.va + head * dp.reoExc.words * 4;
+        std::memset(e, 0, dp.reoExc.words * 4);
+        const uint64_t mb = rx.refillBus[cookie];
+        put32(e + 0, uint32_t(mb));
+        put32(e + 4, (uint32_t(mb >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (cookie << 12));
+        put32(e + 28, info0);
+        *dp.reoExc.theirs = ((head + 1u) % dp.reoExc.entries) * dp.reoExc.words;
+      };
+      // Case A: REO2SW1 sub0 + diverted sub1 on REO2SW0 in the same poll -> sub2 on next poll MUST be dropped.
+      prepAmsduSub(182u, true, false, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xe1u, 0u, 0u, 0u, 0x0800u);
+      prepAmsduSub(183u, false, false, 0u, otherSta, otherSta, otherSta, 0u, 0u, 0u, 0xe2u, 0u, 0u, 0u, 0x0800u);
+      pushReo(182u, kDpMsduFirst);
+      pushReoExc(183u, 0u);
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      calls = 0;
+      assert(dpPollEx(dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++calls; }, true) == 2u);
+      assert(calls == 1u && !dp.rxAmsduActive && !dp.rxAmsduMpdu.addrValid);
+      prepAmsduSub(184u, false, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xe3u, 0u, 0u, 0u, 0x0800u);
+      pushReo(184u, kDpMsduLast);
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      const uint32_t multiBeforeExc = dp.st.rxMulti;
+      calls = 0;
+      assert(dpPollEx(dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++calls; }, true) == 1u);
+      assert(calls == 0u && dp.st.rxMulti == multiBeforeExc + 1u);
+
+      // Case B: REO2SW1 sub0 + diverted sub1 released on WBM2SW3 in the same poll -> sub2 on next poll MUST be dropped.
+      prepAmsduSub(185u, true, false, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xe4u, 0u, 0u, 0u, 0x0800u);
+      prepAmsduSub(186u, false, false, 0u, otherSta, otherSta, otherSta, 0u, 0u, 0u, 0xe5u, 0u, 0u, 0u, 0x0800u);
+      pushReo(185u, kDpMsduFirst);
+      pushRel(186u, kDpRelSrcReo | (1u << 24) | (1u << 26));
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      calls = 0;
+      assert(dpPollEx(dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++calls; }, true) == 2u);
+      assert(calls == 1u && !dp.rxAmsduActive && !dp.rxAmsduMpdu.addrValid);
+      prepAmsduSub(187u, false, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xe6u, 0u, 0u, 0u, 0x0800u);
+      pushReo(187u, kDpMsduLast);
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      const uint32_t multiBeforeRel = dp.st.rxMulti;
+      calls = 0;
+      assert(dpPollEx(dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++calls; }, true) == 1u);
+      assert(calls == 0u && dp.st.rxMulti == multiBeforeRel + 1u);
+    }
+
     // (g) Multi-buffer kDpMsduContinuation raw A-MSDU coalescing + 1-buffer raw A-MSDU deaggregation.
     const uint8_t awdlSelf[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01};
     const uint8_t awdlPeer[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02};

@@ -79,6 +79,21 @@ struct DpTxBuf {
   bool busy = false;
 };
 
+// Per-MPDU 802.11 header metadata from QCC2072 rx_mpdu_start (populated by hardware only in the first MSDU of an A-MSDU;
+// Linux ath12k/wifi7/dp_rx.c ath12k_wifi7_dp_rx_h_mpdu).
+struct DpMpduMeta {
+  uint16_t peerId = 0xffffu;
+  uint16_t fctrl = 0;
+  uint8_t tid = 0;
+  bool toDs = false;
+  bool fromDs = false;
+  bool encrypted = false;
+  bool addrValid = false;
+  uint8_t addr1[6] = {};
+  uint8_t addr2[6] = {};
+  uint8_t addr3[6] = {};
+};
+
 // What the descriptor says about a received MSDU, for AWDL's classifier and en0's isolation check while AWDL receives.
 struct DpRxMeta {
   uint16_t peerId = 0xffffu;
@@ -141,6 +156,7 @@ struct Dp {
   uint32_t freeTx = 0;             // index of first free TX cookie, kDpTxBuffers ends the list
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
   bool planned = false, programmed = false, txReady = false, rxInContinuation = false, rxAmsduActive = false;
+  DpMpduMeta rxAmsduMpdu;
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
   uint32_t writes = 0;
   uint32_t reoCookieCfg = 0, wbmCookieConvert = 0;   // read back at programming, for the log (WifiHw.h)
@@ -437,6 +453,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace 
   if (!dp.planned) return;
   dp.rxInContinuation = false;
   dp.rxAmsduActive = false;
+  dp.rxAmsduMpdu = DpMpduMeta{};
   for (uint32_t block = 0; block < kDpBlocks; ++block) {
     if (block > lastBlock) return;
     trace(block);
@@ -527,6 +544,7 @@ inline void dpTxStop(Dp &dp)
   dp.txReady = false;
   dp.rxInContinuation = false;
   dp.rxAmsduActive = false;
+  dp.rxAmsduMpdu = DpMpduMeta{};
 }
 
 // The receive DMA's ring selection for radio buffer ring `radio` (0, 1): what this chip's host sends for each of them — data
@@ -793,13 +811,63 @@ inline void extractRxMeta(DpRxMeta &meta, const uint8_t *mpduVa, const uint8_t *
   meta.ppduTs = uint64_t(get32(endVa + kRxDescPpduTsLo)) | (uint64_t(get32(endVa + kRxDescPpduTsHi)) << 32);
 }
 
-// An en0 frame through deliverBuffer, handed to deliverEx with its metadata.
-template <class DeliverEx>
-inline bool deliverEn0(Dp &dp, const uint8_t *va, bool first, bool last, bool allowAmsdu, bool fromErrDst, DeliverEx &deliverEx)
+inline void captureMpduMeta(DpMpduMeta &out, const DpRxMeta &meta)
 {
+  out.peerId = meta.peerId;
+  out.fctrl = meta.fctrl;
+  out.tid = meta.tid;
+  out.toDs = meta.toDs;
+  out.fromDs = meta.fromDs;
+  out.encrypted = meta.encrypted;
+  out.addrValid = meta.addrValid;
+  for (unsigned i = 0; i < 6; ++i) {
+    out.addr1[i] = meta.addr1[i];
+    out.addr2[i] = meta.addr2[i];
+    out.addr3[i] = meta.addr3[i];
+  }
+}
+
+// Per-MSDU metadata for a non-first A-MSDU subframe: QCC2072 writes rx_mpdu_start only on the first MSDU (and httRefillFlush
+// clears kRxDescMpduInfo4 while AWDL receives), so inherit MPDU header fields from sub0 and read only msdu_end from endVa.
+inline void extractRxMetaWithMpdu(DpRxMeta &meta, const DpMpduMeta &mpdu, const uint8_t *endVa, bool first, bool last)
+{
+  const uint32_t info5 = get16(endVa + kRxDescInfo5), info13 = get32(endVa + kRxDescInfo13);
+  meta.peerId = mpdu.peerId;
+  meta.peerMeta = get32(endVa + kRxDescPeerMeta);
+  meta.decap = decapOf(endVa);
+  meta.tid = mpdu.tid;
+  meta.first = first;
+  meta.last = last;
+  meta.toDs = mpdu.toDs || ((info5 & kRxDescInfo5ToDs) != 0);
+  meta.fromDs = mpdu.fromDs;
+  meta.encrypted = mpdu.encrypted;
+  meta.mcbc = (info13 & kRxDescMcbc) != 0;
+  meta.addrValid = mpdu.addrValid;
+  meta.fctrl = mpdu.fctrl;
+  for (unsigned i = 0; i < 6; ++i) {
+    meta.addr1[i] = mpdu.addr1[i];
+    meta.addr2[i] = mpdu.addr2[i];
+    meta.addr3[i] = mpdu.addr3[i];
+  }
+  meta.ppduTs = uint64_t(get32(endVa + kRxDescPpduTsLo)) | (uint64_t(get32(endVa + kRxDescPpduTsHi)) << 32);
+}
+
+// An en0 frame through deliverBuffer, handed to deliverEx with its metadata. For a multi-subframe A-MSDU, saves sub0's
+// rx_mpdu_start into `amsduMpdu` and applies it to subsequent subframes of the same MPDU so dpAllowEn0Frame sees the MPDU's
+// verified header even though hardware leaves rx_mpdu_start unpopulated on non-first MSDUs.
+template <class DeliverEx>
+inline bool deliverEn0(Dp &dp, const uint8_t *va, bool first, bool last, bool allowAmsdu, bool fromErrDst,
+                       DpMpduMeta *amsduMpdu, bool hasAmsduMpdu, DeliverEx &deliverEx)
+{
+  if (!first && (!amsduMpdu || !hasAmsduMpdu)) return false;
   auto withMeta = [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
     DpRxMeta meta;
-    extractRxMeta(meta, va, va, first, last);
+    if (!first && amsduMpdu && hasAmsduMpdu) {
+      extractRxMetaWithMpdu(meta, *amsduMpdu, va, first, last);
+    } else {
+      extractRxMeta(meta, va, va, first, last);
+      if (first && !last && amsduMpdu) captureMpduMeta(*amsduMpdu, meta);
+    }
     meta.fromErrDst = fromErrDst;
     meta.csumValid = csumValid;
     deliverEx(DpRxKind(kind), meta, frame, length);
@@ -890,7 +958,13 @@ inline bool dpTrafficPending(const Dp &dp)
 // and mpdu_start words before it is posted again. Off, the station's data path is as without AWDL.
 inline void dpAwdlRx(Dp &dp, bool on)
 {
-  if (dp.rx) dp.rx->errDstOwnedByDp = on;
+  if (dp.rx && dp.rx->errDstOwnedByDp != on) {
+    dp.rx->errDstOwnedByDp = on;
+    // Fail-closed across dpPollEx <-> dpPoll transitions so a sub0 rejected by dpAllowEn0Frame at a budget boundary cannot
+    // leak sub1 into unfiltered dpPoll on the next turn (and vice versa).
+    dp.rxAmsduActive = false;
+    dp.rxAmsduMpdu = DpMpduMeta{};
+  }
 }
 
 namespace dpdetail {
@@ -899,8 +973,9 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
 {
   uint32_t seen = 0;
   if (!dp.programmed) return 0;
-  auto en0 = [&](const uint8_t *va, bool first, bool last, bool allowAmsdu, bool fromErrDst) {
-    if constexpr (Awdl) return deliverEn0(dp, va, first, last, allowAmsdu, fromErrDst, deliverEx);
+  auto en0 = [&](const uint8_t *va, bool first, bool last, bool allowAmsdu, bool fromErrDst, DpMpduMeta *amsduMpdu,
+                 bool hasAmsduMpdu) {
+    if constexpr (Awdl) return deliverEn0(dp, va, first, last, allowAmsdu, fromErrDst, amsduMpdu, hasAmsduMpdu, deliverEx);
     else return deliverBuffer(dp, va, first, last, allowAmsdu, deliver);
   };
   // ---- transmit completions
@@ -920,6 +995,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       const uint32_t info0 = get32(e + 28), msdu = get32(e + 16);
       if (info0 & kDpReoBufTypeLinkDesc) {   // a link descriptor on the data ring: not ours to read at this level
         dp.rxAmsduActive = false;
+        dp.rxAmsduMpdu = DpMpduMeta{};
         ++dp.st.rxLinkDesc;
         continue;
       }
@@ -932,24 +1008,31 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       const bool wasInCont = dp.rxInContinuation;
       const bool inCont = wasInCont || cont;
       dp.rxInContinuation = cont;
-      if (first && !wasInCont) dp.rxAmsduActive = false;
+      if (first && !wasInCont) {
+        dp.rxAmsduActive = false;
+        dp.rxAmsduMpdu = DpMpduMeta{};
+      }
       const uint32_t cookie = cookieOf(e);
       HttRx *rx = dp.rx;
       if (!rx || cookie + 1 >= kRxRefillEntries || addrOf(e) != rx->refillBus[cookie]) {
         dp.rxAmsduActive = false;
+        dp.rxAmsduMpdu = DpMpduMeta{};
         ++dp.st.rxBadCookie;
         continue;
       }
       const uint8_t *va = rx->refillVa[cookie];
       if (Awdl && allowNonEth && va && decapOf(va) != kRxDecapEthernet) {
         dp.rxAmsduActive = false;
+        dp.rxAmsduMpdu = DpMpduMeta{};
         if (!inCont) deliverOther(va, first, last, false, false, false, deliverEx);
       } else if (inCont || (!first && !dp.rxAmsduActive)) {
         dp.rxAmsduActive = false;
+        dp.rxAmsduMpdu = DpMpduMeta{};
         ++dp.st.rxMulti;
       } else {
-        const bool delivered = va && en0(va, first, last, true, false);
+        const bool delivered = va && en0(va, first, last, true, false, &dp.rxAmsduMpdu, dp.rxAmsduActive);
         dp.rxAmsduActive = delivered && !last;
+        if (!dp.rxAmsduActive) dp.rxAmsduMpdu = DpMpduMeta{};
       }
       // Retain completed buffers until all synchronous deliver callbacks finish; flush once at end of poll.
       if (httRefillReturn(*rx, cookie, rx->refillBus[cookie])) ++dp.st.rxRecycled;
@@ -1026,7 +1109,12 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       mb();
       write(dp, io, release.r2, release.ours * release.words);
     }
-    if (moved) publishTail(dp, io, r);
+    if (moved) {
+      // Fail-closed (CVE-2020-24588): any exception buffer/link diverted to REO2SW0 invalidates cached REO2SW1 A-MSDU state.
+      dp.rxAmsduActive = false;
+      dp.rxAmsduMpdu = DpMpduMeta{};
+      publishTail(dp, io, r);
+    }
   }
   // ---- AWDL: the receive DMA's non-monitor destination ring (hal_reo_entrance_ring). With the MD/MO selection, frames of AWDL
   // peers outside the AST come here as MSDU link descriptor chains (or single buffers); so may some of en0's own. Every buffer
@@ -1044,16 +1132,27 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
     const uint32_t releaseStart = release.ours;
     bool moved = false;
     bool amsduOk = false;   // en0's A-MSDU state within one MPDU, as on REO2SW1 (CVE-2020-24588)
+    DpMpduMeta errAmsduMpdu;
+    auto resetErrAmsdu = [&]() {
+      amsduOk = false;
+      errAmsduMpdu = DpMpduMeta{};
+    };
     auto maybeDeliver = [&](const uint8_t *va, uint32_t rxdmaPush, uint32_t rxdmaErr, bool fatalErr, bool isFirst,
                             bool isLast, bool cont) {
-      if (isFirst) amsduOk = false;
-      if (fatalErr || !va) return;
+      if (isFirst) resetErrAmsdu();
+      if (fatalErr || !va) {
+        resetErrAmsdu();
+        return;
+      }
       const uint32_t info5 = get16(va + kRxDescInfo5);
       const uint32_t pad = (info5 >> kRxDescL3PadShift) & kRxDescL3PadMask;
       const uint32_t length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
       const uint32_t decap = decapOf(va);
       const bool cleanEth = rxdmaPush == kDpEntrPushRouting && rxdmaErr == 0u && decap == kRxDecapEthernet;
-      if (!allowNonEth && !cleanEth) return;
+      if (!allowNonEth && !cleanEth) {
+        resetErrAmsdu();
+        return;
+      }
       dp.st.lastErrDstPush = rxdmaPush;
       dp.st.lastErrDstCode = rxdmaErr;
       dp.st.lastErrDstDecap = decap;
@@ -1063,9 +1162,12 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
                                                                                         : get16(va + kRxDescMpduFctrl);
       bool delivered = false;
       if (cleanEth) {
-        if (!cont && (isFirst || amsduOk)) delivered = en0(va, isFirst, isLast, true, true);
+        if (!cont && (isFirst || amsduOk))
+          delivered = en0(va, isFirst, isLast, true, true, &errAmsduMpdu, amsduOk);
         amsduOk = delivered && !isLast;
+        if (!amsduOk) errAmsduMpdu = DpMpduMeta{};
       } else {
+        resetErrAmsdu();
         delivered = deliverOther(va, isFirst, isLast, cont, true, true, deliverEx);
       }
       if (delivered) ++dp.st.errDstDelivered;
@@ -1087,7 +1189,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       ++seen;
       ++rx->errorsSeen;
       ++dp.st.errDstEntries;
-      amsduOk = false;
+      resetErrAmsdu();
       if (ownedChain) {
         uint32_t curLo = get32(e + 0), curHi = get32(e + 4);
         const uint8_t *contVas[kDpReasmMaxBufs] = {};
@@ -1114,10 +1216,12 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
               const bool isFirst = ((info5 & kRxDescFirstMsdu) != 0) || ((msduInfo0 & kDpMsduFirst) != 0);
               const bool isLast = ((info5 & kRxDescLastMsdu) != 0) || ((msduInfo0 & kDpMsduLast) != 0);
               if (cont) {
+                resetErrAmsdu();
                 if (contCount == 0u) contFirst = isFirst;
                 if (!contPoisoned && contCount + 1u < kDpReasmMaxBufs) contVas[contCount++] = va;
                 else contPoisoned = true;
               } else if (contCount > 0u || contPoisoned) {
+                resetErrAmsdu();
                 if (!contPoisoned && allowNonEth && !fatalErr && contCount < kDpReasmMaxBufs) {
                   contVas[contCount++] = va;
                   if (deliverCoalescedEx(dp, contVas, contCount, contFirst, isLast, deliverEx)) {
@@ -1136,12 +1240,16 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
                 maybeDeliver(va, rxdmaPush, rxdmaErr, fatalErr, isFirst, isLast, false);
               }
             } else if (cont) {
+              resetErrAmsdu();
               contPoisoned = true;
             } else if (contCount > 0u || contPoisoned) {
+              resetErrAmsdu();
               if (allowNonEth) ++dp.st.errDstCoalesceDrop;
               contCount = 0u;
               contFirst = false;
               contPoisoned = false;
+            } else {
+              resetErrAmsdu();
             }
             if (httRefillReturn(*rx, cookie, bus)) ++dp.st.errDstBufRecycled;
             else ++dp.st.excBufOther;
@@ -1228,7 +1336,8 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       if (ours && rec.source == kDpRelSrcReo && rec.reoPush == 0 && rec.reoError == kDpReoErrQueueAddrZero && rx->refillVa[cookie]) {
         const uint8_t *va = rx->refillVa[cookie];
         const uint32_t info5 = get16(va + kRxDescInfo5);
-        if (en0(va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, false)) ++dp.st.relDelivered;
+        if (en0(va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, false, nullptr, false))
+          ++dp.st.relDelivered;
       } else if (Awdl && ours && allowNonEth && rec.source == kDpRelSrcRxdma && rec.rxdmaPush <= 1u && rx->refillVa[cookie]) {
         // On the AWDL device a peer's data frame (address 2 not the BSSID) is released by the receive DMA with push reason 0
         // (error detected) or 1 (routing), never 2 (flush): a single-buffer one goes to AWDL only.
@@ -1243,7 +1352,12 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       else
         ++dp.st.relOther;
     }
-    if (moved) publishTail(dp, io, r);
+    if (moved) {
+      // Fail-closed (CVE-2020-24588): any RX buffer released on WBM2SW3 invalidates cached REO2SW1 A-MSDU state.
+      dp.rxAmsduActive = false;
+      dp.rxAmsduMpdu = DpMpduMeta{};
+      publishTail(dp, io, r);
+    }
   }
   if (dp.rx && dp.rx->returnCount) {
     bool deferred = false;
