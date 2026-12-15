@@ -150,4 +150,36 @@ inline bool WifiBootPower::setPower(WifiUserControl &owner, bool on) const
   owner.setPower(on);
   return true;
 }
+
+// Race-free generation-counter gate replacing periodic IOSleep() loops when the
+// radio worker is parked (user OFF, system sleep, or restart backoff). The
+// waiter samples epoch() before evaluating shared state; any concurrent writer
+// calling signal() after mutating state bumps gen under the lock so wait()
+// never misses a wakeup and performs zero idle wakeups while parked.
+struct WifiParkGate {
+  uint32_t gen = 0;
+
+  uint32_t epoch() const { return __atomic_load_n(&gen, __ATOMIC_ACQUIRE); }
+
+  template <class Ops>
+  void signal(Ops &ops) {
+    ops.lock();
+    __atomic_store_n(&gen, gen + 1u, __ATOMIC_RELEASE);
+    ops.wakeAll();
+    ops.unlock();
+  }
+
+  template <class Ops>
+  bool wait(Ops &ops, uint32_t seenEpoch, bool hasDeadline, uint64_t waitMs) {
+    ops.lock();
+    bool slept = false;
+    if (__atomic_load_n(&gen, __ATOMIC_ACQUIRE) == seenEpoch) {
+      slept = true;
+      if (hasDeadline) ops.sleepMs(waitMs);
+      else ops.sleepForever();
+    }
+    ops.unlock();
+    return slept;
+  }
+};
 }

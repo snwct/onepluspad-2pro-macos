@@ -3,7 +3,12 @@
 // c++ -std=c++20 -Wall -Wextra -Werror -I.. user_control_host.cpp -o /tmp/user_control_host && /tmp/user_control_host
 #include "WifiUserControl.h"
 #include "WifiApple80211.h"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <mutex>
+#include <thread>
 using namespace sm8750wifi;
 using namespace sm8750wifi::a80211;
 static unsigned failures;
@@ -208,6 +213,187 @@ int main()
   CHECK(associationTransition(old, st.association).disconnected && !st.eventPower);
   old = observeAssociation(st, Association{}, false, true);
   CHECK(!associationTransition(old, st.association).disconnected);
+
+  // WifiParkGate: zero idle polling while parked, immediate wake on signal,
+  // zero lost wakeups when signal races ahead of wait(), timed backoff wake,
+  // and bounded retry when wifiOffPins() transiently fails (!off, kCycle pending).
+  {
+    struct HostParkOps {
+      std::mutex mu;
+      std::condition_variable_any cv;
+      std::atomic<unsigned> sleeps{0};
+      std::atomic<unsigned> timedSleeps{0};
+      void lock() { mu.lock(); }
+      void unlock() { mu.unlock(); }
+      void wakeAll() { cv.notify_all(); }
+      void sleepForever() {
+        ++sleeps;
+        cv.wait(mu);
+      }
+      void sleepMs(uint64_t ms) {
+        ++timedSleeps;
+        cv.wait_for(mu, std::chrono::milliseconds(ms));
+      }
+    };
+
+    HostParkOps ops;
+    WifiParkGate gate;
+    WifiUserControl ctrl;
+    const uint32_t off = ctrl.setPower(false);
+    ctrl.radioOff(off);
+
+    // 1. Lost-wakeup immunity: signal() arrives after epoch() sample, before wait().
+    const uint32_t preEpoch = gate.epoch();
+    ctrl.setPower(true);
+    gate.signal(ops);
+    CHECK(!gate.wait(ops, preEpoch, false, 0));
+    CHECK(ops.sleeps.load() == 0);
+
+    // 2. Indefinite park while Wi-Fi is OFF and kCycle cleared: blocks cleanly with 1 sleep
+    //    (0 periodic polls) and wakes immediately when power ON signals the gate.
+    const uint32_t off2 = ctrl.setPower(false);
+    ctrl.radioOff(off2);
+    std::atomic<unsigned> loops{0};
+    std::atomic<bool> exited{false};
+    std::thread worker([&] {
+      for (;;) {
+        const uint32_t ep = gate.epoch();
+        ++loops;
+        const uint32_t w = ctrl.read();
+        if (WifiUserControl::power(w) && !(w & WifiUserControl::kCycle)) break;
+        gate.wait(ops, ep, false, 0);
+      }
+      exited.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    CHECK(!exited.load());
+    CHECK(loops.load() == 1 && ops.sleeps.load() == 1);
+    const auto t0 = std::chrono::steady_clock::now();
+    ctrl.setPower(true);
+    gate.signal(ops);
+    worker.join();
+    const auto wakeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+    CHECK(exited.load() && loops.load() == 2 && wakeMs < 500);
+
+    // 3. Timed failure backoff expires once without busy polling, and wakes early on signal.
+    const uint32_t epTimed = gate.epoch();
+    const auto t1 = std::chrono::steady_clock::now();
+    CHECK(gate.wait(ops, epTimed, true, 30));
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t1)
+                             .count();
+    CHECK(ops.timedSleeps.load() == 1 && elapsed >= 20);
+
+    std::atomic<bool> earlyDone{false};
+    std::thread earlyWorker([&] {
+      const uint32_t ep = gate.epoch();
+      gate.wait(ops, ep, true, 5000);
+      earlyDone.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto t2 = std::chrono::steady_clock::now();
+    gate.signal(ops);
+    earlyWorker.join();
+    const auto earlyMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t2)
+                             .count();
+    CHECK(earlyDone.load() && earlyMs < 500);
+
+    // 4. Transient !off (kCycle still pending after wifiOffPins() readback failure):
+    //    must use bounded timed wait so radioOff() retries and confirms without deadlocking
+    //    ETIMEDOUT, then settle into indefinite park once kCycle clears.
+    const unsigned sleepsBefore = ops.sleeps.load();
+    const unsigned timedBefore = ops.timedSleeps.load();
+    const uint32_t off3 = ctrl.setPower(false);
+    CHECK((off3 & WifiUserControl::kCycle) != 0 && !ctrl.radioOffConfirmed(off3));
+    std::atomic<unsigned> offAttempts{0};
+    std::atomic<bool> retryExited{false};
+    std::thread retryWorker([&] {
+      bool userParked = false;
+      for (;;) {
+        const uint32_t ep = gate.epoch();
+        const uint32_t idleUser = ctrl.read();
+        if (ctrl.radioStop() && (!userParked || (idleUser & WifiUserControl::kCycle))) {
+          const uint32_t user = ctrl.read();
+          const bool offOk = (++offAttempts >= 3u);   // fail first two readbacks, succeed on 3rd
+          if (offOk) ctrl.radioOff(user);
+          userParked = true;
+        }
+        if (userParked && WifiUserControl::power(ctrl.read()) && !ctrl.radioStop()) break;
+        const uint32_t parkUser = ctrl.read();
+        if (userParked) {
+          if (parkUser & WifiUserControl::kCycle) {
+            gate.wait(ops, ep, true, 15);
+            continue;
+          }
+          if (!WifiUserControl::power(parkUser)) {
+            gate.wait(ops, ep, false, 0);
+            continue;
+          }
+        }
+      }
+      retryExited.store(true);
+    });
+    const auto t3 = std::chrono::steady_clock::now();
+    while (!ctrl.radioOffConfirmed(off3) &&
+           std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - t3)
+                   .count() < 1000) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(ctrl.radioOffConfirmed(off3));
+    CHECK(offAttempts.load() == 3u);
+    CHECK(ops.timedSleeps.load() == timedBefore + 2u);
+    // Once kCycle cleared, worker enters indefinite park without further polling.
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    CHECK(!retryExited.load());
+    CHECK(ops.sleeps.load() == sleepsBefore + 1u);
+    CHECK(ops.timedSleeps.load() == timedBefore + 2u);
+    ctrl.setPower(true);
+    gate.signal(ops);
+    retryWorker.join();
+    CHECK(retryExited.load());
+
+    // 5. Quick OFF -> ON while !off (kCycle still pending): bounded retry still runs until
+    //    wifiOffPins() clears kCycle, then worker exits cleanly to restart with power ON.
+    const uint32_t off4 = ctrl.setPower(false);
+    CHECK((off4 & WifiUserControl::kCycle) != 0);
+    const uint32_t on4 = ctrl.setPower(true);
+    CHECK(WifiUserControl::power(on4) && (on4 & WifiUserControl::kCycle) != 0);
+    std::atomic<unsigned> cycleAttempts{0};
+    std::atomic<bool> cycleExited{false};
+    std::thread cycleWorker([&] {
+      bool userParked = false;
+      for (;;) {
+        const uint32_t ep = gate.epoch();
+        const uint32_t idleUser = ctrl.read();
+        if (ctrl.radioStop() && (!userParked || (idleUser & WifiUserControl::kCycle))) {
+          const uint32_t user = ctrl.read();
+          if (++cycleAttempts >= 3u) ctrl.radioOff(user);
+          userParked = true;
+        }
+        if (userParked && WifiUserControl::power(ctrl.read()) && !ctrl.radioStop()) break;
+        const uint32_t parkUser = ctrl.read();
+        if (userParked) {
+          if (parkUser & WifiUserControl::kCycle) {
+            gate.wait(ops, ep, true, 15);
+            continue;
+          }
+          if (!WifiUserControl::power(parkUser)) {
+            gate.wait(ops, ep, false, 0);
+            continue;
+          }
+        }
+      }
+      cycleExited.store(true);
+    });
+    cycleWorker.join();
+    CHECK(cycleExited.load() && cycleAttempts.load() == 3u);
+    CHECK(WifiUserControl::power(ctrl.read()) && !ctrl.radioStop());
+  }
+
   std::printf("user_control_host: %s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;
 }
