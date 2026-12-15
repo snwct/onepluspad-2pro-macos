@@ -2487,3 +2487,14 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_pac_commpage_and_timebase.c -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "adt-cpu-topology"
+paths = [
+  "boot/adt/unixnu/devicetree.py",
+  "boot/adt/dts/sm8750.dtsi",
+  "boards/erhai/erhai.dts",
+  "boot/patches/",
+  "tests/adt/test_cpu_topology.py",
+]
+run = "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/adt/test_cpu_topology.py"
