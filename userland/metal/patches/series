@@ -19,3 +19,4 @@ indirect-argument-buffer-layout.patch
 tighten-partial-pass-render-area.patch
 simdgroup-matrix-shuffle-xor.patch
 host-in-place-tile-store-bounds.patch
+ycbcr-in-place-codes-and-read.patch

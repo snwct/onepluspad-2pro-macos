@@ -1,0 +1,1933 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+diff --git a/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs b/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs
+index 2e4be46..e1fff41 100644
+--- a/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs
++++ b/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs
+@@ -26,7 +26,7 @@
+ //! surface's planes and nothing else, where the image above is as large as the picture in halves
+ //! (63 MiB for 3840 x 2160) with a staging copy of the planes beside it, kept for the texture's
+ //! life, though no function that only samples it reads either. So a texture whose planes are read
+-//! in place, of `ShaderRead` usage alone, whose caller asks
++//! in place, of `ShaderRead` (and optionally `PixelFormatView`) usage, whose caller asks
+ //! ([`IoSurfaceYCbCr::planes_alone`](crate::IoSurfaceYCbCr::planes_alone)), is made with no
+ //! image: its texels are the planes' bytes (`Storage::Texels`), and it holds what its image
+ //! is made of. A slot binding that reads the planes in place binds them as before. The first slot
+@@ -362,8 +362,12 @@ impl Device {
+                 }
+             }
+             // Over its planes alone: no image until a slot binding needs one, and no resource
+-            // ID, which only a function reading handles would reach it through.
+-            let alone = alone && asked_usage == TextureUsage::SHADER_READ;
++            // ID, which only a function reading handles would reach it through. Allow
++            // `PIXEL_FORMAT_VIEW` alongside `SHADER_READ` (CoreVideo / VideoToolbox descriptors
++            // commonly set both; an actual `newTextureView` upgrades through `Resource::forms`).
++            let alone = alone
++                && (asked_usage == TextureUsage::SHADER_READ
++                    || asked_usage == (TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW));
+             let mut in_place = in_place.ok();
+             if let (true, Some(p)) = (alone, in_place.as_mut()) {
+                 // Refused now as its image would be, which is made later.
+diff --git a/crates/metal2vulkan-runtime/src/texture/ycbcr_planes.rs b/crates/metal2vulkan-runtime/src/texture/ycbcr_planes.rs
+index 942399a..55effb7 100644
+--- a/crates/metal2vulkan-runtime/src/texture/ycbcr_planes.rs
++++ b/crates/metal2vulkan-runtime/src/texture/ycbcr_planes.rs
+@@ -131,6 +131,9 @@ impl Device {
+         (planes, words): (&YCbCrPlanes, &YCbCrInPlace),
+         start: u64,
+     ) -> Result<Result<Arc<PlanesImage>, KeptTexels>, Error> {
++        if words.is_codes() {
++            return Ok(Err(KeptTexels::Conversion));
++        }
+         let sampler = words.sampler();
+         let [width, height] = planes.size;
+         let Some(ycbcr) = YCbCrSampler::planes(self, sampler)
+diff --git a/crates/metal2vulkan-runtime/src/ycbcr.rs b/crates/metal2vulkan-runtime/src/ycbcr.rs
+index aee5670..86bd184 100644
+--- a/crates/metal2vulkan-runtime/src/ycbcr.rs
++++ b/crates/metal2vulkan-runtime/src/ycbcr.rs
+@@ -331,7 +331,8 @@ pub struct IoSurfaceYCbCr {
+     pub chroma_bytes_per_row: u64,
+     /// The surface's `kIOSurfaceYCbCrMatrix` as the texture is made, `None` without one.
+     pub matrix: Option<SurfaceYCbCrMatrix>,
+-    /// Whether a texture whose planes a function reads in place, of `ShaderRead` usage alone, is
++    /// Whether a texture whose planes a function reads in place, of `ShaderRead` (and optionally
++    /// `PixelFormatView`) usage, is
+     /// made over its planes alone (`texture/ycbcr_image.rs`): with no image until a slot binding
+     /// needs one, and for slot bindings only. `false` unless the caller asks
+     /// ([`with_planes_alone`](Self::with_planes_alone)).
+diff --git a/crates/metal2vulkan/src/bind/ycbcr_in_place.rs b/crates/metal2vulkan/src/bind/ycbcr_in_place.rs
+index 42e483f..2207614 100644
+--- a/crates/metal2vulkan/src/bind/ycbcr_in_place.rs
++++ b/crates/metal2vulkan/src/bind/ycbcr_in_place.rs
+@@ -2,11 +2,12 @@
+ //! own bytes and converts each texel as Metal does, where the texture's image of converted texels
+ //! (`ycbcr_convert`) would otherwise stand between them.
+ //!
+-//! **What it covers.** `YCBCR8_420_2P` and `YCBCR10_420_2P` (500 and 505) over a surface's two
+-//! planes, read converted ([`YCbCrOutput::Converted`]): the 4:2:0 layouts of unpacked codes, a
+-//! byte or the high 10 bits of a little-endian 16-bit word. A texture whose planes are those
+-//! ([`YCbCrInPlace::of`]) states it in its facts (`TextureFacts::ycbcr_in_place`), and a texture
+-//! slot whose function reads it only as the in-place form reads
++//! **What it covers.** `YCBCR8_420_2P`, `YCBCR10_420_2P`, `RGB8_420_2P` and `RGB10_420_2P`
++//! (500, 505, 540 and 543) over a surface's two planes, read converted
++//! ([`YCbCrOutput::Converted`]) or as codes ([`YCbCrOutput::Codes`]): the 4:2:0 layouts of
++//! unpacked codes, a byte or the high 10 bits of a little-endian 16-bit word. A texture whose
++//! planes are those ([`YCbCrInPlace::of`]) states it in its facts (`TextureFacts::ycbcr_in_place`),
++//! and a texture slot whose function reads it only as the in-place form reads
+ //! (`RuntimeFact::YCbCrInPlace`) takes the slot's in-place variant (`VariantKey::ycbcr_in_place`).
+ //!
+ //! **The binding.** The slot's one descriptor is a uniform texel buffer over the planes' bytes,
+@@ -79,18 +80,19 @@ impl YCbCrInPlace {
+     pub const CHROMA_AT: usize = 4;
+     /// Word: the elements from one chroma row to the next.
+     pub const CHROMA_ROW: usize = 5;
+-    /// Word: the conversion: the codes' bits in bits 0 to 7, full range in bit 8, and the matrix
+-    /// in bits 9 and 10 (0 BT.601, 1 BT.709, 2 BT.2020).
++    /// Word: the conversion: the codes' bits in bits 0 to 7, full range in bit 8, the matrix
++    /// in bits 9 and 10 (0 BT.601, 1 BT.709, 2 BT.2020), and codes-only output in bit 11
++    /// (0 converted, 1 raw codes).
+     pub const CONVERSION: usize = 6;
+ 
+-    /// The in-place form of `planes`, where a function reads them so: a
+-    /// converted 4:2:0 layout of unpacked 8- or 10-bit codes, both planes in the bytes (a chroma
+-    /// plane of rows; not the conversion's row of zeros), each plane's first byte and rows a
+-    /// multiple of an element. `None` for any other: such a texture keeps its image of converted
++    /// The in-place form of `planes`, where a function reads them so: a converted or
++    /// code-reading 4:2:0 layout of unpacked 8- or 10-bit codes, both planes in the bytes (a
++    /// chroma plane of rows; not the conversion's row of zeros), each plane's first byte and rows
++    /// a multiple of an element. `None` for any other: such a texture keeps its image of converted
+     /// texels alone.
+     pub fn of(planes: &YCbCrPlanes) -> Option<YCbCrInPlace> {
+         let codes = planes.codes;
+-        if codes.output != YCbCrOutput::Converted
++        if !matches!(codes.output, YCbCrOutput::Converted | YCbCrOutput::Codes)
+             || codes.subsampling != ChromaSubsampling::Chroma420
+             || codes.packed
+             || !matches!((codes.bits, codes.bytes), (8, 1) | (10, 2))
+@@ -130,7 +132,12 @@ impl YCbCrInPlace {
+         words[Self::LUMA_ROW] = luma_row / element;
+         words[Self::CHROMA_AT] = chroma_at / element;
+         words[Self::CHROMA_ROW] = chroma_row / element;
+-        words[Self::CONVERSION] = conversion_word(codes.bits, planes.range, planes.matrix);
++        words[Self::CONVERSION] = conversion_word(
++            codes.bits,
++            planes.range,
++            planes.matrix,
++            codes.output == YCbCrOutput::Codes,
++        );
+         Some(YCbCrInPlace {
+             words,
+             bytes,
+@@ -153,14 +160,21 @@ impl YCbCrInPlace {
+     /// bits, range and matrix.
+     pub fn sampler(&self) -> YCbCrPlanesSampler {
+         YCbCrPlanesSampler {
+-            conversion: self.words[Self::CONVERSION],
++            conversion: self.words[Self::CONVERSION] & 0x7ff,
+         }
+     }
+ 
+     /// [`sampler`](Self::sampler), where the consumer holds the planes as an image it samples
+-    /// ([`with_planes_image`](Self::with_planes_image)); `None` where it does not.
++    /// ([`with_planes_image`](Self::with_planes_image)); `None` where it does not or where the
++    /// texture reads raw codes rather than converted RGB.
+     pub fn planes_sampler(&self) -> Option<YCbCrPlanesSampler> {
+-        self.planes_image.then(|| self.sampler())
++        (!self.is_codes() && self.planes_image).then(|| self.sampler())
++    }
++
++    /// Whether the texture reads raw codes (`RGB8_420_2P` / `RGB10_420_2P`: Cr, Y, Cb, 1) instead
++    /// of YCbCr-to-RGB converted texels.
++    pub fn is_codes(&self) -> bool {
++        self.words[Self::CONVERSION] >> 11 & 1 != 0
+     }
+ 
+     /// The words of the slot's push field.
+@@ -250,9 +264,9 @@ impl YCbCrPlanesSampler {
+     }
+ }
+ 
+-/// The conversion word ([`YCbCrInPlace::CONVERSION`]) of `bits`-bit codes of `range` and
+-/// `matrix`.
+-fn conversion_word(bits: u32, range: YCbCrRange, matrix: YCbCrMatrix) -> u32 {
++/// The conversion word ([`YCbCrInPlace::CONVERSION`]) of `bits`-bit codes of `range`, `matrix`,
++/// and whether the texture reads raw codes (`codes`).
++fn conversion_word(bits: u32, range: YCbCrRange, matrix: YCbCrMatrix, codes: bool) -> u32 {
+     let full = match range {
+         YCbCrRange::Video => 0,
+         YCbCrRange::Full => 1,
+@@ -262,7 +276,7 @@ fn conversion_word(bits: u32, range: YCbCrRange, matrix: YCbCrMatrix) -> u32 {
+         YCbCrMatrix::Bt709 => 1,
+         YCbCrMatrix::Bt2020 => 2,
+     };
+-    bits | full << 8 | m << 9
++    bits | full << 8 | m << 9 | u32::from(codes) << 11
+ }
+ 
+ #[cfg(test)]
+@@ -283,10 +297,10 @@ mod tests {
+         )
+     }
+ 
+-    /// The two converted 4:2:0 formats take the form, in elements of their own width; every
+-    /// other layout keeps its image.
++    /// The converted and code-reading 4:2:0 formats take the form, in elements of their own
++    /// width; every other layout keeps its image.
+     #[test]
+-    fn only_converted_four_two_zero_codes_read_in_place() {
++    fn four_two_zero_converted_and_codes_read_in_place() {
+         let p8 =
+             YCbCrInPlace::of(&planes(PixelFormat::YCBCR84202P, [0, 16], [96, 16])).expect("8-bit");
+         assert_eq!(p8.format(), vk::Format::R8G8_UINT);
+@@ -299,10 +313,11 @@ mod tests {
+                 8,
+                 48,
+                 8,
+-                conversion_word(8, YCbCrRange::Full, YCbCrMatrix::Bt709),
++                conversion_word(8, YCbCrRange::Full, YCbCrMatrix::Bt709, false),
+                 0
+             ]
+         );
++        assert!(!p8.is_codes());
+         // The chroma plane's last row (3 rows of 4 pairs) ends at 96 + 32 + 8.
+         assert_eq!(p8.view_bytes(), 136);
+         assert_eq!(p8.elements(), 68);
+@@ -312,6 +327,24 @@ mod tests {
+         assert_eq!(p10.words()[YCbCrInPlace::LUMA_ROW], 4);
+         assert_eq!(p10.words()[YCbCrInPlace::CHROMA_AT], 24);
+         assert_eq!(p10.bits(), 10);
++        assert!(!p10.is_codes());
++        // Code-reading 4:2:0 formats take the in-place form with bit 11 set and no planes sampler.
++        let c8 =
++            YCbCrInPlace::of(&planes(PixelFormat::RGB84202P, [0, 16], [96, 16])).expect("8-bit codes");
++        assert_eq!(c8.format(), vk::Format::R8G8_UINT);
++        assert!(c8.is_codes());
++        assert_eq!(
++            c8.words()[YCbCrInPlace::CONVERSION],
++            conversion_word(8, YCbCrRange::Full, YCbCrMatrix::Bt709, true)
++        );
++        assert_eq!(c8.sampler().conversion & (1 << 11), 0);
++        assert_eq!(c8.with_planes_image().planes_sampler(), None);
++        let c10 = YCbCrInPlace::of(&planes(PixelFormat::RGB104202P, [0, 16], [96, 32]))
++            .expect("10-bit codes");
++        assert_eq!(c10.format(), vk::Format::R16G16_UINT);
++        assert_eq!(c10.bits(), 10);
++        assert!(c10.is_codes());
++        assert_eq!(c10.with_planes_image().planes_sampler(), None);
+         // The luma plane ends the bytes: its last row's seven codes round up to a whole element.
+         let tail = YCbCrInPlace::of(&planes(PixelFormat::YCBCR84202P, [64, 16], [0, 16]))
+             .expect("chroma first");
+@@ -320,7 +353,7 @@ mod tests {
+             PixelFormat::YCBCR84222P,
+             PixelFormat::YCBCR84442P,
+             PixelFormat::YCBCR84202PSRGB,
+-            PixelFormat::RGB84202P,
++            PixelFormat::RGB84222P,
+             PixelFormat::YCBCR104202PPACKED,
+         ] {
+             assert_eq!(
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 70789e3..e2d4cb9 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -61,7 +61,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 0x8001_0000 | 2142;
++pub const SEMANTICS_VERSION: u32 = 0x8002_0000 | 2142;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/sampler/in_place.rs b/crates/metal2vulkan/src/lower/sampler/in_place.rs
+index c247c37..f9fe107 100644
+--- a/crates/metal2vulkan/src/lower/sampler/in_place.rs
++++ b/crates/metal2vulkan/src/lower/sampler/in_place.rs
+@@ -60,7 +60,9 @@ use crate::spirv::builder::constructs::{ArmEnd, ArmFn, Merged};
+ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::{DemoteTy, TypeId, Value as SValue};
+-use crate::spirv::ir::{BinOp, ConstBits, Constant, ConvOp, GlslOp, ImageOperands, Type as SType};
++use crate::spirv::ir::{
++    BinOp, ConstBits, Constant, ConvOp, GlslOp, ImageOperands, Type as SType, UnOp,
++};
+ 
+ use super::bicubic::{Addressing, Tys};
+ use super::extended::{Decode, State, Texture};
+@@ -94,15 +96,43 @@ pub struct Sample {
+     pub result: DemoteTy,
+ }
+ 
++/// A direct texel read (`read()`) of an in-place texture slot (`bind::YCbCrInPlace`).
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Read {
++    /// The texture slot, under its in-place variant.
++    pub texture: u32,
++    /// The 2D integer texel coordinate (`uvec2`).
++    pub coord: ValueId,
++    /// The dynamic mip level (`u32`), or `None` when statically 0.
++    pub level: Option<ValueId>,
++    /// The result is `half`, else `float`.
++    pub half: bool,
++    /// The lowered type of the result (`{T, i8}`, its status word 0).
++    pub result: DemoteTy,
++}
++
++impl Read {
++    /// The census name of an in-place read.
++    pub(crate) fn name(&self) -> &'static str {
++        "sampler.ycbcr_in_place.read"
++    }
++
++    /// The estimated words of an in-place read: constants, bounds check, branch and one tap.
++    pub(crate) fn words(&self) -> u32 {
++        PREPARE_WORDS + TAP_WORDS + 80
++    }
++}
++
+ /// The census words of a slot's constants: the push field's words and the conversion's selects.
+-const PREPARE_WORDS: u32 = 192;
+-/// The census words of one tap: five fetches, the chroma filter, and the conversion.
+-const TAP_WORDS: u32 = 224;
+-/// The census words of a runtime sampler's mapped word.
+-const WORD_WORDS: u32 = 96;
+-/// The census words of the model's constants: the push field's words, the conversion's factors,
+-/// and the coordinate in texels.
+-const MODEL_PREPARE_WORDS: u32 = 192;
++const PREPARE_WORDS: u32 = 256;
++/// The census words of one tap: five fetches, the chroma filter, the conversion path, and the
++/// exact integer ratio (`ratio_to_f32` / `ratio_to_half`) for code-reading formats.
++const TAP_WORDS: u32 = 560;
++/// The census words of a runtime sampler's mapped word (and border-edge test).
++const WORD_WORDS: u32 = 160;
++/// The census words of the model's constants: the push field's words, the conversion's factors
++/// (converted and codes), and the coordinate in texels.
++const MODEL_PREPARE_WORDS: u32 = 304;
+ /// The census words of the model's linear sample: four luma fetches and their blend, four chroma
+ /// fetches and theirs, and the conversion.
+ const MODEL_LINEAR_WORDS: u32 = 320;
+@@ -149,6 +179,17 @@ impl Sample {
+                 linear + nearest + WORD_WORDS + super::extended::BRANCH_WORDS
+             }
+         };
++        // A constexpr sampler with a border mode branches in `exact` so `Codes` clamps to edge,
++        // emitting both arms' filter and offset work.
++        let const_border = matches!(
++            &self.state,
++            State::Constant { address, .. }
++                if address.iter().any(|m| matches!(m, super::bicubic::TapAddress::Border))
++        );
++        let exact_body = match const_border {
++            true => (filters + offset) * 2 + super::extended::BRANCH_WORDS,
++            false => filters + offset,
++        };
+         let model = MODEL_PREPARE_WORDS + MODEL_LINEAR_WORDS + offset;
+         match (self.model, &self.state) {
+             (false, _) => {}
+@@ -156,10 +197,10 @@ impl Sample {
+             // The word's test and branch, and Metal's sample it takes besides.
+             (true, State::Slot { .. }) => {
+                 let test = WORD_WORDS + super::extended::BRANCH_WORDS;
+-                return model + test + PREPARE_WORDS + filters + offset + 16;
++                return model + test + PREPARE_WORDS + exact_body + 16;
+             }
+         }
+-        PREPARE_WORDS + filters + offset + 16
++        PREPARE_WORDS + exact_body + 16
+     }
+ }
+ 
+@@ -177,6 +218,11 @@ pub(crate) struct Planes {
+     code_shift: SValue,
+     /// The shift that counts a code as a 10-bit one: 0 of 10-bit codes, 2 of 8-bit ones.
+     up: SValue,
++    /// The codes are 10-bit (a `bool`), else 8-bit.
++    ten: SValue,
++    /// The texture reads raw codes (`RGB8_420_2P` / `RGB10_420_2P`: Cr, Y, Cb, 1) instead of
++    /// converted RGB (a `bool`).
++    codes: SValue,
+     /// The codes are full range (a `bool`).
+     full: SValue,
+     /// The largest code `m = 2^b - 1`, and `⌊m / 2⌋`, of full range's luma (`u32`s).
+@@ -320,6 +366,8 @@ pub(crate) fn prepare(
+     let max = [pick(fb, [1023, 255])?, pick(fb, [511, 127])?];
+     let full = field_at(fb, 8, 1)?;
+     let full = fb.binary(BinOp::IEqual, full, one)?;
++    let codes = field_at(fb, 11, 1)?;
++    let codes = fb.binary(BinOp::IEqual, codes, one)?;
+     let matrix = field_at(fb, 9, 3)?;
+     let bt709 = fb.binary(BinOp::IEqual, matrix, one)?;
+     let two = t.u(fb, 2)?;
+@@ -357,6 +405,8 @@ pub(crate) fn prepare(
+         last,
+         code_shift,
+         up,
++        ten,
++        codes,
+         full,
+         max,
+         k,
+@@ -380,14 +430,15 @@ fn element(
+ 
+ /// The texel Metal reads at `at` (a `uvec2` inside the texture) of the in-place texture whose
+ /// planes' texel buffer is `img` and whose constants `p` holds (module docs): a `vec4` of its
+-/// converted red, green and blue, each a step of `1 / 2048`, and alpha 1. Every such step is a
+-/// `half` exactly, so a `half` result's rounding leaves it, whatever `_half` asks.
++/// converted red, green and blue (each a step of `1 / 2048`, exact in `half`), or its raw codes
++/// `(Cr, Y, Cb) / (2^b - 1)` when `p.codes` holds (rounded to nearest-even `half` when `half` is
++/// set), and alpha 1.
+ pub(crate) fn texel(
+     fb: &mut FunctionBuilder<'_>,
+     p: &Planes,
+     img: SValue,
+     at: SValue,
+-    _half: bool,
++    half: bool,
+ ) -> BResult<SValue> {
+     let t = T::new(fb)?;
+     let x = fb.composite_extract(at, &[0])?;
+@@ -432,12 +483,19 @@ pub(crate) fn texel(
+             *sum = fb.binary(BinOp::IAdd, *sum, c)?;
+         }
+     }
+-    // Each chroma code `(S + 8) >> 4`, counted as a 10-bit code, less 512.
++    // Each chroma code `(S + 8) >> 4`, kept raw for `Codes` and counted as a 10-bit code less 512
++    // for `Converted`.
+     let (eight, four, mid) = (t.u(fb, 8)?, t.u(fb, 4)?, t.i(fb, 512)?);
++    let mut chroma_codes = [zero; 2];
+     let mut chroma = [mid; 2];
+-    for (c, sum) in chroma.iter_mut().zip(sums) {
++    for ((c, raw), sum) in chroma
++        .iter_mut()
++        .zip(chroma_codes.iter_mut())
++        .zip(sums)
++    {
+         let s = fb.binary(BinOp::IAdd, sum, eight)?;
+         let code = fb.binary(BinOp::ShiftRightLogical, s, four)?;
++        *raw = code;
+         let code = fb.binary(BinOp::ShiftLeftLogical, code, p.up)?;
+         let code = fb.convert(ConvOp::Bitcast, code, t.i32_)?;
+         *c = fb.binary(BinOp::ISub, code, mid)?;
+@@ -472,8 +530,38 @@ pub(crate) fn texel(
+         let v = fb.convert(ConvOp::ConvertSToF, v, t.f32_)?;
+         lanes.push(fb.binary(BinOp::FMul, v, grid)?);
+     }
+-    lanes.push(t.f(fb, 1.0)?);
+-    fb.composite_construct(t.vec4, &lanes)
++    let one_f = t.f(fb, 1.0)?;
++    lanes.push(one_f);
++    let converted = fb.composite_construct(t.vec4, &lanes)?;
++    // Code-reading formats (`RGB8_420_2P`, `RGB10_420_2P`): red Cr, green Y, blue Cb, each
++    // `code / (2^b - 1)` via exact integer ratio (`ratio_to_f32` / `ratio_to_half`), alpha 1.
++    // Avoids Vulkan's 2.5-ULP `OpFDiv` on `float` results and avoids `OpQuantizeToF16` /
++    // `NativeHalfQuantize` on `half` results; converted texels on `k / 2048` are already exact.
++    let uvec3 = fb.module().ty(SType::Vector {
++        elem: t.u32_,
++        len: 3,
++    })?;
++    let raw_rgb = fb.composite_construct(uvec3, &[chroma_codes[1], luma, chroma_codes[0]])?;
++    let max_rgb = fb.composite_construct(uvec3, &[p.max[0]; 3])?;
++    let u3 = crate::lower::arith::Form {
++        held: crate::lower::arith::Held::Int {
++            bits: 32,
++            container: 32,
++        },
++        lanes: 3,
++    };
++    let codes_rgb = match half {
++        false => crate::lower::arith::texel_round::ratio_to_f32(fb, u3, raw_rgb, max_rgb)?,
++        true => crate::lower::arith::texel_round::ratio_to_half(fb, u3, raw_rgb, max_rgb)?,
++    };
++    let codes_v = fb.composite_construct(t.vec4, &[codes_rgb, one_f])?;
++    let b_ty = fb.module().ty(SType::Bool)?;
++    let bvec4 = fb.module().ty(SType::Vector {
++        elem: b_ty,
++        len: 4,
++    })?;
++    let codes4 = fb.composite_construct(bvec4, &[p.codes; 4])?;
++    fb.select(codes4, codes_v, converted)
+ }
+ 
+ /// The class bits a sample's exact routine and border texels read: the converted 4:2:0 formats'
+@@ -483,17 +571,25 @@ pub(crate) fn class() -> u32 {
+ }
+ 
+ /// Runtime sampler word `word` with each plane axis's mode as a 4:2:0 texture samples it:
+-/// mirror-clamp-to-edge (1), repeat (2) and mirrored repeat (3) as clamp-to-edge (0).
+-fn mapped_word(fb: &mut FunctionBuilder<'_>, t: &T, word: SValue) -> BResult<SValue> {
++/// mirror-clamp-to-edge (1), repeat (2) and mirrored repeat (3) as clamp-to-edge (0); and for
++/// code-reading formats (`codes`), clamp-to-zero (4) and clamp-to-border-color (5) as
++/// clamp-to-edge (0) too.
++fn mapped_word(
++    fb: &mut FunctionBuilder<'_>,
++    t: &T,
++    word: SValue,
++    codes: SValue,
++) -> BResult<SValue> {
+     use crate::metal::sampler::SamplerWord;
+     let mut w = word;
+-    let (one, three, seven) = (t.u(fb, 1)?, t.u(fb, 3)?, t.u(fb, 7)?);
++    let (one, three, five, seven) = (t.u(fb, 1)?, t.u(fb, 3)?, t.u(fb, 5)?, t.u(fb, 7)?);
++    let top = fb.select(codes, five, three)?;
+     for shift in SamplerWord::ADDRESS_SHIFT.into_iter().take(2) {
+         let s = t.u(fb, shift)?;
+         let mode = fb.binary(BinOp::ShiftRightLogical, w, s)?;
+         let mode = fb.binary(BinOp::BitwiseAnd, mode, seven)?;
+         let above = fb.binary(BinOp::UGreaterThanEqual, mode, one)?;
+-        let within = fb.binary(BinOp::ULessThanEqual, mode, three)?;
++        let within = fb.binary(BinOp::ULessThanEqual, mode, top)?;
+         let wraps = fb.binary(BinOp::LogicalAnd, above, within)?;
+         let keep = t.u(fb, !(7 << shift))?;
+         let edge = fb.binary(BinOp::BitwiseAnd, w, keep)?;
+@@ -618,6 +714,59 @@ fn bvec2(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
+     fb.module().ty(SType::Vector { elem: b, len: 2 })
+ }
+ 
++/// The texel of direct in-place read `r` in the open block, with its status word 0: Metal's texel
++/// at `r.coord` inside the texture at level 0, and `(0, 0, 0, 1)` outside bounds or at any later
++/// mip level (matching `alpha_reads_one` without fetching past the planes' texel buffer).
++pub(crate) fn emit_read(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    r: &Read,
++) -> BResult<SValue> {
++    let (decl, img) = crate::lower::texture::slot_image(cx, fb, r.texture)?;
++    if decl.planes_sampler.is_some() {
++        return Err(cx.fail("an in-place read under the device's sampler"));
++    }
++    let Some(slot) = cx
++        .plan
++        .families
++        .texture
++        .slots
++        .get(&r.texture)
++        .map(|p| p.slot)
++    else {
++        return Err(cx.fail(format!("texture slot {} is not planned", r.texture)));
++    };
++    let (planes, size) = prepare(cx, fb, slot)?;
++    let t = T::new(fb)?;
++    let coord = cx.operand(fb, r.coord)?;
++    let lt = fb.binary(BinOp::ULessThan, coord, size)?;
++    let mut inside = fb.unary(UnOp::All, lt)?;
++    if let Some(level) = r.level {
++        let level = cx.operand(fb, level)?;
++        let zero = t.u(fb, 0)?;
++        let first = fb.binary(BinOp::IEqual, level, zero)?;
++        inside = fb.binary(BinOp::LogicalAnd, inside, first)?;
++    }
++    let half = r.half;
++    let in_bounds: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, _cx| {
++        let x = texel(fb, &planes, img, coord, half)?;
++        Ok(ArmEnd::FallThrough(vec![x]))
++    });
++    let out_of_bounds: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, _cx| {
++        let t = T::new(fb)?;
++        let zero = t.f(fb, 0.0)?;
++        let one = t.f(fb, 1.0)?;
++        let x = fb.composite_construct(t.vec4, &[zero, zero, zero, one])?;
++        Ok(ArmEnd::FallThrough(vec![x]))
++    });
++    let Merged(merged) = fb.if_(cx, inside, in_bounds, Some(out_of_bounds))?;
++    let x = match merged[..] {
++        [x] => x,
++        _ => return Err(cx.fail("an in-place read's branch without its texel")),
++    };
++    crate::lower::texture::with_word(cx, fb, &r.result, x, None)
++}
++
+ /// The texel of in-place sample `s` in the open block, with its status word 0 (module docs).
+ pub(crate) fn emit(
+     cx: &mut EmitCx<'_>,
+@@ -654,10 +803,15 @@ pub(crate) fn emit(
+         // border on either plane axis, else Metal's.
+         (true, State::Slot { sampler }) => {
+             let t = T::new(fb)?;
++            let w = words(cx, fb, slot)?;
++            let (eleven, one) = (t.u(fb, 11)?, t.u(fb, 1)?);
++            let codes = fb.binary(BinOp::ShiftRightLogical, w.conversion, eleven)?;
++            let codes = fb.binary(BinOp::BitwiseAnd, codes, one)?;
++            let codes = fb.binary(BinOp::IEqual, codes, one)?;
+             let word = super::emit::sampler_word(cx, fb, Pixel::Spec(*sampler))?;
+             let tys = Tys::new(fb)?;
+             let linear = super::extended::word_linear(fb, &tys, word)?;
+-            let edges = edges(fb, &t, word)?;
++            let edges = edges(fb, &t, word, codes)?;
+             let takes = fb.binary(BinOp::LogicalAnd, linear, edges)?;
+             let pixel = word_pixel(fb, &t, word)?;
+             let model_arm: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
+@@ -711,7 +865,17 @@ fn exact(
+         },
+         false => None,
+     };
+-    let flags = tt.u(fb, class())?;
++    let conv_flags = tt.u(fb, class())?;
++    let codes8_flags = tt.u(
++        fb,
++        crate::metal::texel_format::texel_format(PixelFormat::RGB84202P).0,
++    )?;
++    let codes10_flags = tt.u(
++        fb,
++        crate::metal::texel_format::texel_format(PixelFormat::RGB104202P).0,
++    )?;
++    let codes_flags = fb.select(planes.ten, codes10_flags, codes8_flags)?;
++    let flags = fb.select(planes.codes, codes_flags, conv_flags)?;
+     let tex = Texture {
+         img,
+         image: CombinedImage {
+@@ -734,30 +898,109 @@ fn exact(
+         half: s.half,
+     };
+     if let Some(component) = s.gather {
+-        let addressing = match &s.state {
++        return match &s.state {
+             State::Constant {
+                 address,
+                 border,
+                 pixel,
+                 ..
+-            } => Addressing::Modes {
++            } if address.iter().any(|m| matches!(m, super::bicubic::TapAddress::Border)) => {
++                let edge_address: Vec<_> = address
++                    .iter()
++                    .map(|&m| match m {
++                        super::bicubic::TapAddress::Border => super::bicubic::TapAddress::Edge,
++                        other => other,
++                    })
++                    .collect();
++                let (t, tex, at, border, pixel) = (&t, &tex, &at, *border, *pixel);
++                let codes_arm: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
++                    let a = Addressing::Modes {
++                        address: &edge_address,
++                        border,
++                        pixel,
++                    };
++                    let x = super::extended::gathered(cx, fb, t, at, tex, a, component)?;
++                    Ok(ArmEnd::FallThrough(vec![x]))
++                });
++                let conv_arm: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
++                    let a = Addressing::Modes {
++                        address,
++                        border,
++                        pixel,
++                    };
++                    let x = super::extended::gathered(cx, fb, t, at, tex, a, component)?;
++                    Ok(ArmEnd::FallThrough(vec![x]))
++                });
++                let Merged(merged) = fb.if_(cx, planes.codes, codes_arm, Some(conv_arm))?;
++                match merged[..] {
++                    [x] => Ok(x),
++                    _ => Err(cx.fail("an in-place gather's border branch without its texel")),
++                }
++            }
++            State::Constant {
+                 address,
+-                border: *border,
+-                pixel: *pixel,
+-            },
++                border,
++                pixel,
++                ..
++            } => super::extended::gathered(
++                cx,
++                fb,
++                &t,
++                &at,
++                &tex,
++                Addressing::Modes {
++                    address,
++                    border: *border,
++                    pixel: *pixel,
++                },
++                component,
++            ),
+             State::Slot { sampler } => {
+                 let word = super::emit::sampler_word(cx, fb, Pixel::Spec(*sampler))?;
+-                let word = mapped_word(fb, &tt, word)?;
+-                Addressing::Word { word, axes: 2 }
++                let word = mapped_word(fb, &tt, word, planes.codes)?;
++                let addressing = Addressing::Word { word, axes: 2 };
++                super::extended::gathered(cx, fb, &t, &at, &tex, addressing, component)
+             }
+         };
+-        return super::extended::gathered(cx, fb, &t, &at, &tex, addressing, component);
+     }
+     let x = match &s.state {
++        State::Constant {
++            linear,
++            address,
++            border,
++            pixel,
++        } if address.iter().any(|m| matches!(m, super::bicubic::TapAddress::Border)) => {
++            let codes_state = State::Constant {
++                linear: *linear,
++                address: address
++                    .iter()
++                    .map(|&m| match m {
++                        super::bicubic::TapAddress::Border => super::bicubic::TapAddress::Edge,
++                        other => other,
++                    })
++                    .collect(),
++                border: *border,
++                pixel: *pixel,
++            };
++            let (t, tex, at, orig) = (&t, &tex, &at, &s.state);
++            let codes_arm: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
++                let x = super::extended::filters(cx, fb, t, at, tex, &codes_state)?;
++                Ok(ArmEnd::FallThrough(vec![x]))
++            });
++            let conv_arm: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
++                let x = super::extended::filters(cx, fb, t, at, tex, orig)?;
++                Ok(ArmEnd::FallThrough(vec![x]))
++            });
++            let Merged(merged) = fb.if_(cx, planes.codes, codes_arm, Some(conv_arm))?;
++            match merged[..] {
++                [x] => x,
++                _ => return Err(cx.fail("an in-place sample's border branch without its texel")),
++            }
++        }
+         State::Constant { .. } => super::extended::filters(cx, fb, &t, &at, &tex, &s.state)?,
+         State::Slot { sampler } => {
+             let word = super::emit::sampler_word(cx, fb, Pixel::Spec(*sampler))?;
+-            let word = mapped_word(fb, &tt, word)?;
++            let word = mapped_word(fb, &tt, word, planes.codes)?;
+             let addressing = Addressing::Word { word, axes: 2 };
+             let linear = super::extended::word_linear(fb, &t, word)?;
+             let (t, tex, at) = (&t, &tex, &at);
+@@ -780,8 +1023,9 @@ fn exact(
+ }
+ 
+ /// Whether runtime sampler word `word` addresses neither plane axis by a border (a `bool`):
+-/// clamp-to-zero (4) and clamp-to-border (5) are the modes from 4 on.
+-fn edges(fb: &mut FunctionBuilder<'_>, t: &T, word: SValue) -> BResult<SValue> {
++/// clamp-to-zero (4) and clamp-to-border (5) are the modes from 4 on, and code-reading formats
++/// (`codes`) map both to clamp-to-edge so they never address a border.
++fn edges(fb: &mut FunctionBuilder<'_>, t: &T, word: SValue, codes: SValue) -> BResult<SValue> {
+     use crate::metal::sampler::SamplerWord;
+     let (four, seven) = (t.u(fb, 4)?, t.u(fb, 7)?);
+     let [s, t_, _] = SamplerWord::ADDRESS_SHIFT;
+@@ -792,7 +1036,8 @@ fn edges(fb: &mut FunctionBuilder<'_>, t: &T, word: SValue) -> BResult<SValue> {
+         fb.binary(BinOp::ULessThan, mode, four)
+     };
+     let (s, t_) = (edge(s)?, edge(t_)?);
+-    fb.binary(BinOp::LogicalAnd, s, t_)
++    let plain = fb.binary(BinOp::LogicalAnd, s, t_)?;
++    fb.binary(BinOp::LogicalOr, codes, plain)
+ }
+ 
+ /// Whether runtime sampler word `word` reads pixel coordinates (a `bool`).
+@@ -998,6 +1243,8 @@ impl Conversion {
+         let ten = fb.binary(BinOp::IEqual, bits, ten)?;
+         let full = field_at(fb, 8, 1)?;
+         let full = fb.binary(BinOp::IEqual, full, one)?;
++        let codes = field_at(fb, 11, 1)?;
++        let codes = fb.binary(BinOp::IEqual, codes, one)?;
+         let matrix = field_at(fb, 9, 3)?;
+         let bt709 = fb.binary(BinOp::IEqual, matrix, one)?;
+         let two = t.u(fb, 2)?;
+@@ -1065,13 +1312,28 @@ impl Conversion {
+             offset.push(d);
+         }
+         let lumas = fb.composite_construct(vec3, &[luma, luma, luma])?;
++        let kb_v = fb.composite_construct(vec3, &kb)?;
++        let kr_v = fb.composite_construct(vec3, &kr)?;
++        let offset_v = fb.composite_construct(vec3, &offset)?;
++        // Code-reading formats (`RGB8_420_2P`, `RGB10_420_2P`): `scale * full_luma` equals
++        // `1 / (2^b - 1)` exactly, so `(Cr, Y, Cb)` map straight to `(R, G, B)` with zero offset.
++        let b_ty = fb.module().ty(SType::Bool)?;
++        let bvec3 = fb.module().ty(SType::Vector {
++            elem: b_ty,
++            len: 3,
++        })?;
++        let codes3 = fb.composite_construct(bvec3, &[codes; 3])?;
++        let codes_luma = fb.composite_construct(vec3, &[zero_f, full_luma, zero_f])?;
++        let codes_kb = fb.composite_construct(vec3, &[zero_f, zero_f, full_luma])?;
++        let codes_kr = fb.composite_construct(vec3, &[full_luma, zero_f, zero_f])?;
++        let codes_off = fb.composite_construct(vec3, &[zero_f, zero_f, zero_f])?;
+         Ok(Conversion {
+             code_shift,
+             scale,
+-            luma: lumas,
+-            kb: fb.composite_construct(vec3, &kb)?,
+-            kr: fb.composite_construct(vec3, &kr)?,
+-            offset: fb.composite_construct(vec3, &offset)?,
++            luma: fb.select(codes3, codes_luma, lumas)?,
++            kb: fb.select(codes3, codes_kb, kb_v)?,
++            kr: fb.select(codes3, codes_kr, kr_v)?,
++            offset: fb.select(codes3, codes_off, offset_v)?,
+         })
+     }
+ }
+diff --git a/crates/metal2vulkan/src/lower/sampler/select.rs b/crates/metal2vulkan/src/lower/sampler/select.rs
+index ea95c99..731d95d 100644
+--- a/crates/metal2vulkan/src/lower/sampler/select.rs
++++ b/crates/metal2vulkan/src/lower/sampler/select.rs
+@@ -1363,37 +1363,57 @@ fn select_in_place(
+ 
+ /// The note of the model's sample `s` (`super::in_place`'s **The model**): the codes' blend, not
+ /// Metal's exact filter of the format, `PrecisionNote::HalfSampleFilter` for a `half` result and
+-/// `FloatSampleFilter` for a `float` one, under the clause that the slot binds a converted 4:2:0
+-/// format (`SpecKey::BoundTexelFormat`, which the runtime reads at each draw or dispatch and
+-/// announces as `ycbcr-filter-not-exact`), and through a runtime sampler slot that the word bound
+-/// there filters linearly and addresses no border on either plane axis
+-/// (`SpecKey::BoundSamplerWord`), where the sample takes the model.
++/// `FloatSampleFilter` for a `float` one, under the clauses that the slot binds a converted 4:2:0
++/// format (`YCbCr2048`) or a code-reading 4:2:0 format (`RGB8_420_2P` unpacked `UNORM | EXACT`, or
++/// `RGB10_420_2P` `Rgb10A2`), via `SpecKey::BoundTexelFormat` (which the runtime announces as
++/// `ycbcr-filter-not-exact`), and through a runtime sampler slot that the word bound there filters
++/// linearly (and, for converted formats, addresses no border on either plane axis; code-reading
++/// formats map border modes to clamp-to-edge so every linear sample takes the model).
+ fn model_note(
+     cx: &mut SelectCx<'_>,
+     s: &super::in_place::Sample,
+     m: &mut Meter,
+ ) -> Result<(), Error> {
++    use crate::metal::bicubic::BicubicTexels;
+     use crate::metal::texel_format::{PackedTexels, TexelFormat};
+     let note = match s.half {
+         true => PrecisionNote::HalfSampleFilter,
+         false => PrecisionNote::FloatSampleFilter,
+     };
+-    let format = NoteTest::equal(
+-        NoteOn::Bound(s.texture),
+-        TexelFormat::PACKED_MASK,
+-        PackedTexels::YCbCr2048.class().0,
+-    );
+-    let mut clause = crate::lower::select::NoteClause::from([format]);
+-    if let super::extended::State::Slot { sampler: n } = s.state {
+-        let on = NoteOn::BoundSampler(n);
+-        let filter = SamplerWord::MIN_LINEAR | SamplerWord::MAG_LINEAR;
+-        clause.insert(NoteTest::equal(on, filter, SamplerWord::LINEAR));
+-        // A mode from 4 on (clamp-to-zero, clamp-to-border) addresses a border.
+-        for shift in SamplerWord::ADDRESS_SHIFT.into_iter().take(2) {
+-            clause.insert(NoteTest::equal(on, 4 << shift, 0));
++    let clause_for = |mask: u32, bits: u32, check_border: bool| {
++        let format = NoteTest::equal(NoteOn::Bound(s.texture), mask, bits);
++        let mut clause = crate::lower::select::NoteClause::from([format]);
++        if let super::extended::State::Slot { sampler: n } = s.state {
++            let on = NoteOn::BoundSampler(n);
++            let filter = SamplerWord::MIN_LINEAR | SamplerWord::MAG_LINEAR;
++            clause.insert(NoteTest::equal(on, filter, SamplerWord::LINEAR));
++            if check_border {
++                // A mode from 4 on (clamp-to-zero, clamp-to-border) addresses a border.
++                for shift in SamplerWord::ADDRESS_SHIFT.into_iter().take(2) {
++                    clause.insert(NoteTest::equal(on, 4 << shift, 0));
++                }
++            }
+         }
+-    }
+-    cx.note_when(note, vec![clause], m)
++        clause
++    };
++    let clauses = vec![
++        clause_for(
++            TexelFormat::PACKED_MASK,
++            PackedTexels::YCbCr2048.class().0,
++            true,
++        ),
++        clause_for(
++            TexelFormat::PACKED_MASK | BicubicTexels::UNORM | BicubicTexels::EXACT,
++            BicubicTexels::UNORM | BicubicTexels::EXACT,
++            false,
++        ),
++        clause_for(
++            TexelFormat::PACKED_MASK,
++            PackedTexels::Rgb10A2.class().0,
++            false,
++        ),
++    ];
++    cx.note_when(note, clauses, m)
+ }
+ 
+ /// Whether the device's own sampler Y′CbCr conversion of a planes image takes in-place sample `s`
+diff --git a/crates/metal2vulkan/src/lower/texture/emit.rs b/crates/metal2vulkan/src/lower/texture/emit.rs
+index c7d416d..23d3b02 100644
+--- a/crates/metal2vulkan/src/lower/texture/emit.rs
++++ b/crates/metal2vulkan/src/lower/texture/emit.rs
+@@ -84,6 +84,7 @@ fn value(
+         }
+         TextureStrategy::ExtendedSample(e) => crate::lower::sampler::extended::emit(cx, fb, e)?,
+         TextureStrategy::InPlaceSample(e) => crate::lower::sampler::in_place::emit(cx, fb, e)?,
++        TextureStrategy::InPlaceRead(r) => crate::lower::sampler::in_place::emit_read(cx, fb, r)?,
+         TextureStrategy::AbsentArgument(a) => {
+             if a.marks {
+                 crate::lower::access::absent::mark(cx, fb)?;
+diff --git a/crates/metal2vulkan/src/lower/texture/mod.rs b/crates/metal2vulkan/src/lower/texture/mod.rs
+index 8d0bd7a..b1efc35 100644
+--- a/crates/metal2vulkan/src/lower/texture/mod.rs
++++ b/crates/metal2vulkan/src/lower/texture/mod.rs
+@@ -678,6 +678,9 @@ pub enum TextureStrategy {
+     /// A sample of a two-plane YCbCr texture slot whose variant reads its planes in place,
+     /// computed from their codes (`sampler::in_place`).
+     InPlaceSample(Box<crate::lower::sampler::in_place::Sample>),
++    /// A direct texel read (`read()`) of a two-plane YCbCr texture slot whose variant reads its
++    /// planes in place (`sampler::in_place::Read`).
++    InPlaceRead(Box<crate::lower::sampler::in_place::Read>),
+     /// An operation on the absent handle: a texture or sampler a function constant removed
+     /// (`memory::handles::Candidate::Absent`).
+     AbsentArgument(AbsentArgument),
+@@ -924,6 +927,7 @@ impl TextureStrategy {
+             TextureStrategy::ImageblockSlice(_) => "texture.imageblock_slice",
+             TextureStrategy::ExtendedSample(e) => e.name(),
+             TextureStrategy::InPlaceSample(e) => e.name(),
++            TextureStrategy::InPlaceRead(r) => r.name(),
+             TextureStrategy::AbsentArgument(_) => AbsentArgument::NAME,
+         })
+     }
+@@ -986,6 +990,7 @@ impl TextureStrategy {
+             TextureStrategy::ImageblockSlice(s) => s.words(),
+             TextureStrategy::ExtendedSample(e) => e.words(),
+             TextureStrategy::InPlaceSample(e) => e.words(),
++            TextureStrategy::InPlaceRead(r) => r.words(),
+             // `access::absent::AbsentRead`'s status write, and the zero, a constant.
+             TextureStrategy::AbsentArgument(a) => {
+                 if a.marks {
+@@ -3102,11 +3107,12 @@ fn select_image(
+     m: &mut Meter,
+ ) -> Result<TextureStrategy, Error> {
+     let shape = t.image;
+-    // The in-place form reads a slot's width, height and level count, and nothing else here.
++    // The in-place form answers direct reads (`select_in_place_read`) and queries of width,
++    // height and level count; every other non-sampling op keeps the slot on its converted image.
+     if let ImageRef::Slot(index) = image {
+         if !matches!(
+             t.op,
+-            TexOp::Query(Query::Width | Query::Height | Query::NumMipLevels)
++            TexOp::Read | TexOp::Query(Query::Width | Query::Height | Query::NumMipLevels)
+         ) {
+             not_in_place(cx, index);
+         }
+@@ -3255,6 +3261,81 @@ fn storage_level(
+     Ok(Some(level))
+ }
+ 
++/// Observe a `TexOp::Read` of texture slot `image` for its in-place YCbCr form, and under
++/// `LoweringInputs::ycbcr_in_place` select [`sampler::in_place::Read`]. A read that the form does
++/// not answer (storage, multisampled, arrayed, depth, non-4-lane float/half, sampler-addressed,
++/// or residency-observed) marks the slot `not_in_place`; every in-place read also marks
++/// `device_blocked` because a Vulkan `PlanesImage` only samples.
++fn select_in_place_read(
++    cx: &mut SelectCx<'_>,
++    (at, inst): (InstId, &Inst),
++    ops: &Operands<'_>,
++    (image, shape, texel): (ImageRef, ImageShape, TexelForm),
++) -> Result<Option<crate::lower::sampler::in_place::Read>, Error> {
++    let ImageRef::Slot(index) = image else {
++        return Ok(None);
++    };
++    if cx
++        .families
++        .texture
++        .slots
++        .get(&index)
++        .is_none_or(|s| s.in_place.blocked)
++    {
++        return Ok(None);
++    }
++    let (storage, write_only) = image_access(cx, image)?;
++    let half = match texel.conv {
++        TexelConv::F16 if texel.lanes == 4 => true,
++        TexelConv::F32 if texel.lanes == 4 => false,
++        _ => {
++            not_in_place(cx, index);
++            return Ok(None);
++        }
++    };
++    let eligible = !storage
++        && !write_only
++        && shape.dim == ImageDim::D2
++        && !shape.array
++        && !shape.ms
++        && !shape.depth
++        && ops
++            .get(TexRole::DepthWord)
++            .is_none_or(|w| const_int(cx, w) == Some(1))
++        && ops.get(TexRole::SampleIndex).is_none()
++        && !observes_status(cx, at)
++        && ops
++            .get(TexRole::Sampler)
++            .is_none_or(|s| read_sampler(cx, s))
++        && ops.get(TexRole::Offset).is_none_or(|o| is_zero(cx, o));
++    if !eligible {
++        not_in_place(cx, index);
++        return Ok(None);
++    }
++    if let Some(s) = cx.families.texture.slots.get_mut(&index) {
++        s.in_place.device_blocked = true;
++    }
++    if !ycbcr_in_place(cx, index)? {
++        return Ok(None);
++    }
++    let coord = ops
++        .get(TexRole::Coord)
++        .ok_or_else(|| cx.invariant("a texture access without a coordinate"))?;
++    let level = match ops.get(TexRole::Lod) {
++        None => None,
++        Some(v) if const_int(cx, v) == Some(0) => None,
++        Some(v) => Some(id(cx, v)?),
++    };
++    mark(cx, image, |u| u.read = true);
++    Ok(Some(crate::lower::sampler::in_place::Read {
++        texture: index,
++        coord: id(cx, coord)?,
++        level,
++        half,
++        result: cx.lowered_repr(Value::Inst(at), inst.ty)?,
++    }))
++}
++
+ fn select_read(
+     cx: &mut SelectCx<'_>,
+     (at, inst): (InstId, &Inst),
+@@ -3263,6 +3344,9 @@ fn select_read(
+     class: Option<TexelClass>,
+     m: &mut Meter,
+ ) -> Result<TextureStrategy, Error> {
++    if let Some(r) = select_in_place_read(cx, (at, inst), ops, (image, shape, texel))? {
++        return Ok(TextureStrategy::InPlaceRead(Box::new(r)));
++    }
+     let mut r = select_read_as(cx, (at, inst), ops, (image, shape, texel), None, m)?;
+     // A sampled color heap group's read of one sample reads a member of another numeric class in
+     // that class, its words handed back as declared, as Metal reads it (the probe's argument
+diff --git a/crates/metal2vulkan/src/tests/engine_ycbcr_in_place.rs b/crates/metal2vulkan/src/tests/engine_ycbcr_in_place.rs
+index 4c101a5..355699c 100644
+--- a/crates/metal2vulkan/src/tests/engine_ycbcr_in_place.rs
++++ b/crates/metal2vulkan/src/tests/engine_ycbcr_in_place.rs
+@@ -974,17 +974,25 @@ fn in_place_linear_samples_are_the_model_s() {
+                     .filter(|s| s.note == note)
+                     .flat_map(|s| &s.when)
+                     .collect();
+-                let words = match through {
++                let conv_words = match through {
+                     Through::Constexpr(_) => 0,
+                     Through::Runtime(_) => 3,
+                 };
++                let codes_words = match through {
++                    Through::Constexpr(_) => 0,
++                    Through::Runtime(_) => 1,
++                };
++                let mut lens: Vec<usize> = noted.iter().map(|c| c.all.len()).collect();
++                lens.sort_unstable();
++                let mut want_lens = vec![1 + conv_words, 1 + codes_words, 1 + codes_words];
++                want_lens.sort_unstable();
+                 assert!(
+-                    noted.len() == 1
+-                        && noted[0].all.len() == 1 + words
+-                        && noted[0]
+-                            .all
+-                            .iter()
+-                            .any(|t| t.key == SpecKey::BoundTexelFormat(TEXTURE)),
++                    lens == want_lens
++                        && noted.iter().all(|c| {
++                            c.all
++                                .iter()
++                                .any(|t| t.key == SpecKey::BoundTexelFormat(TEXTURE))
++                        }),
+                     "{what}: {:?}",
+                     a.specialized
+                 );
+@@ -1647,3 +1655,892 @@ fn a_runtime_sampler_s_filter_note_holds_only_where_the_bound_word_filters() {
+         }
+     }
+ }
++
++/// IEEE 754 round-to-nearest-even `f32` to binary16 bits (for finite values in `[0, 1]`).
++fn f32_to_half_even(x: f32) -> u16 {
++    let bits = x.to_bits();
++    let sign = ((bits >> 16) & 0x8000) as u16;
++    let exp = ((bits >> 23) & 0xff) as i32;
++    let frac = bits & 0x7f_ffff;
++    if exp == 0 {
++        return sign;
++    }
++    let e = exp - 127 + 15;
++    if e <= 0 {
++        let shift = (14 - e) as u32;
++        if shift > 24 {
++            return sign;
++        }
++        let m = 0x80_0000 | frac;
++        let q = m >> shift;
++        let rem = m & ((1 << shift) - 1);
++        let half = 1 << (shift - 1);
++        let up = rem > half || (rem == half && (q & 1) != 0);
++        return sign | (q + u32::from(up)) as u16;
++    }
++    let q = frac >> 13;
++    let rem = frac & 0x1fff;
++    let up = rem > 0x1000 || (rem == 0x1000 && (q & 1) != 0);
++    let rounded = ((e as u32) << 10) + q + u32::from(up);
++    sign | rounded as u16
++}
++
++/// Code-reading two-plane 4:2:0 formats (`RGB8_420_2P`, `RGB10_420_2P`) sample in place:
++/// - Under `YCbCrInPlacePolicy::Exact`: nearest, linear (Metal's 12-bit grid sum: `D = 4080` /
++///   `s = 4` for 8-bit and `D = 4092` / `s = 4` for 10-bit), and gather (components 0..=3) through
++///   both constexpr and runtime samplers (including `ClampToZero` and `ClampToBorderColor`, which
++///   code-reading formats map to `ClampToEdge` while converted formats still read the border).
++/// - Under `YCbCrInPlacePolicy::Model`: linear constexpr and runtime samplers (including
++///   `ClampToZero` and `ClampToBorderColor`) take the model and emit the filter `PrecisionNote`
++///   matching `RGB8_420_2P` and `RGB10_420_2P` (not `TexelFormat::OTHER`).
++/// - Under `QuantizeForm::Device` (`swiftshader`): `Exact` `half` samples/gathers emit no
++///   `PrecisionNote::NativeHalfQuantize`.
++#[test]
++fn in_place_codes_samples_are_metals() {
++    use crate::metal::texel_format::{texel_format, TexelFormat};
++    use crate::pipeline::artifact::{PrecisionNote, SpecClause};
++
++    let mut rng = Lcg(0xc0_de_5a_12);
++    let conv_plane = Planes::random(
++        PixelFormat::YCBCR84202P,
++        (YCbCrRange::Video, YCbCrMatrix::Bt709),
++        &mut rng,
++    );
++    let planes = [
++        Planes::random(
++            PixelFormat::RGB84202P,
++            (YCbCrRange::Video, YCbCrMatrix::Bt709),
++            &mut rng,
++        ),
++        Planes::random(
++            PixelFormat::RGB104202P,
++            (YCbCrRange::Full, YCbCrMatrix::Bt2020),
++            &mut rng,
++        ),
++    ];
++    let mut positions = Vec::new();
++    for _ in 0..48 {
++        let qx = (rng.next() % (u64::from(W) * 256 + 1024)) as i64 - 512;
++        let qy = (rng.next() % (u64::from(H) * 256 + 1024)) as i64 - 512;
++        positions.push((qx, qy));
++    }
++    // Explicit out-of-bounds positions to verify ClampToZero / ClampToBorderColor -> ClampToEdge.
++    positions.extend_from_slice(&[(-512, -512), (i64::from(W) * 256 + 512, 128), (128, i64::from(H) * 256 + 512)]);
++    let coords: Vec<u8> = positions
++        .iter()
++        .flat_map(|&(qx, qy)| {
++            let x = (qx + 128) as f32 / (256.0 * W as f32);
++            let y = (qy + 128) as f32 / (256.0 * H as f32);
++            [x, y].into_iter().flat_map(f32::to_le_bytes)
++        })
++        .collect();
++    let codes_linear = |pl: &Planes, (qx, qy): (i64, i64), half: bool| -> [u32; 4] {
++        let edge = |i: i64, n: u32| i.clamp(0, i64::from(n) - 1);
++        let (i, j) = (qx >> 8, qy >> 8);
++        let (i0, i1) = (edge(i, W), edge(i + 1, W));
++        let (j0, j1) = (edge(j, H), edge(j + 1, H));
++        let a = if i0 == i1 { 0 } else { qx & 255 };
++        let b = if j0 == j1 { 0 } else { qy & 255 };
++        let w = [(256 - a) * (256 - b), a * (256 - b), (256 - a) * b, a * b];
++        let taps = [
++            pl.texel(i0, j0),
++            pl.texel(i1, j0),
++            pl.texel(i0, j1),
++            pl.texel(i1, j1),
++        ];
++        let (per, grid): (i64, f32) = match pl.planes.codes.bits {
++            8 => (16, 4080.0),
++            10 => (4, 4092.0),
++            b => panic!("unexpected code bits {b}"),
++        };
++        let mut out = [0.0f32; 4];
++        for c in 0..3 {
++            let t: i64 = taps.iter().zip(w).map(|(k, wt)| ((k[c] * per) * wt) >> 4).sum();
++            let step = (t + 2048) >> 12;
++            out[c] = step as f32 / grid;
++        }
++        out[3] = 1.0;
++        out.map(|v| match half {
++            true => u32::from(f32_to_half_even(v)),
++            false => v.to_bits(),
++        })
++    };
++    let codes_gather = |pl: &Planes, (qx, qy): (i64, i64), component: usize, half: bool| -> [u32; 4] {
++        let edge = |i: i64, n: u32| i.clamp(0, i64::from(n) - 1);
++        let (i, j) = (qx >> 8, qy >> 8);
++        let (i0, i1) = (edge(i, W), edge(i + 1, W));
++        let (j0, j1) = (edge(j, H), edge(j + 1, H));
++        let max = ((1u32 << pl.planes.codes.bits) - 1) as f32;
++        let taps = [(i0, j1), (i1, j1), (i1, j0), (i0, j0)];
++        taps.map(|(x, y)| {
++            let v = if component == 3 {
++                1.0f32
++            } else {
++                pl.texel(x, y)[component] as f32 / max
++            };
++            match half {
++                true => u32::from(f32_to_half_even(v)),
++                false => v.to_bits(),
++            }
++        })
++    };
++
++    // 1. Exact nearest (constexpr & runtime, including ClampToZero and ClampToBorderColor).
++    let nearest_cases = [
++        ("codes nearest constexpr edge", Through::Constexpr(sampler_words(0, 0, 1, false, 0)), false),
++        ("codes nearest constexpr zero", Through::Constexpr(sampler_words(0, 0, 0, false, 0)), true),
++        ("codes nearest constexpr border", Through::Constexpr(sampler_words(0, 0, 0, false, 2)), true),
++        ("codes nearest runtime edge", Through::Runtime(word(false, SamplerAddressMode::ClampToEdge)), false),
++        ("codes nearest runtime zero", Through::Runtime(word(false, SamplerAddressMode::ClampToZero)), true),
++        ("codes nearest runtime border", Through::Runtime(word(false, SamplerAddressMode::ClampToBorderColor)), true),
++    ];
++    for (name, through, is_border) in nearest_cases {
++        for half in [false, true] {
++            let sampler = match through {
++                Through::Constexpr(w) => Some(w),
++                Through::Runtime(_) => None,
++            };
++            let Some(bc) = assemble(name, &kernel_of(sampler, Form::Plain { offset: (0, 0) }, !half)) else {
++                return;
++            };
++            let p = exact("lavapipe");
++            let a = compile_with(&bc, "k", &p, &inputs(true))
++                .unwrap_or_else(|e| panic!("{name} half={half}: {e}"));
++            link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{name} half={half}: {e}"));
++            let (plan, m) = typed_module_with(&bc, "k", &p, &inputs(true))
++                .unwrap_or_else(|e| panic!("{name} half={half}: {e}"));
++            let slot = texel_buffer(&m);
++            let n = positions.len();
++            let size = if half { 8 } else { 16 };
++            let w = match through {
++                Through::Runtime(w) => Some(w),
++                Through::Constexpr(_) => None,
++            };
++            for pl in &planes {
++                let init = [coords.clone(), vec![0xab; size * n]];
++                let res = with_word(resources(&plan, &init, &pl.words), &a, w);
++                let got = run(&m, &res, &pl.image(slot), n as u32, half);
++                let max = ((1u32 << pl.planes.codes.bits) - 1) as f32;
++                for (q, g) in positions.iter().zip(got) {
++                    let want_codes = metal(pl, false, *q, (0, 0));
++                    let want = [
++                        want_codes[0] as f32 / max,
++                        want_codes[1] as f32 / max,
++                        want_codes[2] as f32 / max,
++                        1.0f32,
++                    ]
++                    .map(|v| match half {
++                        true => u32::from(f32_to_half_even(v)),
++                        false => v.to_bits(),
++                    });
++                    assert_eq!(g, want, "{name} half={half} {}-bit q {q:?}: {g:x?}", pl.planes.codes.bits);
++                }
++            }
++            // Verify converted format with constexpr opaque-white border still reads border color (1,1,1,1).
++            if is_border && matches!(through, Through::Constexpr(cw) if (cw >> 56) == 2) {
++                let init = [coords.clone(), vec![0xab; size * n]];
++                let res = with_word(resources(&plan, &init, &conv_plane.words), &a, None);
++                let got = run(&m, &res, &conv_plane.image(slot), n as u32, half);
++                let one = match half {
++                    true => u32::from(f32_to_half_even(1.0)),
++                    false => 1.0f32.to_bits(),
++                };
++                assert_eq!(got[48], [one; 4], "{name} half={half}: converted border must stay opaque white");
++            }
++        }
++    }
++
++    // 2. Exact linear (constexpr & runtime, including ClampToZero and ClampToBorderColor).
++    let linear_cases = [
++        ("codes exact linear constexpr edge", Through::Constexpr(linear(1, false, 0))),
++        ("codes exact linear constexpr zero", Through::Constexpr(linear(0, false, 0))),
++        ("codes exact linear constexpr border", Through::Constexpr(linear(0, false, 2))),
++        ("codes exact linear runtime edge", Through::Runtime(word(true, SamplerAddressMode::ClampToEdge))),
++        ("codes exact linear runtime zero", Through::Runtime(word(true, SamplerAddressMode::ClampToZero))),
++        ("codes exact linear runtime border", Through::Runtime(word(true, SamplerAddressMode::ClampToBorderColor))),
++    ];
++    for (name, through) in linear_cases {
++        for half in [false, true] {
++            let sampler = match through {
++                Through::Constexpr(w) => Some(w),
++                Through::Runtime(_) => None,
++            };
++            let Some(bc) = assemble(name, &kernel_of(sampler, Form::Plain { offset: (0, 0) }, !half)) else {
++                return;
++            };
++            let p = exact("lavapipe");
++            let a = compile_with(&bc, "k", &p, &inputs(true))
++                .unwrap_or_else(|e| panic!("{name} half={half}: {e}"));
++            link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{name} half={half}: {e}"));
++            let (plan, m) = typed_module_with(&bc, "k", &p, &inputs(true))
++                .unwrap_or_else(|e| panic!("{name} half={half}: {e}"));
++            let slot = texel_buffer(&m);
++            let n = positions.len();
++            let size = if half { 8 } else { 16 };
++            let w = match through {
++                Through::Runtime(w) => Some(w),
++                Through::Constexpr(_) => None,
++            };
++            for pl in &planes {
++                let init = [coords.clone(), vec![0xab; size * n]];
++                let res = with_word(resources(&plan, &init, &pl.words), &a, w);
++                let got = run(&m, &res, &pl.image(slot), n as u32, half);
++                for (q, g) in positions.iter().zip(got) {
++                    let want = codes_linear(pl, *q, half);
++                    assert_eq!(g, want, "{name} half={half} {}-bit q {q:?}: {g:x?} vs {want:x?}", pl.planes.codes.bits);
++                }
++            }
++        }
++    }
++
++    // 3. Exact gather (components 0..=3, constexpr & runtime, edge & ClampToBorderColor).
++    let gather_cases = [
++        ("codes gather constexpr edge", Through::Constexpr(linear(1, false, 0))),
++        ("codes gather constexpr border", Through::Constexpr(linear(0, false, 2))),
++        ("codes gather runtime edge", Through::Runtime(word(true, SamplerAddressMode::ClampToEdge))),
++        ("codes gather runtime border", Through::Runtime(word(false, SamplerAddressMode::ClampToBorderColor))),
++    ];
++    for (name, through) in gather_cases {
++        for component in 0u32..4 {
++            for half in [false, true] {
++                let sampler = match through {
++                    Through::Constexpr(w) => Some(w),
++                    Through::Runtime(_) => None,
++                };
++                let Some(bc) = assemble(name, &kernel_of(sampler, Form::Gather { component }, !half)) else {
++                    return;
++                };
++                let p = exact("lavapipe");
++                let a = compile_with(&bc, "k", &p, &inputs(true))
++                    .unwrap_or_else(|e| panic!("{name} c={component} half={half}: {e}"));
++                link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{name} c={component} half={half}: {e}"));
++                let (plan, m) = typed_module_with(&bc, "k", &p, &inputs(true))
++                    .unwrap_or_else(|e| panic!("{name} c={component} half={half}: {e}"));
++                let slot = texel_buffer(&m);
++                let n = positions.len();
++                let size = if half { 8 } else { 16 };
++                let w = match through {
++                    Through::Runtime(w) => Some(w),
++                    Through::Constexpr(_) => None,
++                };
++                for pl in &planes {
++                    let init = [coords.clone(), vec![0xab; size * n]];
++                    let res = with_word(resources(&plan, &init, &pl.words), &a, w);
++                    let got = run(&m, &res, &pl.image(slot), n as u32, half);
++                    for (q, g) in positions.iter().zip(got) {
++                        let want = codes_gather(pl, *q, component as usize, half);
++                        assert_eq!(
++                            g, want,
++                            "{name} c={component} half={half} {}-bit q {q:?}: {g:x?} vs {want:x?}",
++                            pl.planes.codes.bits
++                        );
++                    }
++                }
++            }
++        }
++    }
++
++    // 4. Model linear + runtime ClampToZero/ClampToBorderColor + PrecisionNote clauses.
++    let holds = |clause: &SpecClause, fmt: u32, sw: Option<u32>| -> bool {
++        clause.all.iter().all(|t| {
++            let v = match t.key {
++                SpecKey::BoundTexelFormat(s) if s == TEXTURE => fmt,
++                SpecKey::BoundSamplerWord(_) => sw.expect("sampler word"),
++                other => panic!("unexpected spec key {other:?}"),
++            };
++            ((v & t.mask) == t.bits) == t.equal
++        })
++    };
++    let model_cases = [
++        ("codes model constexpr", Through::Constexpr(linear(1, false, 0))),
++        ("codes model runtime edge", Through::Runtime(word(true, SamplerAddressMode::ClampToEdge))),
++        ("codes model runtime zero", Through::Runtime(word(true, SamplerAddressMode::ClampToZero))),
++        ("codes model runtime border", Through::Runtime(word(true, SamplerAddressMode::ClampToBorderColor))),
++    ];
++    for (name, through) in model_cases {
++        for half in [false, true] {
++            let sampler = match through {
++                Through::Constexpr(w) => Some(w),
++                Through::Runtime(_) => None,
++            };
++            let Some(bc) = assemble(name, &kernel_of(sampler, Form::Plain { offset: (0, 0) }, !half)) else {
++                return;
++            };
++            let p = lavapipe();
++            let a = compile_with(&bc, "k", &p, &inputs(true))
++                .unwrap_or_else(|e| panic!("{name} half={half}: {e}"));
++            link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{name} half={half}: {e}"));
++            let note = match half {
++                true => PrecisionNote::HalfSampleFilter,
++                false => PrecisionNote::FloatSampleFilter,
++            };
++            let clauses: Vec<&SpecClause> = a
++                .specialized
++                .iter()
++                .filter(|s| s.note == note)
++                .flat_map(|s| &s.when)
++                .collect();
++            let w = match through {
++                Through::Runtime(w) => Some(w),
++                Through::Constexpr(_) => None,
++            };
++            for pf in [PixelFormat::RGB84202P, PixelFormat::RGB104202P] {
++                assert!(
++                    clauses.iter().any(|c| holds(c, texel_format(pf).0, w)),
++                    "{name} half={half}: missing model note clause for {pf:?} ({:?})",
++                    a.specialized
++                );
++            }
++            assert!(
++                !clauses.iter().any(|c| holds(c, TexelFormat::OTHER.0, w)),
++                "{name} half={half}: TexelFormat::OTHER must not trigger model note"
++            );
++            if matches!(through, Through::Runtime(_)) {
++                let nearest_w = Some(word(false, SamplerAddressMode::ClampToEdge));
++                for pf in [PixelFormat::RGB84202P, PixelFormat::RGB104202P] {
++                    assert!(
++                        !clauses.iter().any(|c| holds(c, texel_format(pf).0, nearest_w)),
++                        "{name} half={half}: nearest runtime sampler must not trigger model note for {pf:?}"
++                    );
++                }
++                for mode in [SamplerAddressMode::ClampToZero, SamplerAddressMode::ClampToBorderColor] {
++                    let bw = Some(word(true, mode));
++                    assert!(
++                        !clauses
++                            .iter()
++                            .any(|c| holds(c, texel_format(PixelFormat::YCBCR84202P).0, bw)),
++                        "{name} half={half}: YCBCR8_420_2P with {mode:?} must not trigger model note"
++                    );
++                }
++            }
++            let (plan, m) = typed_module_with(&bc, "k", &p, &inputs(true))
++                .unwrap_or_else(|e| panic!("{name} half={half}: {e}"));
++            let slot = texel_buffer(&m);
++            let n = positions.len();
++            let size = if half { 8 } else { 16 };
++            for pl in &planes {
++                let init = [coords.clone(), vec![0xab; size * n]];
++                let res = with_word(resources(&plan, &init, &pl.words), &a, w);
++                let got = run(&m, &res, &pl.image(slot), n as u32, half);
++                let max = f64::from((1u32 << pl.planes.codes.bits) - 1);
++                let [cw, ch] = [W.div_ceil(2), H.div_ceil(2)];
++                let blend = |(x, y): (f64, f64), [w, h]: [u32; 2], v: &dyn Fn(usize) -> f64| -> f64 {
++                    let (px, py) = (x - 0.5, y - 0.5);
++                    let (fx, fy) = (px.floor(), py.floor());
++                    let (kx, ky) = (px - fx, py - fy);
++                    let edge = |i: f64, n: u32| (i as i64).clamp(0, i64::from(n) - 1) as usize;
++                    let (x0, x1) = (edge(fx, w), edge(fx + 1.0, w));
++                    let (y0, y1) = (edge(fy, h), edge(fy + 1.0, h));
++                    let at = |x: usize, y: usize| v(y * w as usize + x);
++                    let low = at(x0, y0) * (1.0 - kx) + at(x1, y0) * kx;
++                    let high = at(x0, y1) * (1.0 - kx) + at(x1, y1) * kx;
++                    low * (1.0 - ky) + high * ky
++                };
++                let (value, within) = match half {
++                    true => (half_value as fn(u32) -> f64, 1e-3),
++                    false => ((|b| f64::from(f32::from_bits(b))) as fn(u32) -> f64, 2e-5),
++                };
++                for (&(qx, qy), g) in positions.iter().zip(got) {
++                    let x = (qx + 128) as f64 / 256.0;
++                    let y = (qy + 128) as f64 / 256.0;
++                    let want = [
++                        blend((x / 2.0, y / 2.0), [cw, ch], &|i| f64::from(pl.chroma[i][1])) / max,
++                        blend((x, y), [W, H], &|i| f64::from(pl.luma[i])) / max,
++                        blend((x / 2.0, y / 2.0), [cw, ch], &|i| f64::from(pl.chroma[i][0])) / max,
++                    ];
++                    for c in 0..3 {
++                        let v = value(g[c]);
++                        assert!(
++                            (v - want[c]).abs() <= within,
++                            "{name} half={half} {}-bit q {:?} ch {c}: {v} vs {}",
++                            pl.planes.codes.bits,
++                            (qx, qy),
++                            want[c]
++                        );
++                    }
++                    assert_eq!(value(g[3]), 1.0, "{name}: alpha");
++                }
++            }
++        }
++    }
++
++    // 5. QuantizeForm::Device (`swiftshader`): Exact half taps must not emit NativeHalfQuantize.
++    let device_q = exact("swiftshader");
++    for (name, sampler, form) in [
++        ("swiftshader exact nearest", Some(sampler_words(0, 0, 1, false, 0)), Form::Plain { offset: (0, 0) }),
++        ("swiftshader exact linear", Some(linear(1, false, 0)), Form::Plain { offset: (0, 0) }),
++        ("swiftshader exact gather", Some(linear(1, false, 0)), Form::Gather { component: 1 }),
++    ] {
++        let Some(bc) = assemble(name, &kernel_of(sampler, form, false)) else {
++            return;
++        };
++        let a = compile_with(&bc, "k", &device_q, &inputs(true))
++            .unwrap_or_else(|e| panic!("{name}: {e}"));
++        link_and_validate(&a, &device_q).unwrap_or_else(|e| panic!("{name}: {e}"));
++        assert!(
++            !a.precision.contains(&PrecisionNote::NativeHalfQuantize)
++                && a.specialized
++                    .iter()
++                    .all(|s| s.note != PrecisionNote::NativeHalfQuantize),
++            "{name}: unexpected NativeHalfQuantize ({:?} / {:?})",
++            a.precision,
++            a.specialized
++        );
++    }
++}
++
++/// Direct `read()` on a 2D two-plane YCbCr texture (`YCBCR8/10_420_2P` and `RGB8/10_420_2P`)
++/// states `RuntimeFact::YCbCrInPlace { device: false }` and lowers to `InPlaceRead`, returning
++/// Metal's exact texel in bounds and `(0, 0, 0, 1)` out of bounds or past mip level 0; works with
++/// `QuantizeForm::Device` without `NativeHalfQuantize`; composes with `sample()` and size queries
++/// on the same slot; and rejects `write()`, integer, arrayed, multisampled, depth, residency-status
++/// and non-zero-offset reads.
++#[test]
++fn in_place_direct_reads_cover_converted_and_codes() {
++    use crate::pipeline::artifact::PrecisionNote;
++
++    let read_kernel = |half: bool, dynamic_lod: bool| -> String {
++        let (texel, vec4, size, suffix, name) = if half {
++            ("half", "<4 x half>", 8, "v4f16", "half4")
++        } else {
++            ("float", "<4 x float>", 16, "v4f32", "float4")
++        };
++        let lod = if dynamic_lod { "%lod" } else { "0" };
++        let load_lod = if dynamic_lod {
++            "  %lod = extractelement <4 x i32> %c4, i64 2\n"
++        } else {
++            ""
++        };
++        format!(
++            r#"define void @k(ptr addrspace(1) %t, ptr addrspace(1) %c, ptr addrspace(1) %out, i32 %tid) {{
++  %i = zext i32 %tid to i64
++  %p = getelementptr inbounds <4 x i32>, ptr addrspace(1) %c, i64 %i
++  %c4 = load <4 x i32>, ptr addrspace(1) %p, align 16
++  %xy = shufflevector <4 x i32> %c4, <4 x i32> zeroinitializer, <2 x i32> <i32 0, i32 1>
++{load_lod}  %s = tail call ptr addrspace(2) @air.get_read_sampler()
++  %r = tail call {{ {vec4}, i8 }} @air.read_texture_2d.{suffix}(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x i32> %xy, <2 x i32> zeroinitializer, i32 {lod}, i32 1)
++  %v = extractvalue {{ {vec4}, i8 }} %r, 0
++  %q = getelementptr inbounds {vec4}, ptr addrspace(1) %out, i64 %i
++  store {vec4} %v, ptr addrspace(1) %q, align {size}
++  ret void
++}}
++
++declare ptr addrspace(2) @air.get_read_sampler()
++declare {{ {vec4}, i8 }} @air.read_texture_2d.{suffix}(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++
++!air.kernel = !{{!0}}
++!0 = !{{ptr @k, !1, !2}}
++!1 = !{{}}
++!2 = !{{!3, !4, !5, !6}}
++!3 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<{texel}, read>", !"air.arg_name", !"t"}}
++!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"int4", !"air.arg_name", !"c"}}
++!5 = !{{i32 2, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 {size}, !"air.arg_type_align_size", i32 {size}, !"air.arg_type_name", !"{name}", !"air.arg_name", !"out"}}
++!6 = !{{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
++"#
++        )
++    };
++    let mut rng = Lcg(0x7e_ad_12_34);
++    let planes: Vec<Planes> = [
++        (PixelFormat::YCBCR84202P, (YCbCrRange::Video, YCbCrMatrix::Bt709)),
++        (PixelFormat::YCBCR104202P, (YCbCrRange::Video, YCbCrMatrix::Bt2020)),
++        (PixelFormat::RGB84202P, (YCbCrRange::Video, YCbCrMatrix::Bt601)),
++        (PixelFormat::RGB104202P, (YCbCrRange::Full, YCbCrMatrix::Bt709)),
++    ]
++    .into_iter()
++    .map(|(pf, c)| Planes::random(pf, c, &mut rng))
++    .collect();
++    let mut queries: Vec<[i32; 4]> = Vec::new();
++    for y in 0..H as i32 {
++        for x in 0..W as i32 {
++            queries.push([x, y, 0, 0]);
++        }
++    }
++    queries.extend_from_slice(&[
++        [W as i32, 0, 0, 0],
++        [0, H as i32, 0, 0],
++        [-1, 0, 0, 0],
++        [0, -1, 0, 0],
++        [0, 0, 1, 0],
++        [2, 2, 2, 0],
++    ]);
++    let coord_bytes: Vec<u8> = queries
++        .iter()
++        .flat_map(|q| q.iter().flat_map(|v| v.to_le_bytes()))
++        .collect();
++    let p = lavapipe();
++    let device_q = exact("swiftshader");
++    for dynamic_lod in [false, true] {
++        for half in [false, true] {
++            let what = format!("read half={half} dynamic_lod={dynamic_lod}");
++            let Some(bc) = assemble(&what, &read_kernel(half, dynamic_lod)) else {
++                return;
++            };
++            let base = compile_with(&bc, "k", &p, &inputs(false))
++                .unwrap_or_else(|e| panic!("{what} base: {e}"));
++            assert!(
++                base.facts.contains(&RuntimeFact::YCbCrInPlace {
++                    slot: TEXTURE,
++                    samplers: 0,
++                    device: false,
++                }),
++                "{what} base facts: {:?}",
++                base.facts
++            );
++            let a = compile_with(&bc, "k", &p, &inputs(true))
++                .unwrap_or_else(|e| panic!("{what} in_place: {e}"));
++            link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
++            assert!(
++                a.strategies.entries.contains_key("sampler.ycbcr_in_place.read"),
++                "{what}: {:?}",
++                a.strategies.entries.keys().collect::<Vec<_>>()
++            );
++            // Forcing ycbcr_planes_sampled onto a read() slot must be rejected by emit_read().
++            let mut forced_device = inputs(true);
++            forced_device
++                .ycbcr_planes_sampled
++                .insert(TEXTURE, planes[0].words.sampler());
++            assert!(
++                compile_with(&bc, "k", &p, &forced_device).is_err(),
++                "{what}: read() under ycbcr_planes_sampled must fail closed"
++            );
++            if half {
++                let aq = compile_with(&bc, "k", &device_q, &inputs(true))
++                    .unwrap_or_else(|e| panic!("{what} swiftshader: {e}"));
++                link_and_validate(&aq, &device_q).unwrap_or_else(|e| panic!("{what} swiftshader: {e}"));
++                assert!(
++                    !aq.precision.contains(&PrecisionNote::NativeHalfQuantize)
++                        && aq
++                            .specialized
++                            .iter()
++                            .all(|s| s.note != PrecisionNote::NativeHalfQuantize),
++                    "{what}: unexpected NativeHalfQuantize"
++                );
++            }
++            let (plan, m) = typed_module_with(&bc, "k", &p, &inputs(true))
++                .unwrap_or_else(|e| panic!("{what}: {e}"));
++            let slot = texel_buffer(&m);
++            let n = queries.len();
++            let size = if half { 8 } else { 16 };
++            let oob: [u32; 4] = [0.0f32, 0.0, 0.0, 1.0].map(|v| match half {
++                true => u32::from(f32_to_half_even(v)),
++                false => v.to_bits(),
++            });
++            for pl in &planes {
++                let init = [coord_bytes.clone(), vec![0xab; size * n]];
++                let res = resources(&plan, &init, &pl.words);
++                let got = run(&m, &res, &pl.image(slot), n as u32, half);
++                let is_codes = pl.words.is_codes();
++                let max = ((1u32 << pl.planes.codes.bits) - 1) as f32;
++                for (&[x, y, lod, _], g) in queries.iter().zip(got) {
++                    let in_bounds = x >= 0
++                        && y >= 0
++                        && (x as u32) < W
++                        && (y as u32) < H
++                        && (!dynamic_lod || lod == 0);
++                    let want = if !in_bounds {
++                        oob
++                    } else if is_codes {
++                        let c = pl.texel(i64::from(x), i64::from(y));
++                        [c[0] as f32 / max, c[1] as f32 / max, c[2] as f32 / max, 1.0f32].map(|v| {
++                            match half {
++                                true => u32::from(f32_to_half_even(v)),
++                                false => v.to_bits(),
++                            }
++                        })
++                    } else {
++                        let steps = pl.texel(i64::from(x), i64::from(y));
++                        result_bits(steps, half, 2048)
++                    };
++                    assert_eq!(
++                        g, want,
++                        "{what} codes={is_codes} {}-bit ({x},{y},lod={lod}): {g:x?} vs {want:x?}",
++                        pl.planes.codes.bits
++                    );
++                }
++            }
++        }
++    }
++
++    // Mixed-slot accesses: Read + Sample (stays in-place, device=false, samplers=1).
++    let read_and_sample = r#"define void @k(ptr addrspace(1) %t, ptr addrspace(2) %smp, ptr addrspace(1) %out, i32 %tid) {
++  %i = zext i32 %tid to i64
++  %rs = tail call ptr addrspace(2) @air.get_read_sampler()
++  %r = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %rs, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 1)
++  %rv = extractvalue { <4 x float>, i8 } %r, 0
++  %s = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %smp, <2 x float> <float 0.25, float 0.25>, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.0, float 0.0, i32 0)
++  %sv = extractvalue { <4 x float>, i8 } %s, 0
++  %sum = fadd <4 x float> %rv, %sv
++  %q = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %i
++  store <4 x float> %sum, ptr addrspace(1) %q, align 16
++  ret void
++}
++declare ptr addrspace(2) @air.get_read_sampler()
++declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5, !6}
++!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
++!4 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"smp"}
++!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
++!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
++"#;
++    if let Some(bc) = assemble("read_and_sample", read_and_sample) {
++        let base = compile_with(&bc, "k", &p, &inputs(false)).expect("read_and_sample base");
++        assert!(
++            base.facts.contains(&RuntimeFact::YCbCrInPlace {
++                slot: TEXTURE,
++                samplers: 1,
++                device: false,
++            }),
++            "read_and_sample facts: {:?}",
++            base.facts
++        );
++        let a = compile_with(&bc, "k", &p, &inputs(true)).expect("read_and_sample in_place");
++        link_and_validate(&a, &p).expect("read_and_sample validate");
++        assert!(a.strategies.entries.contains_key("sampler.ycbcr_in_place.read"));
++        assert!(a.strategies.entries.contains_key("sampler.ycbcr_in_place.model.runtime"));
++    }
++
++    // Mixed-slot accesses: Read + Query (width, height, num_mip_levels) stays in-place.
++    let read_and_query = r#"define void @k(ptr addrspace(1) %t, ptr addrspace(1) %out, i32 %tid) {
++  %i = zext i32 %tid to i64
++  %w = tail call i32 @air.get_width_texture_2d(ptr addrspace(1) %t, i32 0)
++  %h = tail call i32 @air.get_height_texture_2d(ptr addrspace(1) %t, i32 0)
++  %m = tail call i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1) %t)
++  %rs = tail call ptr addrspace(2) @air.get_read_sampler()
++  %r = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %rs, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 1)
++  %rv = extractvalue { <4 x float>, i8 } %r, 0
++  %wh = add i32 %w, %h
++  %whm = add i32 %wh, %m
++  %wf = uitofp i32 %whm to float
++  %v = insertelement <4 x float> %rv, float %wf, i64 0
++  %q = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %i
++  store <4 x float> %v, ptr addrspace(1) %q, align 16
++  ret void
++}
++declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
++declare i32 @air.get_height_texture_2d(ptr addrspace(1), i32)
++declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
++declare ptr addrspace(2) @air.get_read_sampler()
++declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5}
++!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, read>", !"air.arg_name", !"t"}
++!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
++!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
++"#;
++    if let Some(bc) = assemble("read_and_query", read_and_query) {
++        let base = compile_with(&bc, "k", &p, &inputs(false)).expect("read_and_query base");
++        assert!(
++            base.facts.contains(&RuntimeFact::YCbCrInPlace {
++                slot: TEXTURE,
++                samplers: 0,
++                device: false,
++            }),
++            "read_and_query facts: {:?}",
++            base.facts
++        );
++        let a = compile_with(&bc, "k", &p, &inputs(true)).expect("read_and_query in_place");
++        link_and_validate(&a, &p).expect("read_and_query validate");
++        assert!(a.strategies.entries.contains_key("sampler.ycbcr_in_place.read"));
++    }
++
++    // Negative blockers: each of these must NOT report RuntimeFact::YCbCrInPlace for slot 0.
++    let blockers: [(&str, &str); 8] = [
++        (
++            "read_and_write",
++            r#"define void @k(ptr addrspace(1) %t, i32 %tid) {
++  %rs = tail call ptr addrspace(2) @air.get_read_sampler()
++  %r = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %rs, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 1)
++  %rv = extractvalue { <4 x float>, i8 } %r, 0
++  tail call void @air.write_texture_2d.v4f32(ptr addrspace(1) %t, <2 x i32> zeroinitializer, <4 x float> %rv, i32 0, i32 3)
++  ret void
++}
++declare ptr addrspace(2) @air.get_read_sampler()
++declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4}
++!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<float, read_write>", !"air.arg_name", !"t"}
++!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
++"#,
++        ),
++        (
++            "read_uint4",
++            r#"define void @k(ptr addrspace(1) %t, ptr addrspace(1) %out, i32 %tid) {
++  %i = zext i32 %tid to i64
++  %rs = tail call ptr addrspace(2) @air.get_read_sampler()
++  %r = tail call { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) %t, ptr addrspace(2) %rs, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 1)
++  %rv = extractvalue { <4 x i32>, i8 } %r, 0
++  %q = getelementptr inbounds <4 x i32>, ptr addrspace(1) %out, i64 %i
++  store <4 x i32> %rv, ptr addrspace(1) %q, align 16
++  ret void
++}
++declare ptr addrspace(2) @air.get_read_sampler()
++declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5}
++!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<uint, read>", !"air.arg_name", !"t"}
++!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"out"}
++!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
++"#,
++        ),
++        (
++            "read_2d_array",
++            r#"define void @k(ptr addrspace(1) %t, ptr addrspace(1) %out, i32 %tid) {
++  %i = zext i32 %tid to i64
++  %rs = tail call ptr addrspace(2) @air.get_read_sampler()
++  %r = tail call { <4 x float>, i8 } @air.read_texture_2d_array.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %rs, <2 x i32> zeroinitializer, i32 0, <2 x i32> zeroinitializer, i32 0, i32 1)
++  %rv = extractvalue { <4 x float>, i8 } %r, 0
++  %q = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %i
++  store <4 x float> %rv, ptr addrspace(1) %q, align 16
++  ret void
++}
++declare ptr addrspace(2) @air.get_read_sampler()
++declare { <4 x float>, i8 } @air.read_texture_2d_array.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, i32, <2 x i32>, i32, i32)
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5}
++!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d_array<float, read>", !"air.arg_name", !"t"}
++!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
++!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
++"#,
++        ),
++        (
++            "read_2d_ms",
++            r#"define void @k(ptr addrspace(1) %t, ptr addrspace(1) %out, i32 %tid) {
++  %i = zext i32 %tid to i64
++  %rs = tail call ptr addrspace(2) @air.get_read_sampler()
++  %r = tail call { <4 x float>, i8 } @air.read_texture_2d_ms.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %rs, <2 x i32> zeroinitializer, i32 0, i32 1)
++  %rv = extractvalue { <4 x float>, i8 } %r, 0
++  %q = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %i
++  store <4 x float> %rv, ptr addrspace(1) %q, align 16
++  ret void
++}
++declare ptr addrspace(2) @air.get_read_sampler()
++declare { <4 x float>, i8 } @air.read_texture_2d_ms.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, i32, i32)
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5}
++!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d_ms<float, read>", !"air.arg_name", !"t"}
++!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
++!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
++"#,
++        ),
++        (
++            "read_depth_2d",
++            r#"define void @k(ptr addrspace(1) %t, ptr addrspace(1) %out, i32 %tid) {
++  %i = zext i32 %tid to i64
++  %rs = tail call ptr addrspace(2) @air.get_read_sampler()
++  %r = tail call { float, i8 } @air.read_depth_2d.f32(ptr addrspace(1) %t, ptr addrspace(2) %rs, i32 1, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 1)
++  %rv = extractvalue { float, i8 } %r, 0
++  %q = getelementptr inbounds float, ptr addrspace(1) %out, i64 %i
++  store float %rv, ptr addrspace(1) %q, align 4
++  ret void
++}
++declare ptr addrspace(2) @air.get_read_sampler()
++declare { float, i8 } @air.read_depth_2d.f32(ptr addrspace(1), ptr addrspace(2), i32, <2 x i32>, <2 x i32>, i32, i32)
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5}
++!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"depth2d<float, read>", !"air.arg_name", !"t"}
++!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
++!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
++"#,
++        ),
++        (
++            "read_observes_status",
++            r#"define void @k(ptr addrspace(1) %t, ptr addrspace(1) %out, i32 %tid) {
++  %i = zext i32 %tid to i64
++  %rs = tail call ptr addrspace(2) @air.get_read_sampler()
++  %r = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %rs, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 0)
++  %rv = extractvalue { <4 x float>, i8 } %r, 0
++  %st = extractvalue { <4 x float>, i8 } %r, 1
++  %m = and i8 %st, 1
++  %n = xor i8 %m, 1
++  %sf = uitofp i8 %n to float
++  %v = insertelement <4 x float> %rv, float %sf, i64 3
++  %q = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %i
++  store <4 x float> %v, ptr addrspace(1) %q, align 16
++  ret void
++}
++declare ptr addrspace(2) @air.get_read_sampler()
++declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5}
++!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
++!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
++!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
++"#,
++        ),
++        (
++            "read_through_sampler",
++            r#"define void @k(ptr addrspace(1) %t, ptr addrspace(2) %smp, ptr addrspace(1) %out, i32 %tid) {
++  %i = zext i32 %tid to i64
++  %r = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %smp, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 0)
++  %rv = extractvalue { <4 x float>, i8 } %r, 0
++  %q = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %i
++  store <4 x float> %rv, ptr addrspace(1) %q, align 16
++  ret void
++}
++declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5, !6}
++!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
++!4 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"smp"}
++!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
++!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
++"#,
++        ),
++        (
++            "read_through_sampler_offset",
++            r#"define void @k(ptr addrspace(1) %t, ptr addrspace(2) %smp, ptr addrspace(1) %out, i32 %tid) {
++  %i = zext i32 %tid to i64
++  %r = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %smp, <2 x i32> zeroinitializer, <2 x i32> <i32 1, i32 0>, i32 0, i32 0)
++  %rv = extractvalue { <4 x float>, i8 } %r, 0
++  %q = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %i
++  store <4 x float> %rv, ptr addrspace(1) %q, align 16
++  ret void
++}
++declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5, !6}
++!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
++!4 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"smp"}
++!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
++!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
++"#,
++        ),
++    ];
++    for (name, ir) in blockers {
++        if let Some(bc) = assemble(name, ir) {
++            let base = compile_with(&bc, "k", &p, &inputs(false))
++                .unwrap_or_else(|e| panic!("{name}: {e}"));
++            assert!(
++                !base
++                    .facts
++                    .iter()
++                    .any(|f| matches!(f, RuntimeFact::YCbCrInPlace { slot, .. } if *slot == TEXTURE)),
++                "{name}: blocked read must not emit RuntimeFact::YCbCrInPlace ({:?})",
++                base.facts
++            );
++        }
++    }
++}
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index fe31e86..97fc922 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -9960,6 +9960,7 @@ method	metal2vulkan::bind::YCbCrInPlace::bits	pub fn bits(&self) -> u32
+ method	metal2vulkan::bind::YCbCrInPlace::element_bytes	pub fn element_bytes(&self) -> u64
+ method	metal2vulkan::bind::YCbCrInPlace::elements	pub fn elements(&self) -> u64
+ method	metal2vulkan::bind::YCbCrInPlace::format	pub fn format(&self) -> vk::Format
++method	metal2vulkan::bind::YCbCrInPlace::is_codes	pub fn is_codes(&self) -> bool
+ method	metal2vulkan::bind::YCbCrInPlace::of	pub fn of(planes: &YCbCrPlanes) -> Option<YCbCrInPlace>
+ method	metal2vulkan::bind::YCbCrInPlace::planes_sampler	pub fn planes_sampler(&self) -> Option<YCbCrPlanesSampler>
+ method	metal2vulkan::bind::YCbCrInPlace::sampler	pub fn sampler(&self) -> YCbCrPlanesSampler

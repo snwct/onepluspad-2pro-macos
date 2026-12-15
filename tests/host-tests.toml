@@ -2041,3 +2041,20 @@ HOST_TILE_STORE_BOUNDS="$OUT/host_tile_store_bounds.rs" rustc --edition 2021 --t
   tests/metal/test_host_tile_store_bounds.rs -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "metal-ycbcr-in-place-patch"
+paths = [
+  "userland/metal/patches/ycbcr-in-place-codes-and-read.patch",
+  "userland/metal/patches/series",
+  "tests/metal/host_tile_store_bounds.py",
+  "tests/metal/ycbcr_in_place_patch.py",
+  "tests/metal/test_ycbcr_in_place_patch.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/ycbcr_in_place_patch.py \
+  userland/metal/patches/ycbcr-in-place-codes-and-read.patch > "$OUT/ycbcr_in_place_patch.rs"
+YCBCR_IN_PLACE_PATCH="$OUT/ycbcr_in_place_patch.rs" rustc --edition 2021 -D warnings --test \
+  tests/metal/test_ycbcr_in_place_patch.rs -o "$OUT/t"
+"$OUT/t"
+'''
