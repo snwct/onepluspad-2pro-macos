@@ -105,6 +105,10 @@ struct Config {
     return depth == 10 ? (fullRange() ? 0x78663230u : 0x78343230u)
                        : (fullRange() ? 0x34323066u : 0x34323076u); // xf20 / x420 / 420f / 420v
   }
+  uint32_t dpbFrames() const {
+    if (kind == CodecId::Avc) return avc::maxDpbFrames(avc.s);
+    return s.maxDpb ? s.maxDpb : 1u;
+  }
 };
 
 inline bool nativeAdmitted(const Config &c) {

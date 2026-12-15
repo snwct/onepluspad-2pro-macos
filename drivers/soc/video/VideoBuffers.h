@@ -99,20 +99,30 @@ struct Layout {
 
     // Determine target DPB/RAW capacities matching Linux iris_vpu_buffer.c:
     // - AV1: fixed 11 DPB (iris_vpu_dpb_count:2585-2586), 4 linear RAW (output_min_count:2379-2382)
-    // - AVC/HEVC/VP9: firmware-driven DPB up to 16 (iris_vpu_dpb_count:2588-2590), floored at
-    //   11 for VP9 (venus/hfi_plat_bufs_v6.c:1166-1167, venus/vdec.c:1515-1516) and max(4, minDpb)
-    //   for AVC/HEVC; linear RAW pool capped at 4 (output_min_count:2375,2379-2382).
+    // - VP9: up to 16 DPB floored at 11 (venus/hfi_plat_bufs_v6.c:1166-1167), 4 linear RAW
+    // - AVC/HEVC: when SPS maxDpb is known (minDpb > 0), target minDpb + 4
+    //   (clamped [8, 20]) to cover Iris VPU 3.5 4-pipe headroom (observed on
+    //   OPD2413: refs=16 -> firmware N=18, maxDpb=5 -> N=7) while avoiding
+    //   16-DPB arena bloat on 4K/8K; keep floorDpb at max(4, capped) so 8K10
+    //   streams near kArenaBytes (1532 MiB) degrade gracefully instead of
+    //   failing before PSC. Keep 16 when minDpb is unspecified (0).
     unsigned wantDpb = 16u, floorDpb = 4u, wantRaw = 4u, floorRaw = 4u;
     if (id == caps::CodecId::Av1) {
       wantDpb = 11u;
       floorDpb = 11u;
       floorRaw = 2u;
-    } else {
-      const unsigned codecFloor = (id == caps::CodecId::Vp9) ? 11u : 4u;
-      const unsigned need = minDpb ? (minDpb > 16u ? 16u : minDpb) : codecFloor;
+    } else if (id == caps::CodecId::Vp9) {
       wantDpb = 16u;
-      floorDpb = need < codecFloor ? codecFloor : need;
-      if (id == caps::CodecId::Vp9) floorRaw = 2u;
+      floorDpb = 11u;
+      floorRaw = 2u;
+    } else if (minDpb) {
+      const unsigned capped = minDpb > 16u ? 16u : minDpb;
+      const unsigned target = capped + 4u;
+      floorDpb = capped < 4u ? 4u : capped;
+      wantDpb = target < 8u ? 8u : (target > 20u ? 20u : target);
+    } else {
+      wantDpb = 16u;
+      floorDpb = 4u;
     }
 
     for (unsigned d = wantDpb; d >= floorDpb; --d) {

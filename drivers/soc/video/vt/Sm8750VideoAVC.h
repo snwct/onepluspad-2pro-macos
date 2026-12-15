@@ -56,6 +56,7 @@ inline bool ebsp(const uint8_t *p, uint32_t n) {
 struct Sps {
   uint32_t id = 0, profile = 0, level = 0, constraints = 0, refs = 0, pocType = 0, frameBits = 0, pocBits = 0;
   uint32_t maxReorder = 0, maxDpb = 0;
+  bool hasBitstreamRestriction = false;
   uint32_t codedWidth = 0, codedHeight = 0, width = 0, height = 0;
   uint32_t left = 0, top = 0, right = 0, bottom = 0;
   uint32_t color = 0x14000003; // unspecified video signal, limited-range
@@ -121,12 +122,39 @@ inline bool sps(const uint8_t *p, uint32_t n, Sps &s) {
     if (nalHrd || vclHrd) b.read(1);
     b.read(1);
     if (b.read(1)) {
+      s.hasBitstreamRestriction = true;
       b.read(1);
       if (b.ue() > 16 || b.ue() > 16 || b.ue() > 16 || b.ue() > 16) return false;
       s.maxReorder = b.ue(); s.maxDpb = b.ue();
     }
   }
   return b.end() && s.maxReorder <= 16 && s.maxDpb >= s.refs && s.maxDpb <= 16 && s.maxReorder <= s.maxDpb;
+}
+// ITU-T H.264 Table A-1 MaxDpbMbs and Annex E.2.1 max_dec_frame_buffering upper bound.
+inline uint32_t maxDpbMbs(uint32_t level, uint32_t constraints = 0) {
+  if (level == 11 && (constraints & 0x10u)) return 396u; // Level 1b (constraint_set3_flag)
+  switch (level) {
+  case 10: return 396u;
+  case 11: return 900u;
+  case 12: case 13: case 20: return 2376u;
+  case 21: return 4752u;
+  case 22: case 30: return 8100u;
+  case 31: return 18000u;
+  case 32: return 20480u;
+  case 40: case 41: return 32768u;
+  case 42: return 34816u;
+  case 50: return 110400u;
+  case 51: case 52: return 184320u;
+  default: return 696320u; // Level 6.0-6.2
+  }
+}
+inline uint32_t maxDpbFrames(const Sps &s) {
+  const uint32_t explicitDpb = s.maxDpb ? s.maxDpb : 1u;
+  if (s.hasBitstreamRestriction) return explicitDpb;
+  const uint64_t mbs = s.macroblocks();
+  uint32_t limit = mbs ? uint32_t(maxDpbMbs(s.level, s.constraints) / mbs) : 16u;
+  if (limit > 16u) limit = 16u;
+  return limit > explicitDpb ? limit : explicitDpb;
 }
 inline bool pps(const uint8_t *p, uint32_t n, const Sps &s, Pps &v) {
   if (n > MaxParameter || !ebsp(p, n) || (p[0] & 31) != 8) return false;

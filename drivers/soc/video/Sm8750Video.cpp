@@ -1065,7 +1065,7 @@ extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *fo
   owner->core.avcWidth = codedWidth;
   owner->core.avcHeight = codedHeight;
   owner->core.bitdepth = format->depth;
-  owner->core.minDpb = format->s.maxDpb;
+  owner->core.minDpb = format->dpbFrames();
   auto &core = owner->core;
   const bool resident = core.firstHfi;
   if (resident) {

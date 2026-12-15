@@ -234,7 +234,7 @@ struct CodecGeometry {
 
     if (rawSize > UINT32_MAX || dpbSize > UINT32_MAX || inSize > UINT32_MAX ||
         persistSize > UINT32_MAX || binSize > UINT32_MAX ||
-        comvUnit * 16u + comvAdd > UINT32_MAX || nonComvSize > UINT32_MAX ||
+        comvUnit * 20u + comvAdd > UINT32_MAX || nonComvSize > UINT32_MAX ||
         lineSize > UINT32_MAX || partialSize > UINT32_MAX)
       return false;
 

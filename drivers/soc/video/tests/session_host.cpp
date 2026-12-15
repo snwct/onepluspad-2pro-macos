@@ -515,6 +515,17 @@ static void generalGeometryTests() {
   CHECK(vsmmu::walk(tables,last->iova()+last->capacity-1)==pages[(last->off+last->capacity-1)/4096]+((last->capacity-1)&4095));
   CHECK(!vsmmu::walk(tables,last->iova()+((last->capacity+16383)&~16383u)));
   CHECK(!vsmmu::walk(tables,kArenaBase+kArenaBytes));
+  // refs=16 H.264 stream (minDpb=16) reserves 20 DPB slots so firmware PSC N=18 passes cleanly.
+  {
+    Peer p16;Layout l16;CHECK(l16.initCodec(caps::CodecId::Avc,1920,1088,8,16));
+    SelfTest<Peer> tx16(p16,l16);
+    tx16.streaming=true;tx16.activeWidth=1920;tx16.activeHeight=1080;
+    tx16.expectedProfile=4;tx16.expectedLevel=15;
+    tx16.psc.resolution=0x07800440;tx16.psc.crop[0]=0;tx16.psc.crop[1]=8;
+    tx16.psc.returned=0x2a;tx16.psc.poc=0;tx16.psc.profile=4;tx16.psc.level=15;tx16.psc.n=18;
+    CHECK(tx16.pscSupported() && tx16.dpbQueueCount()==18 && tx16.rawQueueCount()==4);
+    tx16.psc.n=21;CHECK(!tx16.pscSupported());
+  }
 }
 static void hevcProtocolTests() {
   // The independent peer returns HEVC-only PSC fields and firmware N, then an

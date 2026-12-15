@@ -134,19 +134,43 @@ static void multiCodecDynamicTests() {
     verifyLayout(l);
     verifyArena(l);
   }
-  // 4K HEVC Main10 (3840x2176 coded, minDpb=5) fits with N=16 DPB, 4 RAW within kIovaLimit (576.00 MiB).
+  // 4K HEVC Main10 (3840x2176 coded, minDpb=5) sizes to N=9 DPB (5+4), 4 RAW, saving ~170 MiB vs 16 DPB.
   {
     Layout l;
     CHECK(l.initCodec(caps::CodecId::Hevc, 3840, 2176, 10, 5));
-    CHECK(l.codec == caps::CodecId::Hevc && l.dpbCount == 16 && l.rawCount == 4);
+    CHECK(l.codec == caps::CodecId::Hevc && l.dpbCount == 9 && l.rawCount == 4);
     CHECK(l.inputBytes() == 8388608u && l.persistBytes() == 422144u);
     CHECK(l.rawBytes() == 25067520u && l.dpbBytes() == 16818176u);
-    CHECK(l.scratchSize(0, 16, 1) == 50135040u && l.scratchSize(1, 16, 1) == 133693952u &&
-          l.scratchSize(2, 16, 1) == 1766144u && l.scratchSize(3, 16, 1) == 5960192u &&
-          l.scratchSize(4, 16, 1) == 16818176u);
-    CHECK(l.bytes == 603963392u && l.arenaBytes() == 603979776u && l.arenaBytes() <= kArenaBytes);
+    CHECK(l.scratchSize(0, 9, 1) == 50135040u && l.scratchSize(1, 9, 1) == 75203072u &&
+          l.scratchSize(2, 9, 1) == 1766144u && l.scratchSize(3, 9, 1) == 5960192u &&
+          l.scratchSize(4, 9, 1) == 16818176u);
+    CHECK(l.bytes == 427573248u && l.arenaBytes() == 427819008u && l.arenaBytes() <= kArenaBytes);
     CHECK(l.find(Partial, 0));
     verifyLayout(l);
+  }
+  // 1080p H.264 refs=16 (minDpb=16) sizes up to N=20 DPB (covers firmware N=18) inside 256 MiB;
+  // low-minDpb streams floor wantDpb at 8 for 4-pipe headroom.
+  {
+    Layout l16, l4, l1;
+    CHECK(l16.initCodec(caps::CodecId::Avc, 1920, 1088, 8, 16));
+    CHECK(l16.dpbCount == 20 && l16.rawCount == 4 && l16.maxN() == 20 && l16.arenaBytes() <= kAvcArenaBytes);
+    CHECK(l16.find(Dpb, 19) && !l16.find(Dpb, 20));
+    verifyLayout(l16);
+    verifyArena(l16);
+    CHECK(l4.initCodec(caps::CodecId::Avc, 1920, 1088, 8, 4) && l4.dpbCount == 8 && l4.rawCount == 4);
+    CHECK(l1.initCodec(caps::CodecId::Avc, 1920, 1088, 8, 1) && l1.dpbCount == 8 && l1.rawCount == 4);
+    CHECK(l4.arenaBytes() < l16.arenaBytes());
+  }
+  // 8K10 HEVC near kArenaBytes (1532 MiB): floorDpb == capped lets DCI 8K10 (minDpb=6) fit at d=7
+  // and UHD 8K10 (minDpb=7) fit at d=8 instead of failing unconditionally before PSC.
+  {
+    Layout dci8k, uhd8k;
+    CHECK(dci8k.initCodec(caps::CodecId::Hevc, 8192, 4352, 10, 6));
+    CHECK(dci8k.dpbCount == 7 && dci8k.rawCount == 4 && dci8k.arenaBytes() <= kArenaBytes);
+    verifyLayout(dci8k);
+    CHECK(uhd8k.initCodec(caps::CodecId::Hevc, 7680, 4320, 10, 7));
+    CHECK(uhd8k.dpbCount == 8 && uhd8k.rawCount == 4 && uhd8k.arenaBytes() <= kArenaBytes);
+    verifyLayout(uhd8k);
   }
   // VP9 Profile 0 (8-bit) and Profile 2 (10-bit) up to 4K: 16 DPB / 4 RAW, PARTIAL present, no COMV/NON_COMV.
   for (uint32_t depth : {8u, 10u}) {

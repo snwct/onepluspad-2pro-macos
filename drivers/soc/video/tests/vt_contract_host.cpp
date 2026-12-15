@@ -1133,6 +1133,44 @@ int main() {
       CHECK(fa.push(bCont.data(), uint32_t(bCont.size()), false, allocFn, freeFn) == 0);
       CHECK(fa.push(bCont.data(), uint32_t(bCont.size()), false, allocFn, freeFn) == -12909 && !fa.active());
     }
+    // AVC ITU-T H.264 Table A-1 maxDpbMbs() (including Level 1b) and Annex E.2.1 maxDpbFrames() / Config::dpbFrames().
+    {
+      CHECK(avc::maxDpbMbs(10, 0) == 396u);
+      CHECK(avc::maxDpbMbs(11, 0x10u) == 396u); // Level 1b
+      CHECK(avc::maxDpbMbs(11, 0x00u) == 900u); // Level 1.1
+      CHECK(avc::maxDpbMbs(40, 0) == 32768u);
+      CHECK(avc::maxDpbMbs(51, 0) == 184320u);
+      CHECK(avc::maxDpbMbs(62, 0) == 696320u);
+
+      // Restricted SPS uses explicit max_dec_frame_buffering; unrestricted SPS (including Baseline / pocType=2)
+      // uses Table A-1 MaxDpbMbs / macroblocks clamped to [explicitDpb, 16].
+      avc::Sps s;
+      s.profile = 66; s.pocType = 2; s.level = 40; s.constraints = 0;
+      s.codedWidth = 1280; s.codedHeight = 720; s.maxDpb = 1;
+      s.hasBitstreamRestriction = false;
+      CHECK(avc::maxDpbFrames(s) == 9u); // 32768 / (80 * 45) = 9
+      s.level = 51; s.codedWidth = 1920; s.codedHeight = 1088; s.maxDpb = 2;
+      CHECK(avc::maxDpbFrames(s) == 16u); // 184320 / 8160 = 22 -> clamped to 16
+      s.hasBitstreamRestriction = true;
+      CHECK(avc::maxDpbFrames(s) == 2u);
+
+      // End-to-end Config::dpbFrames() on restricted makeSps() (refs=2) vs unrestricted Baseline 720p Level 4.0 (-> 9).
+      const auto pDpb = makePps();
+      const auto cRestr = avcc(makeSps(77, 0, 2), pDpb);
+      codec::Config cfgRestr;
+      CHECK(codec::parseAvc(cRestr.data(), uint32_t(cRestr.size()), cfgRestr) && cfgRestr.dpbFrames() == 2u);
+      BitWriter bUnr;
+      bUnr.put(66, 8); bUnr.put(0xc0, 8); bUnr.put(40, 8); bUnr.ue(0); bUnr.ue(0); bUnr.ue(2);
+      bUnr.ue(1); bUnr.put(0, 1); bUnr.ue(79); bUnr.ue(44); bUnr.put(1, 1); bUnr.put(1, 1); bUnr.put(0, 1);
+      bUnr.put(0, 1); // no VUI -> unrestricted
+      BitWriter pBase;
+      pBase.ue(0); pBase.ue(0); pBase.put(0, 1); pBase.put(0, 1); pBase.ue(0); pBase.ue(0); pBase.ue(0);
+      pBase.put(0, 1); pBase.put(0, 2); pBase.se(0); pBase.se(0); pBase.se(0);
+      pBase.put(1, 1); pBase.put(0, 1); pBase.put(0, 1);
+      const auto cUnr = avcc(bUnr.nal(0x67), pBase.nal(0x68));
+      codec::Config cfgUnr;
+      CHECK(codec::parseAvc(cUnr.data(), uint32_t(cUnr.size()), cfgUnr) && cfgUnr.dpbFrames() == 9u);
+    }
   }
   if(failures)return 1;std::puts("Sm8750Video V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PASS");return 0;
 }
