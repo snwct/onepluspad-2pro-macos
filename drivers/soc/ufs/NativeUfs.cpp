@@ -45,6 +45,7 @@
 #include "UfsCpuQos.h"
 #include "UfsReset.h"
 #include "SmmuTakeover.h"
+#include "UfsCoherency.h"
 #include <Sm8750SmmuLock.h>
 
 extern "C" {
@@ -272,10 +273,12 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
     // TCR2: PASize = IDR2.OAS, SEP = upstream (7). Hardware 2026-10-23: with SEP=0 (sign bit 31)
     // the DMA address 0x8c806a000 was taken as a TTBR1 address and faulted at level 0 (EPD1).
     put (0x10, ((read32 (smmu, 0x28) >> 4) & 7) | (7U << 15));
-    put (0x20, static_cast<uint32_t> (tablePhys));        // TTBR0, ASID 0
-    put (0x24, static_cast<uint32_t> (tablePhys >> 32));
+    const uint32_t ttbr0Hi = ufsSmmuTtbr0Hi (tablePhys, bank);
+    const uint32_t ttbr1Hi = ufsSmmuTtbr1Hi (bank);
+    put (0x20, static_cast<uint32_t> (tablePhys));        // TTBR0, 8-bit ASID = bank (Apps SMMU ASIDPNE=0)
+    put (0x24, ttbr0Hi);
     put (0x28, 0);
-    put (0x2c, 0);
+    put (0x2c, ttbr1Hi);
     uint32_t tcr = (64 - ias) | (1U << 8) | (1U << 10) | (3U << 12) | (1U << 23);  // T0SZ, WB walks, IS, 4K, EPD1
     put (0x30, tcr);
     put (0x34, 0);
@@ -288,8 +291,9 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
     if (read32 (cb, 0x7f4) & 1) panic ("NATIVE_UFS: context TLB sync timeout");
     put (0x0, 0x67);                                      // M | TRE | AFE | CFRE | CFIE, faults terminate
     sctlr = read32 (cb, 0x0);
-    if (sctlr != 0x67 || read32 (cb, 0x30) != tcr) {
-      panic ("NATIVE_UFS smmu: identity context readback sctlr=%x tcr=%x ttbr0=%x", sctlr, read32 (cb, 0x30), read32 (cb, 0x20));
+    if (sctlr != 0x67 || read32 (cb, 0x30) != tcr || read32 (cb, 0x24) != ttbr0Hi || read32 (cb, 0x2c) != ttbr1Hi) {
+      panic ("NATIVE_UFS smmu: identity context readback sctlr=%x tcr=%x ttbr0=%x:%x ttbr1hi=%x",
+             sctlr, read32 (cb, 0x30), read32 (cb, 0x24), read32 (cb, 0x20), read32 (cb, 0x2c));
     }
     gRootDiagnostic.sctlr = sctlr;
     failure = attachUfsStream (plan, stream, readGr, writeGr);
@@ -376,6 +380,45 @@ static void cacheInvalidate (const void *start, size_t length)
     __asm__ volatile ("dc ivac, %0" :: "r" (address) : "memory");
   }
   __asm__ volatile ("dsb sy" ::: "memory");
+}
+
+// Fail-closed hardware DMA coherency state, flipped to true only when the boot-time
+// read-only self-test (UfsCoherency.h) proves both CPU->UFS and UFS->CPU snooping.
+// Outer-shareable barriers match Linux arm64 dma_wmb()/dma_rmb() (arch/arm64/include/asm/barrier.h)
+// to order cached UCD/data accesses against Outer Shareable WC UTRD and Device MMIO.
+static volatile bool gDmaCoherent = false;
+static ufs_coherency::Result gCoherencyResult;
+
+static inline bool hostDmaCoherent (void)
+{
+  return __atomic_load_n (&gDmaCoherent, __ATOMIC_ACQUIRE);
+}
+
+static void dmaSyncToDevice (const void *start, size_t length)
+{
+  if (hostDmaCoherent ()) {
+    __asm__ volatile ("dmb oshst" ::: "memory");
+    return;
+  }
+  cacheClean (start, length);
+}
+
+static void dmaSyncBidir (const void *start, size_t length)
+{
+  if (hostDmaCoherent ()) {
+    __asm__ volatile ("dmb oshst" ::: "memory");
+    return;
+  }
+  cacheCivac (start, length);
+}
+
+static void dmaSyncFromDevice (const void *start, size_t length)
+{
+  if (hostDmaCoherent ()) {
+    __asm__ volatile ("dmb oshld" ::: "memory");
+    return;
+  }
+  cacheInvalidate (start, length);
 }
 
 static void hostWrite (unsigned offset, uint32_t value)
@@ -782,6 +825,11 @@ static uint64_t hostDmaAddress (const void *va)
 enum : unsigned { kDmaCacheClean = 0, kDmaCacheCivac = 1, kDmaCacheInval = 2 };
 static void hostDmaCachePhys (const UfsPrd *prd, unsigned prds, unsigned op)
 {
+  if (hostDmaCoherent ()) {
+    if (op == kDmaCacheInval) __asm__ volatile ("dmb oshld" ::: "memory");
+    else __asm__ volatile ("dmb oshst" ::: "memory");
+    return;
+  }
   const uint64_t physBase = static_cast<uint64_t> (gPhysBase);
   const uint64_t physSize = static_cast<uint64_t> (gPhysSize);
   if (op == kDmaCacheInval) __asm__ volatile ("dsb sy" ::: "memory");
@@ -930,7 +978,78 @@ static bool ufsBusClocksOn (unsigned gdsc, unsigned axi, unsigned ahb, unsigned 
   return (gdsc & 0x80000000U) && on (axi) && on (ahb) && on (aggre);
 }
 
-static bool hostBringUp (const char **why)
+static_assert (kDataMax >= ufs_coherency::kScratchBytes, "coherency probe scratch fits in gScratch");
+
+static bool hostCoherencyProbePass (uint64_t dramLba, uint64_t cacheLba, const uint8_t *poison4k, uint8_t *out4k)
+{
+  bool pooled = false;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  uint8_t cdb[10] = { 0x28, 0, static_cast<uint8_t> (dramLba >> 24), static_cast<uint8_t> (dramLba >> 16),
+                      static_cast<uint8_t> (dramLba >> 8), static_cast<uint8_t> (dramLba), 0, 0, 1, 0 };
+  uint32_t scsi = 0xffff, ocs = 15;
+  uint64_t deadline = 0;
+  if (hostScsiPrepare (slot, 0, cdb, 10, 2U, 4096U, 0, &scsi) != kIOReturnSuccess) {
+    hostSlotGive (slot, pooled);
+    return false;
+  }
+  bzero (slot.data, 4096U);
+  if (hostPrepareTransfer (slot, 2U, 4096U, kUfsScsiTimeoutUs, &deadline, &ocs) != kIOReturnSuccess) {
+    hostSlotGive (slot, pooled);
+    return false;
+  }
+
+  // DRAM holds a valid READ(10) for dramLba and zeroed data; dirty CPU cache ONLY
+  // (no dc cvac/civac) with cacheLba, response UPIU poison, and poisoned 4 KiB read buffer.
+  putBe32 (slot.ucd + 18, static_cast<uint32_t> (cacheLba));
+  slot.ucd[kRspOffset] = 0x5aU;
+  memcpy (slot.data, poison4k, 4096U);
+  __asm__ volatile ("dmb oshst" ::: "memory");
+
+  hostWrite (0x20, 1);
+  __atomic_or_fetch (&gPolledOutstanding, slot.bit, __ATOMIC_RELEASE);
+  hostWrite (0x58, slot.bit);
+
+  HardwareTransferPort port = { slot, deadline };
+  UfsTransferPoll state;
+  const UfsTransferEnd end = pollUfsTransfer (port, state);
+  __atomic_and_fetch (&gPolledOutstanding, ~slot.bit, __ATOMIC_RELEASE);
+  if (end != UfsTransferEnd::Completed) {
+    gHost.down = true;
+    gHost.ready = false;
+    hostSlotGive (slot, pooled);
+    return false;
+  }
+  __asm__ volatile ("dmb oshld" ::: "memory");
+
+  const bool ok = (state.ocs == 0) && (hostScsiCheckResponse (slot, 0, 4096U, &scsi) == kIOReturnSuccess);
+  if (ok) memcpy (out4k, slot.data, 4096U);
+
+  // Restore slot cache cleanliness regardless of probe verdict.
+  cacheCivac (slot.ucd, kPrdtOffset + 16U);
+  cacheCivac (slot.data, 4096U);
+  hostSlotGive (slot, pooled);
+  return ok;
+}
+
+static void hostProbeCoherency (uint8_t *scratch)
+{
+  __atomic_store_n (&gDmaCoherent, false, __ATOMIC_RELEASE);
+  const UfsRootDiagnostics savedDiag = gRootDiagnostic;
+  struct XnuCoherencyPort {
+    bool readRef (uint64_t lba, uint8_t *dst4k) { return hostRead4k (0, lba, 1, dst4k) == kIOReturnSuccess; }
+    bool readUnsynced (uint64_t dramLba, uint64_t cacheLba, const uint8_t *poison4k, uint8_t *out4k) {
+      return hostCoherencyProbePass (dramLba, cacheLba, poison4k, out4k);
+    }
+  } port;
+  const bool ok = ufs_coherency::probe (port, scratch, &gCoherencyResult);
+  gRootDiagnostic = savedDiag;
+  if (ok) __atomic_store_n (&gDmaCoherent, true, __ATOMIC_RELEASE);
+  IOLog ("NativeUfs: DMA coherency self-test: %s (%s)\n",
+         ok ? "coherent (dmb osh only)" : "incoherent (software cache maintenance)",
+         gCoherencyResult.reason);
+}
+
+static bool hostBringUp (const char **why, uint8_t *coherencyScratch)
 {
   if (gHost.down) {
     *why = "transport down";
@@ -1083,6 +1202,11 @@ static bool hostBringUp (const char **why)
       IOLog ("NativeUfs: link snapshot for the error handler: %u of %u local and %u of %u device attributes\n",
              unsigned (__builtin_popcount (gLinkSnapshot.localOk)), ufs_reset::kLocals, unsigned (__builtin_popcount (gLinkSnapshot.peerOk)),
              ufs_reset::kPeers);
+      hostProbeCoherency (coherencyScratch);
+      if (gHost.down) {
+        *why = "DMA coherency probe timeout";
+        return false;
+      }
       hostEnableInterrupt ();
       // UniXNU-piano: native-ufs-ahit=MS, the runtime auto-hibernate timer (RootPower.h); without it AHIT stays 0 as hostWakeLink left it.
       uint32_t ahitMs = 0;
@@ -1797,7 +1921,7 @@ bool NativeUfs::startRoot (IOService *provider)
 {
   const char *why = "";
   native_ufs_root_step = 1;
-  if (!hostBringUp (&why)) {
+  if (!hostBringUp (&why, gScratch)) {
     rootDiagnosticFailure (why);
     IOLog ("NativeUfs: bring-up failed: %s\n", why);
     return false;
@@ -1817,6 +1941,8 @@ bool NativeUfs::startRoot (IOService *provider)
     rootDiagnosticFailure ("IOService start failed");
     return false;
   }
+  setProperty ("ufs-dma-coherent", hostDmaCoherent ());
+  setProperty ("ufs-dma-coherent-reason", gCoherencyResult.reason);
   __atomic_store_n (&gLayoutReady, true, __ATOMIC_RELEASE);
   IOLog ("NativeUfs: system disk partition %s: LBA %llu..%llu\n", kMacosName, layout.macos.first, layout.macos.last);
   if (gPowerArg) joinPower ();   // UniXNU-piano: native-ufs-suspend=1

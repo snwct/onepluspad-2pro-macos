@@ -79,7 +79,8 @@ static constexpr uint64_t ufsAhitMicros (uint32_t ahit)
 static_assert (ufsAhitEncode (9) == 0 && ufsAhitEncode (10) == 0xc0a && ufsAhitEncode (1023) == 0xfff, "1 ms scale");
 static_assert (ufsAhitEncode (1024) == 0x1067 && ufsAhitEncode (10230) == 0x13ff, "10 ms scale, rounded up");
 static_assert (ufsAhitEncode (10231) == 0x1467 && ufsAhitEncode (100000) == 0x17e8 && ufsAhitEncode (100001) == 0, "100 ms scale");
-static_assert (ufsAhitMicros (ufsAhitEncode (150)) == 150000 && ufsAhitMicros (ufsAhitEncode (1500)) == 1500000, "round trip");
+static_assert (ufsAhitEncode (150) == 0xc96 && ufsAhitMicros (ufsAhitEncode (150)) == 150000 &&
+               ufsAhitMicros (ufsAhitEncode (1500)) == 1500000, "Linux ufshcd.c 150 ms default and round trip");
 
 // At the end of the bring-up: the runtime timer (native-ufs-ahit=MS, 0 none). The controller must have auto-hibernate and take the
 // value back; anything else leaves AHIT 0 and says why.

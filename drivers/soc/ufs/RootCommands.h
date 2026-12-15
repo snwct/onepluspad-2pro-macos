@@ -183,10 +183,10 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
     if (sum != dataBytes) return kIOReturnBadArgument;
   }
   if (!gListUncached) cacheCivac (slot.utrd, 32);
-  cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
+  dmaSyncBidir (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
   if (dataBytes && !dataSynced) {
-    if (direction == 1) cacheClean (prds ? buffer : slot.data, dataBytes);
-    else cacheCivac (prds ? buffer : slot.data, dataBytes);
+    if (direction == 1) dmaSyncToDevice (prds ? buffer : slot.data, dataBytes);
+    else dmaSyncBidir (prds ? buffer : slot.data, dataBytes);
   }
   clock_interval_to_deadline (timeoutUs, kMicrosecondScale, deadline);
   return kIOReturnSuccess;
@@ -239,9 +239,9 @@ static IOReturn hostCompleteTransfer (const UfsSlot &slot, uint32_t direction, u
     const IOReturn err = asyncStatus == kUfsAsyncTimeout ? kIOReturnTimeout : kIOReturnIOError;
     return recordTransport (err, *ocs);
   }
-  cacheInvalidate (slot.ucd, kPrdtOffset);
+  dmaSyncFromDevice (slot.ucd, kPrdtOffset);
   if (direction == 2 && dataBytes && !dataSynced) {
-    cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
+    dmaSyncFromDevice (buffer ? buffer : slot.data, dataBytes);
   }
   gRootDiagnostic.response = loadBe32 (slot.ucd + kRspOffset);
   return recordTransport ((asyncStatus == kUfsAsyncOk && *ocs == 0) ? kIOReturnSuccess : kIOReturnIOError, *ocs);
@@ -530,7 +530,7 @@ static void hostPrepareRequeue (unsigned index)
   reinterpret_cast<volatile uint32_t *> (slot.utrd)[2] = 0x0fU;
   memset (slot.ucd + kRspOffset, 0, kPrdtOffset - kRspOffset);
   if (!gListUncached) cacheCivac (slot.utrd, 32);
-  cacheCivac (slot.ucd + kRspOffset, kPrdtOffset - kRspOffset);
+  dmaSyncBidir (slot.ucd + kRspOffset, kPrdtOffset - kRspOffset);
 }
 
 // Atomic non-blocking batch take of `wanted` normal slots; returns false if held, waiters exist, or < wanted free.

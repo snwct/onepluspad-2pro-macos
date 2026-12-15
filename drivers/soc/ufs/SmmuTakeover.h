@@ -77,6 +77,20 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
                                 (read(0x1800 + 4 * p.bank) & ~1U)))) {
     p.error = "reserved context bank not bypass"; return p;
   }
+  const uint32_t asid = p.bank & 0xffU;
+  for (unsigned b = 0; b < banks; ++b) {
+    if (b == p.bank) continue;
+    const unsigned otherCb = (p.pages + b) * 4096;
+    if (!(read(otherCb) & 1U)) continue;
+    const uint32_t cbar = read(0x1000 + 4 * b);
+    if (((cbar >> 16) & 3U) == 0) continue;   // Stage-2 bank has no Stage-1 ASID.
+    const uint32_t asidMask = (read(otherCb + 0x10) & (1U << 4)) ? 0xffffU : 0xffU;
+    const uint32_t t0 = (read(otherCb + 0x24) >> 16) & asidMask;
+    const uint32_t t1 = (read(otherCb + 0x2c) >> 16) & asidMask;
+    if (t0 == asid || t1 == asid) {
+      p.error = "reserved context bank ASID already used"; return p;
+    }
+  }
   if (p.slot == 0xffffffffU) p.error = "no free stream-match group";
   return p;
 }
@@ -94,7 +108,7 @@ static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Re
   // "conflicting" is retried too: our own stream may already sit on a lower bank from an earlier run that had to fall back.
   auto retryable = [](const char *e) {
     return !__builtin_strcmp(e, "reserved context bank already used") || !__builtin_strcmp(e, "reserved context bank not bypass") ||
-           !__builtin_strcmp(e, "conflicting UFS stream mapping");
+           !__builtin_strcmp(e, "reserved context bank ASID already used") || !__builtin_strcmp(e, "conflicting UFS stream mapping");
   };
   if (!retryable(first.error)) return first;
   for (unsigned attempt = 1; attempt < kBankAttempts; ++attempt) {
@@ -137,4 +151,18 @@ static const char *attachUfsStream(const UfsSmmuPlan &p, uint16_t stream, Read r
       read(0xc00 + 4 * p.slot) != p.bank)
     return "SMMU stream mapping readback";
   return nullptr;
+}
+
+// ARM SMMUv2 AArch64 TTBR0/TTBR1 upper 32 bits (TCR2.AS = 0, 8-bit ASID):
+// bits [15:0] carry BADDR[47:32] and bits [23:16] carry the 8-bit ASID (TTBRn[55:48]).
+// SM8750 Apps SMMU has ASIDPNE=0 (TLB ASID namespace shared across context banks),
+// so every Stage-1 bank tags ASID = bank (matching VideoSmmu.h and CameraSmmuWindow.h).
+static constexpr uint32_t ufsSmmuTtbr0Hi(uint64_t tablePhys, unsigned bank)
+{
+  return (static_cast<uint32_t>(tablePhys >> 32) & 0xffffU) | ((bank & 0xffU) << 16);
+}
+
+static constexpr uint32_t ufsSmmuTtbr1Hi(unsigned bank)
+{
+  return (bank & 0xffU) << 16;
 }
