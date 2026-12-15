@@ -69,6 +69,8 @@ pub enum Cause {
     Pressure = 0,
     /// The age timer: those Volatile or Empty and idle for the given age go.
     Age = 1,
+    /// An allocation failed with device or host OOM: every idle Volatile or Empty resource goes without charging OS pressure counts.
+    Oom = 2,
 }
 
 /// Bit 8 of a `setPurgeableState:` answer: the contents were discarded and placing the resource again failed (the reason is the
@@ -143,8 +145,13 @@ impl Purge {
             match cell.sweep(cause, now, idle) {
                 Swept::Discarded(size) => {
                     bytes += size;
-                    self.counts.discarded[cause as usize].fetch_add(1, Relaxed);
-                    self.counts.discarded_bytes[cause as usize].fetch_add(size, Relaxed);
+                    if let (Some(discarded), Some(discarded_bytes)) = (
+                        self.counts.discarded.get(cause as usize),
+                        self.counts.discarded_bytes.get(cause as usize),
+                    ) {
+                        discarded.fetch_add(1, Relaxed);
+                        discarded_bytes.fetch_add(size, Relaxed);
+                    }
                     self.counts.out_bytes.fetch_add(size, Relaxed);
                 }
                 Swept::Left(why, size) => {
@@ -223,7 +230,7 @@ pub trait Kind: Sized + Send + Sync + 'static {
 impl Kind for Texture {
     type Recipe = TextureDescriptor;
     fn make(device: &Device, recipe: &TextureDescriptor) -> Result<Texture, String> {
-        device.new_texture(recipe).map_err(|error| format!("texture: {error:?}"))
+        device.new_texture(recipe).map_err(crate::objects::er("texture"))
     }
     fn state(&self, state: PurgeableState) -> Result<PurgeableState, String> {
         self.set_purgeable_state(state).map_err(|error| format!("purgeable state: {error:?}"))
@@ -237,7 +244,7 @@ impl Kind for Buffer {
     /// The length and the options. A buffer made with bytes is made again without them: its contents were discarded.
     type Recipe = (u64, ResourceOptions);
     fn make(device: &Device, recipe: &(u64, ResourceOptions)) -> Result<Buffer, String> {
-        device.new_buffer(recipe.0, recipe.1).map_err(|error| format!("buffer: {error:?}"))
+        device.new_buffer(recipe.0, recipe.1).map_err(crate::objects::er("buffer"))
     }
     fn state(&self, state: PurgeableState) -> Result<PurgeableState, String> {
         self.set_purgeable_state(state).map_err(|error| format!("purgeable state: {error:?}"))
@@ -251,7 +258,7 @@ impl Kind for Heap {
     /// The type, the size asked and the options.
     type Recipe = (HeapType, u64, ResourceOptions);
     fn make(device: &Device, recipe: &(HeapType, u64, ResourceOptions)) -> Result<Heap, String> {
-        device.new_heap(&HeapDescriptor::new(recipe.0, recipe.1, recipe.2)).map_err(|error| format!("heap: {error:?}"))
+        device.new_heap(&HeapDescriptor::new(recipe.0, recipe.1, recipe.2)).map_err(crate::objects::er("heap"))
     }
     fn state(&self, state: PurgeableState) -> Result<PurgeableState, String> {
         self.set_purgeable_state(state).map_err(|error| format!("heap purgeable state: {error:?}"))

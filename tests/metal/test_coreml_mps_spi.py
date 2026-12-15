@@ -45,7 +45,12 @@ static unsigned gFileLoads, gNoCopyCalls, gSurfaceReleases;
 static void *gLastNoCopyBase;
 static uint64_t gLastNoCopyLen;
 static std::atomic<uint64_t> gSurfaceImportsMade{0};
-static bool gFailNoCopy = false;
+static int gFailNoCopyCount = 0;
+static bool gLastDeviceOom = false;
+static bool gRelieveReturns = false;
+static unsigned gRelieveCalls = 0;
+static bool nmb_last_error_is_device_oom(void) { return gLastDeviceOom; }
+static bool relieveMemoryForOom() { ++gRelieveCalls; return gRelieveReturns; }
 
 static NSError *nbError(NSString *why) {
     return [NSError errorWithDomain:@"NativeAdrenoMetal" code:1 userInfo:@{NSLocalizedDescriptionKey: why ?: @"error"}];
@@ -65,7 +70,7 @@ static NmbBuffer *nmb_buffer_new_no_copy_releasing(
     ++gNoCopyCalls;
     gLastNoCopyBase = pointer;
     gLastNoCopyLen = length;
-    if (gFailNoCopy) return nullptr;
+    if (gFailNoCopyCount > 0) { --gFailNoCopyCount; return nullptr; }
     return new NmbBuffer{pointer, length, release, context};
 }
 static void releaseSurface(void *context, void *, uint64_t) {
@@ -73,6 +78,7 @@ static void releaseSurface(void *context, void *, uint64_t) {
     CFRelease((IOSurfaceRef)context);
 }
 
+''' + between(frontend, 'template<typename Fn>\nstatic auto retryOnDeviceOom(', '\ntemplate<typename Fn>\nstatic uint64_t retryPurgeableOnDeviceOom(') + '''
 ''' + between(frontend, 'static bool validateIOSurfaceBacking(', '\nstatic NBBuffer *surfaceBuffer(') + '''
 
 @interface NBBuffer : NSObject
@@ -163,15 +169,48 @@ int main() {
                 assert([(NBBuffer *)sbuf1 iosurface] == surf && [(NBBuffer *)sbuf2 iosurface] == surf);
                 assert(CFGetRetainCount(surf) == rcInit + 2);
 
-                // Failure path must balance CFRetain(surf) and return nil.
+                // Non-OOM failure must balance CFRetain(surf) without relief/retry and return nil.
                 const CFIndex rcBeforeFail = CFGetRetainCount(surf);
-                gFailNoCopy = true;
+                const unsigned callsBeforeFail = gNoCopyCalls;
+                gFailNoCopyCount = 1;
+                gLastDeviceOom = false;
+                gRelieveReturns = true;
+                gRelieveCalls = 0;
                 assert([dev newBufferWithIOSurface:surf] == nil);
-                gFailNoCopy = false;
+                assert(gNoCopyCalls == callsBeforeFail + 1 && gRelieveCalls == 0);
                 assert(CFGetRetainCount(surf) == rcBeforeFail);
+
+                // Device OOM with nothing reclaimed must NOT retry and must keep CFRetain balanced.
+                gFailNoCopyCount = 2;
+                gLastDeviceOom = true;
+                gRelieveReturns = false;
+                gRelieveCalls = 0;
+                assert([dev newBufferWithIOSurface:surf] == nil);
+                assert(gNoCopyCalls == callsBeforeFail + 2 && gRelieveCalls == 1);
+                assert(CFGetRetainCount(surf) == rcBeforeFail);
+
+                // Persistent device OOM after relief retries once (2 attempts) and balances both CFRetains.
+                gFailNoCopyCount = 2;
+                gLastDeviceOom = true;
+                gRelieveReturns = true;
+                gRelieveCalls = 0;
+                assert([dev newBufferWithIOSurface:surf] == nil);
+                assert(gNoCopyCalls == callsBeforeFail + 4 && gRelieveCalls == 1);
+                assert(CFGetRetainCount(surf) == rcBeforeFail);
+
+                // Transient device OOM recovered on attempt 1 retains surf exactly once for the returned buffer.
+                gFailNoCopyCount = 1;
+                gLastDeviceOom = true;
+                gRelieveReturns = true;
+                gRelieveCalls = 0;
+                id<MTLBuffer> sbuf3 = [dev newBufferWithIOSurface:surf];
+                assert(sbuf3 != nil && gNoCopyCalls == callsBeforeFail + 6 && gRelieveCalls == 1);
+                assert(CFGetRetainCount(surf) == rcBeforeFail + 1);
+                gFailNoCopyCount = 0;
+                gLastDeviceOom = false;
             }
         }
-        assert(gSurfaceReleases == 2 && CFGetRetainCount(surf) == rcInit);
+        assert(gSurfaceReleases == 3 && CFGetRetainCount(surf) == rcInit);
         CFRelease(surf);
 
         // 3. Verify ObjC type encodings against Metal.framework protocols and NBDeviceMethods-before-installAnswers precedence.

@@ -103,6 +103,9 @@ mod objects {
     pub fn set_error(error: String) {
         panic!("unexpected heap backend failure: {error}");
     }
+    pub fn er<E: std::fmt::Debug>(what: &'static str) -> impl FnOnce(E) -> String {
+        move |error| format!("{what}: {error:?}")
+    }
 }
 
 fn get<'a, T>(handle: *const T) -> Result<&'a T, String> {

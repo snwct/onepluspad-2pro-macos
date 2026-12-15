@@ -8,6 +8,8 @@
 struct NmbBuffer {};
 struct NmbTexture { NmbTextureDescriptor descriptor; };
 static unsigned viewCalls, externalBuffers, surfaceImports;
+template<typename Fn>
+static auto retryOnDeviceOom(Fn &&fn) -> decltype(fn()) { return fn(); }
 
 #include "view_formats.inc"
 

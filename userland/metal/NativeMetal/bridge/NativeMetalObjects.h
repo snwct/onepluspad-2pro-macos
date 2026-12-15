@@ -29,6 +29,8 @@ typedef struct NmbEvent NmbEvent;
 typedef struct NmbFence NmbFence;
 
 const char *nmb_last_error(void);
+/* Whether the last failed call on this thread returned Vulkan OutOfMemory(Device) or OutOfMemory(Host) (never Heap or DeviceLost). */
+bool nmb_last_error_is_device_oom(void);
 /* The bridge's embedded AIR fixtures: the runtime's own runtime_examples and kernel_function_constant_gate_fold. */
 const void *nmb_fixture_air(size_t *length);
 // The GPU scanout's half-float conversion kernel as AIR bitcode (GpuScanoutPresenter.h).
@@ -106,7 +108,8 @@ size_t nmb_device_release_kept_memory(const NmbDevice *);
  * of it lives (a view, a texture over it, a resource placed in it), neither its CPU pointer nor its GPU address was handed out, and no
  * call is inside it. Its handle stays valid: NonVolatile places it again and answers Empty, and any other use of it places it again
  * with zeroed memory. NATIVE_METAL_PURGE=0 in the environment when the device opens discards nothing.
- * nmb_device_purge: cause 0 (memory pressure) discards every such resource, cause 1 (age) those idle for idle_ms; the bytes discarded.
+ * nmb_device_purge: cause 0 (memory pressure) discards every such resource, cause 1 (age) those idle for idle_ms,
+ * cause 2 (allocation OOM) every such resource without charging OS pressure or age counts; returns the bytes discarded.
  * nmb_device_purge_pending: the resources a later call may still discard. nmb_purge_age_ms: the age to pass (the runtime's spare
  * block age). nmb_device_purge_counts, sixteen words: resources and bytes discarded by pressure, then by age; resources and bytes
  * placed again by a NonVolatile request, then by another use; Empty answers for discarded contents; bytes discarded now; bytes that
