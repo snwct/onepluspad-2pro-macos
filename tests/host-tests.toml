@@ -1800,7 +1800,7 @@ run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,unde
 name = "block-barrier"
 paths = ["drivers/common/block-io/", "drivers/common/ramblock/"]
 run = '''
-grep -q 'BlockIOQueue<NativeRamBlock, 31, false>' drivers/common/ramblock/NativeRamBlock.cpp
+grep -q 'BlockIOQueue<NativeRamBlock, kFallbackWorkers, false>' drivers/common/ramblock/NativeRamBlock.cpp
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
   -Idrivers/common/block-io drivers/common/block-io/tests/block_barrier.cpp -o "$OUT/t"
 "$OUT/t"
@@ -1810,7 +1810,7 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -
 name = "ramblock-persist-writeback"
 paths = ["drivers/common/ramblock/"]
 run = '''
-c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
   -Idrivers/common/ramblock drivers/common/ramblock/tests/persist_writeback.cpp -o "$OUT/t"
 "$OUT/t"
 '''

@@ -12,6 +12,52 @@ enum : int {
 };
 
 static constexpr unsigned kDirectMaxBatchCmds = 8;
+static constexpr unsigned kDirectMaxBatch = 4;
+
+// Acquire an optional extra staging buffer for multi-chunk pipelining without starving
+// queued or incoming fallback I/Os: refuses whenever another fallback I/O is queued
+// or taking a stage would leave zero free stages in the pool.
+static inline int directTryTakeExtraStage(uint32_t &stageFree, unsigned fallbackQueued)
+{
+  if (fallbackQueued > 0 || __builtin_popcount(stageFree) <= 1) return -1;
+  const unsigned idx = static_cast<unsigned>(__builtin_ctz(stageFree));
+  stageFree &= ~(1U << idx);
+  return static_cast<int>(idx);
+}
+
+// Post-open direct-store setup: initialize concurrent staging buffers, lazily allocate the
+// legacy single-threaded stage buffer only when directConcurrent is off, and open UNMAP
+// only after direct mode survives any lazy-stage OOM fallback.
+struct DirectStoreAttachState {
+  bool direct = false;
+  bool directFailed = false;
+  bool directConcurrent = false;
+  bool overlayActive = false;
+  bool overlayReadOnly = false;
+  bool hasStage = false;
+  bool storeUnmapOpened = false;
+};
+
+template<class Ops>
+static inline bool directAttachFinish(DirectStoreAttachState &st, Ops &ops)
+{
+  if (st.direct && !st.directFailed && st.overlayActive && !st.overlayReadOnly) {
+    st.directConcurrent = ops.initDirectStages();
+  }
+  bool stageOom = false;
+  if (st.overlayActive && !st.directConcurrent && !st.hasStage && (st.direct || !st.overlayReadOnly)) {
+    st.hasStage = ops.allocLegacyStage();
+    if (!st.hasStage) {
+      st.overlayActive = false;
+      st.direct = false;
+      stageOom = true;
+    }
+  }
+  if (st.direct && !st.directFailed && st.overlayActive && !st.overlayReadOnly) {
+    st.storeUnmapOpened = ops.openStoreUnmap();
+  }
+  return !stageOom;
+}
 
 // Non-blocking multi-command async request coordinator for zero-copy physical-page I/O.
 // Tracks sub-command completion with a submitter guard (+1) for multi-command batches so
@@ -102,14 +148,13 @@ static uint64_t directDiskIOConcurrent(const Seed &seed, const persist::Overlay 
     // Multi-chunk async pipeline for aligned whole-page reads/writes spanning >1 stage (e.g. 4 MiB QD1).
     if (!batchDisabled && !skipBatchOnce && skip == 0 &&
         length - done > static_cast<uint64_t>(env.stagePages(primaryStage)) * 4096 && env.canAsyncBatch()) {
-      static constexpr unsigned kMaxBatch = 4;
-      BatchItem batch[kMaxBatch];
+      BatchItem batch[kDirectMaxBatch];
       unsigned count = 0;
       uint64_t cursorDone = done;
       uint64_t cursorIndex = index;
       bool canBatch = true;
 
-      while (count < kMaxBatch && length - cursorDone >= 4096) {
+      while (count < kDirectMaxBatch && length - cursorDone >= 4096) {
         unsigned stIdx = count == 0 ? primaryStage : 0;
         if (count > 0) {
           int extra = env.tryTakeExtraStage();
