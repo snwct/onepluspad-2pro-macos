@@ -151,3 +151,4 @@ local/arm64-pmap-remove-batch.patch
 local/host-vm-stats-count-ratelimit.patch
 local/config-adopt-macos-vm-options-and-encrypted-swap.patch
 local/vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch
+local/vm-scale-compressor-free-reserved-limit-4k-parity.patch
