@@ -83,7 +83,6 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
         status=buffers_[i].allocate(kBytes[i],bits,true,kBytes[i]);
         if(!status)status=buffers_[i].makeWriteCombined();
     }
-    if(!status && !(alias_scratch_=IONewData(uint32_t,AliasScratchEntries)))status=kIOReturnNoMemory;
     if(!status) {
         step(Prepare);
         if(paged_) {
@@ -92,7 +91,6 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
             if(config.cap_bytes)pc.cap_bytes=config.cap_bytes;
             if(config.reserve_bytes)pc.reserve_bytes=config.reserve_bytes;
             if(pc.reserve_bytes>=pc.cap_bytes)pc.reserve_bytes=pc.cap_bytes/4;
-            pc.alias_scratch=alias_scratch_;pc.alias_scratch_entries=AliasScratchEntries;
             uint64_t root=0;
             status=vm_.preparePaged(pc,&root);
             /* UniXNU-piano (gpu/slots2): the aperture's fallback chain, 512 -> 64 -> 16 -> 4 GiB, for a paged space the VM refused
@@ -110,7 +108,6 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
             if(!status)status=smmu_.preparePaged(root,aperture_,leaves,config.bank,config.asid,4000,bits,inputBits());
         } else {
         status=smmu_.prepare(&tables_,0,0,aperture_,size_t(aperture_/4096),config.bank,config.asid,4000,bits,inputBits());
-        if(!status)smmu_.setAliasScratch(alias_scratch_,AliasScratchEntries);
         }
         if(!status)status=smmu_.setUpperGuard(guard_.spans()[0].physical);
     }

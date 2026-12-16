@@ -3,6 +3,7 @@
 #include "XnuMemoryFixture.h"
 #include "A830SmmuModel.h"
 #include "NativeAdrenoVm.h"
+#include "NativeAdrenoMeter.h"
 #include "NativeAdrenoSmmuContext.h"
 #include <atomic>
 #include <chrono>
@@ -44,7 +45,6 @@ struct PagedVmHarness {
     NativeAdrenoVm vm;
     NativeAdrenoSmmuContext smmu;
     uint64_t root = 0;
-    std::vector<uint32_t> scratch = std::vector<uint32_t>(size_t(1) << 16);
 
     void up(uint64_t cap = 4ULL * GiB) {
         gModel.boot(91);
@@ -56,8 +56,9 @@ struct PagedVmHarness {
         c.aperture = 64ULL * GiB;
         c.cap_bytes = cap;
         c.reserve_bytes = 256ULL * MiB;
-        c.alias_scratch = scratch.data();
-        c.alias_scratch_entries = scratch.size();
+        // Production NativeAdrenoGpuContext leaves alias_scratch null in paged mode (reclaiming 2 MiB permanent heap).
+        c.alias_scratch = nullptr;
+        c.alias_scratch_entries = 0;
         CHECK(vm.preparePaged(c, &root) == kIOReturnSuccess);
         CHECK(smmu.preparePaged(root, c.aperture, size_t(c.aperture / PG), 0, 1, 4000, c.output_bits, c.input_bits) == kIOReturnSuccess);
         NativeAdrenoSmmuBinding b{&gProg, smmu.configHandle(), 0, A830SmmuModel::cb(0), gRoutes, 2};
@@ -372,6 +373,66 @@ void testScaleNoLinearScan() {
     }
     h.down();
 }
+
+void testNonPagedOnDemandAliasScratch() {
+    // Non-paged VM without permanent alias_scratch allocates transient scratch on demand sized to actual spans,
+    // restores arena->alias_scratch to nullptr after every check, and falls back safely under metadata OOM.
+    for (const bool oomFallback : {false, true}) {
+        for (const uint32_t kopt : {uint32_t(NativeAdrenoKoptAll), uint32_t(NativeAdrenoKoptAll & ~NativeAdrenoKoptAliasOnce)}) {
+            native_adreno_kopt = kopt;
+            resetFixture(0x800000000ULL);
+            gModel.boot(91);
+            gTableIo = gModel.io;
+            gProg = {nullptr, &gTableIo, 0x4C017E18, 0x40000015, 0x5511, pUnused, pUnusedProg, pUnused, pVerify, pFault, pUnusedDis};
+
+            NativeAdrenoMemory tables;
+            CHECK(tables.allocate(1027u * PG, 36, true, 1027u * PG) == kIOReturnSuccess);
+            NativeAdrenoSmmuContext smmu;
+            CHECK(smmu.prepare(&tables, 0, 0, 2ULL * GiB, (2ULL * GiB) / PG, 0, 1, 4000, 36, 32) == kIOReturnSuccess);
+            CHECK(smmu.arena()->alias_scratch == nullptr && smmu.arena()->alias_scratch_entries == 0);
+            NativeAdrenoSmmuBinding binding{&gProg, smmu.configHandle(), 0, A830SmmuModel::cb(0), gRoutes, 2};
+            NativeAdrenoVmRegion lower{&tables, smmu.arenaHandle(), smmu.stateHandle()};
+            NativeAdrenoVm vm;
+            CHECK(vm.attach(binding, &lower, nullptr, 1024, 1024) == kIOReturnSuccess);
+            CHECK(vm.reserveWindow(0, 0x100000) == kIOReturnSuccess);
+
+            NativeAdrenoMemory imp1, impConflict, impDisjoint, impBig;
+            importAt(imp1, 0x900000000ULL, 16);
+            importAt(impConflict, imp1.spans()[5].physical, 8);
+            importAt(impDisjoint, 0x920000000ULL, 16);
+            importAt(impBig, 0x940000000ULL, 32);   // > imp1.spanCount(): exercises !indexNew (indexing existing ranges)
+
+            uint64_t h1 = 0, hBad = 0, hGood = 0, hBig = 0;
+            CHECK(vm.map(&imp1, 0, 0x20000000ULL, 3, 0, 2, &h1) == kIOReturnSuccess);
+
+            fixture.metadata_fail = oomFallback;
+            CHECK(vm.map(&impConflict, 0, 0x21000000ULL, 3, 1, 3, &hBad) == kIOReturnBadArgument);
+            CHECK(hBad == 0 && !vm.poisoned());
+            CHECK(smmu.arena()->alias_scratch == nullptr && smmu.arena()->alias_scratch_entries == 0);
+
+            CHECK(vm.map(&impDisjoint, 0, 0x22000000ULL, 3, 1, 3, &hGood) == kIOReturnSuccess);
+            CHECK(hGood != 0 && !vm.poisoned());
+            CHECK(smmu.arena()->alias_scratch == nullptr && smmu.arena()->alias_scratch_entries == 0);
+
+            CHECK(vm.map(&impBig, 0, 0x23000000ULL, 3, 1, 3, &hBig) == kIOReturnSuccess);
+            CHECK(hBig != 0 && !vm.poisoned());
+            CHECK(smmu.arena()->alias_scratch == nullptr && smmu.arena()->alias_scratch_entries == 0);
+            fixture.metadata_fail = false;
+
+            CHECK(vm.unmap(hBig) == kIOReturnSuccess);
+            CHECK(vm.unmap(hGood) == kIOReturnSuccess);
+            CHECK(vm.unmap(h1) == kIOReturnSuccess);
+            CHECK(vm.detach() == kIOReturnSuccess);
+            CHECK(impBig.release() == kIOReturnSuccess);
+            CHECK(impDisjoint.release() == kIOReturnSuccess);
+            CHECK(impConflict.release() == kIOReturnSuccess);
+            CHECK(imp1.release() == kIOReturnSuccess);
+            CHECK(tables.retireAfterQuiescence() == kIOReturnSuccess);
+            CHECK(tables.release() == kIOReturnSuccess);
+        }
+    }
+    native_adreno_kopt = NativeAdrenoKoptAll;
+}
 } // namespace
 
 int main() {
@@ -379,5 +440,6 @@ int main() {
     testOomCleanFailure();
     testConcurrentGrowAlias();
     testScaleNoLinearScan();
+    testNonPagedOnDemandAliasScratch();
     return 0;
 }

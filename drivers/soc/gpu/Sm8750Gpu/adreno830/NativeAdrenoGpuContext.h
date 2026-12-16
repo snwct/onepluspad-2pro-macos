@@ -54,9 +54,6 @@ class NativeAdrenoGpuContext final {
     uint64_t handles_[GpuBufferCount]{};
     NativeAdrenoSmmuContext smmu_;
     NativeAdrenoVm vm_;
-    /* The alias checks' sort scratch: one entry per range of the smaller compared side, which is never more than the VM's 262144
-     * table ranges: AliasScratchEntries whatever the aperture (half the 4 GiB aperture's leaves, an eighth of the 16 GiB one's). */
-    uint32_t *alias_scratch_=nullptr;
     uint64_t aperture_=0;
     unsigned output_bits_=0;
     uint32_t pool_mib_=0;
@@ -64,9 +61,8 @@ class NativeAdrenoGpuContext final {
 public:
     enum Step : uint32_t {Allocate=1,Prepare,Program,Attach,Lpac,VmAttach,Map,Ready};
     /* 4 GiB with a 32-bit input: 1 L1 + 4 L2 + 2048 L3 pages; 2 GiB: 1 + 2 + 1024; 16 GiB with a 34-bit input: 1 + 16 + 8192, 32 MiB
-     * (ARCHITECTURE 4.6.1). The alias scratch holds one entry per range of the smaller compared side: never more than the VM's
-     * 262144 table ranges, whatever the aperture. */
-    enum : size_t {TablePages=2053,TablePages2G=1027,TablePages16G=8209,TablePages64G=32833,AliasScratchEntries=size_t(1)<<19};
+     * (ARCHITECTURE 4.6.1). Alias-check scratch is allocated transiently on demand in non-paged mode (paged mode uses per-PFN buckets). */
+    enum : size_t {TablePages=2053,TablePages2G=1027,TablePages16G=8209,TablePages64G=32833};
     NativeAdrenoGpuContext()=default;
     NativeAdrenoGpuContext(const NativeAdrenoGpuContext &)=delete;
     NativeAdrenoGpuContext &operator=(const NativeAdrenoGpuContext &)=delete;

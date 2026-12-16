@@ -344,14 +344,26 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
     const bool indexNew=memory->spanCount()<=other;
     const size_t smaller=indexNew?memory->spanCount():other;
     uint32_t *order=a->alias_scratch;
-    if(order && smaller<=a->alias_scratch_entries) {
+    uint32_t *transient=nullptr;
+    size_t transient_entries=0;
+    if(!order || smaller>a->alias_scratch_entries) {
+        if(smaller && smaller<=UINT32_MAX) {
+            transient=NativeAdrenoNewMeta(uint32_t,smaller);
+            if(transient) {order=transient;transient_entries=smaller;}
+        }
+    }
+    const size_t capacity=transient?transient_entries:a->alias_scratch_entries;
+    if(order && smaller<=capacity) {
+        IOReturn status=kIOReturnSuccess;
         if(indexNew) {
             for(size_t i=0;i<smaller;++i)order[i]=(uint32_t)i;
             NativeAdrenoPhysicalIndex index(memory->spans(),order,smaller);
             for(size_t i=0;i<spanCount();++i) {
                 const auto &r=ranges_[i];
-                if(aliasClass(r.permissions,r.writeback,r.shareability)!=mine && index.overlaps(r.physical,r.bytes))
-                    return VM_REFUSE(Alias,kIOReturnBadArgument,r.physical,r.iova,mine,memory);
+                if(aliasClass(r.permissions,r.writeback,r.shareability)!=mine && index.overlaps(r.physical,r.bytes)) {
+                    status=VM_REFUSE(Alias,kIOReturnBadArgument,r.physical,r.iova,mine,memory);
+                    break;
+                }
             }
         } else {
             size_t n=0;
@@ -359,12 +371,15 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
                 if(aliasClass(ranges_[i].permissions,ranges_[i].writeback,ranges_[i].shareability)!=mine)order[n++]=(uint32_t)i;
             NativeAdrenoPhysicalIndex index(ranges_,order,n);
             for(size_t j=0;j<memory->spanCount();++j)
-                if(index.overlaps(memory->spans()[j].physical,memory->spans()[j].bytes))
-                    return VM_REFUSE(Alias,kIOReturnBadArgument,memory->spans()[j].physical,0,mine,memory);
+                if(index.overlaps(memory->spans()[j].physical,memory->spans()[j].bytes)) {
+                    status=VM_REFUSE(Alias,kIOReturnBadArgument,memory->spans()[j].physical,0,mine,memory);
+                    break;
+                }
         }
-        return kIOReturnSuccess;
+        if(transient)NativeAdrenoDeleteMeta(transient,uint32_t,transient_entries);
+        return status;
     }
-    /* Small/unconfigured callers retain the conservative allocation-free path. */
+    /* Allocation-free fallback when transient scratch cannot be allocated. */
     for(size_t i=0;i<spanCount();++i) {
         const ArmSmmu4KRange &r=ranges_[i];
         if(aliasClass(r.permissions,r.writeback,r.shareability)==mine)continue;
@@ -527,11 +542,36 @@ IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uin
     /* preflight checked a map that is not exclusive against every other class's range of both regions, the alias rule of the table
      * transaction's own pass (same classes, same overlap), so that pass would sort them all again for the same answer, under this
      * lock, which every submission waits for (upstream Adreno740 a087fca: 3.56 ms a map, 79% of all map time). pagani-gpu-kopt bit 2. */
-    const ArmSmmu4KStatus status=exclusive || NativeAdrenoKoptOn(NativeAdrenoKoptAliasOnce)?
+    const bool runBatchAlias=!(exclusive || NativeAdrenoKoptOn(NativeAdrenoKoptAliasOnce));
+    uint32_t *transientAlias=nullptr;
+    ArmSmmu4KLiveArena lowerArenaCopy{},highArenaCopy{};
+    if(runBatchAlias && spans && spans<=UINT32_MAX) {
+        const bool needLower=lower.arena && (!lower.arena->alias_scratch || spans>lower.arena->alias_scratch_entries);
+        const bool needHigh=high.arena && (!high.arena->alias_scratch || spans>high.arena->alias_scratch_entries);
+        if(needLower || needHigh) {
+            transientAlias=NativeAdrenoNewMeta(uint32_t,spans);
+            if(transientAlias) {
+                if(needLower) {
+                    lowerArenaCopy=*lower.arena;
+                    lowerArenaCopy.alias_scratch=transientAlias;
+                    lowerArenaCopy.alias_scratch_entries=spans;
+                    lower.arena=&lowerArenaCopy;
+                }
+                if(needHigh) {
+                    highArenaCopy=*high.arena;
+                    highArenaCopy.alias_scratch=transientAlias;
+                    highArenaCopy.alias_scratch_entries=spans;
+                    high.arena=&highArenaCopy;
+                }
+            }
+        }
+    }
+    const ArmSmmu4KStatus status=!runBatchAlias?
         ArmSmmu4KLiveMapContextBatchExclusive(&io_,bank_,context_,lower.arena?&lower:nullptr,
             high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,budget_,&update):
         ArmSmmu4KLiveUpdateContextBatch(&io_,bank_,context_,lower.arena?&lower:nullptr,
             high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,1,budget_,&update);
+    if(transientAlias)NativeAdrenoDeleteMeta(transientAlias,uint32_t,spans);
     if(status)return fail(status);
     clock.lap(0,3);
     insert(spans,upper);record->mapped_spans=spans;result_.completed_spans=spans;
