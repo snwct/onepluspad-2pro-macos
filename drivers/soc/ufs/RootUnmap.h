@@ -77,6 +77,7 @@ static inline void ufsUnmapCommand (uint8_t cdb[10], uint8_t list[kUfsUnmapListB
 static inline bool ufsUnmapAllowed (const uint8_t *cdb, const uint8_t *list, uint32_t dataBytes, uint64_t floor, uint64_t end,
                                     uint64_t *lba, uint32_t *blocks)
 {
+  if (!cdb || !list) return false;
   if (cdb[0] != 0x42 || dataBytes != kUfsUnmapListBytes || ufsBe16 (cdb + 7) != kUfsUnmapListBytes) return false;
   for (unsigned i = 1; i < 7; ++i) if (cdb[i]) return false;   // ANCHOR clear, group 0
   if (cdb[9] || ufsBe16 (list) != kUfsUnmapListBytes - 2 || ufsBe16 (list + 2) != 16 || ufsBe32 (list + 4) || ufsBe32 (list + 20))

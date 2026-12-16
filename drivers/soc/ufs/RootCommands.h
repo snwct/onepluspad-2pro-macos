@@ -33,9 +33,12 @@ static void hostSlotGeometryRegionA (unsigned count)
 {
   for (unsigned e = 0; e < 32; ++e) gEntrySlot[e] = -1;
   gListUncached = false;
-  for (unsigned s = 0; s < count && s < kRegionSlots; ++s)
+  for (unsigned s = 0; s < count && s < kRegionSlots; ++s) {
+    const bool hasBounce = ufsSlotHasBounce (s);
     hostSlotGeometry (s, gHost.virt + ufsSlotUtrdOffset (s), ufsSlotEntry (s), gHost.virt + ufsSlotUcdOffset (s),
-                      gHost.phys + ufsSlotUcdOffset (s), gHost.virt + ufsSlotDataOffset (s), gHost.phys + ufsSlotDataOffset (s));
+                      gHost.phys + ufsSlotUcdOffset (s), hasBounce ? gHost.virt + ufsSlotDataOffset (s) : nullptr,
+                      hasBounce ? gHost.phys + ufsSlotDataOffset (s) : 0);
+  }
 }
 
 static UfsSlot ufsSlot (unsigned index) { return gSlotGeom[index]; }
@@ -122,7 +125,7 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
       // pages: what is checked here is what the controller sends), and they must lie in the window's page area.
       uint64_t lba = 0;
       uint32_t blocks = 0;
-      if (prds || !gStoreUnmapFloor ||
+      if (prds || !slot.data || !gStoreUnmapFloor ||
           !ufsUnmapAllowed (cdb, slot.data, dataBytes, gStoreRegionFirst + gStoreUnmapFloor, gStoreRegionFirst + gStoreRegionBlocks,
                             &lba, &blocks) ||
           !gAllowedData.contains (lba, blocks)) return kIOReturnNotWritable;
@@ -141,6 +144,7 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
   }
   if (prds > kMaxPrds || (prds && !buffer && !dataSynced) || (dataSynced && (!prds || buffer || (direction != 1 && direction != 2))))
     return kIOReturnBadArgument;
+  if (dataBytes && !prds && (!slot.data || !slot.dataPhys)) return kIOReturnBadArgument;
   if (!timeoutUs || dataBytes > (prds ? kXferMax : kDataMax) || (dataBytes & 3) ||
       (dataBytes ? (direction != 1 && direction != 2) : direction != 0)) return kIOReturnBadArgument;
   if (!hostSlotClear (slot)) return kIOReturnNotReady;
@@ -362,7 +366,8 @@ static IOReturn hostScsiPrepare (const UfsSlot &slot, uint8_t lun, const uint8_t
 {
   *scsiStatus = 0xffff;
   if (!cdb || !cdbLength || cdbLength > 16 || dataBytes > (prds ? kXferMax : kDataMax) || direction > 2 ||
-      (dataBytes & 3) || (dataBytes ? !direction : direction)) return kIOReturnBadArgument;
+      (dataBytes & 3) || (dataBytes ? !direction : direction) ||
+      (dataBytes && !prds && (!slot.data || !slot.dataPhys))) return kIOReturnBadArgument;
   if (!hostClearUcd (slot)) return kIOReturnNotReady;
   uint8_t *ucd = slot.ucd;
   const uint8_t tag = static_cast<uint8_t> (slot.entry);
@@ -463,8 +468,8 @@ static IOReturn hostQueryRead (uint8_t opcode, uint8_t idn, uint32_t *value) { r
 // UfsSlotPool manages the 31 normal data slots (0..30) and reserves slot 31 for the error handler's own commands.
 static UfsSlotPool gSlotPool;
 static IOLock *gSlotLock = nullptr;
-// With the pool empty, takers queue in arrival order and a freed slot goes straight to the oldest of them (no thread can be passed over).
-struct UfsSlotWaiter { UfsSlotWaiter *next; int slot; };
+// With the pool empty (or slot 0 busy for a bounce command), takers queue in arrival order; freed slot 0 serves the oldest
+// bounce waiter first (preventing starvation), then any normal waiter, while non-bounce slots 1..30 serve normal waiters only.
 static UfsSlotWaiter *gSlotWaitHead = nullptr, *gSlotWaitTail = nullptr;
 // Queue hold for system sleep (RootPower.h, native-ufs-suspend=1; under gSlotLock).
 static bool gHostHeld = false;
@@ -476,8 +481,7 @@ static void hostSlotsInit (unsigned count, IOLock *lock)
   gSlotLock = lock;
 }
 
-// Returns the slot to use; *pooled says whether it must be given back.
-static UfsSlot hostSlotTake (bool *pooled)
+static UfsSlot hostSlotTakeImpl (bool *pooled, bool needBounce)
 {
   *pooled = false;
   IOLockLock (gSlotLock);
@@ -486,14 +490,13 @@ static UfsSlot hostSlotTake (bool *pooled)
     IOLockSleep (gSlotLock, &gHostHeld, THREAD_UNINT);
   }
   unsigned index;
-  const int got = gSlotPool.tryAlloc (false);
+  const int got = needBounce ? gSlotPool.tryAllocBounce (false) : gSlotPool.tryAlloc (false);
   if (got >= 0) {
     index = static_cast<unsigned> (got);
   } else {
     ++gSlotPool.waits;
-    UfsSlotWaiter waiter = { nullptr, -1 };
-    if (gSlotWaitTail) gSlotWaitTail->next = &waiter; else gSlotWaitHead = &waiter;
-    gSlotWaitTail = &waiter;
+    UfsSlotWaiter waiter = { nullptr, -1, needBounce };
+    ufsSlotWaitPush (gSlotWaitHead, gSlotWaitTail, &waiter);
     while (waiter.slot < 0) IOLockSleep (gSlotLock, &waiter, THREAD_UNINT);
     index = static_cast<unsigned> (waiter.slot);
     if (++gSlotPool.busy > gSlotPool.peak) gSlotPool.peak = gSlotPool.busy;
@@ -503,14 +506,17 @@ static UfsSlot hostSlotTake (bool *pooled)
   return ufsSlot (index);
 }
 
+// Returns the slot to use; *pooled says whether it must be given back.
+static UfsSlot hostSlotTake (bool *pooled) { return hostSlotTakeImpl (pooled, false); }
+// Exclusively acquires slot 0 (the sole bounce-buffer slot) for non-PRD transfers.
+static UfsSlot hostSlotTakeBounce (bool *pooled) { return hostSlotTakeImpl (pooled, true); }
+
 static void hostSlotGive (const UfsSlot &slot, bool pooled)
 {
   if (!pooled) return;
   IOLockLock (gSlotLock);
-  if (UfsSlotWaiter *waiter = gSlotWaitHead) {
+  if (UfsSlotWaiter *waiter = ufsSlotWaitPopForSlot (gSlotWaitHead, gSlotWaitTail, slot.index)) {
     if (gSlotPool.busy) --gSlotPool.busy;
-    gSlotWaitHead = waiter->next;
-    if (!gSlotWaitHead) gSlotWaitTail = nullptr;
     waiter->slot = static_cast<int> (slot.index);
     IOLockWakeup (gSlotLock, waiter, true);
   } else {
@@ -594,7 +600,7 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
     return kIOReturnSuccess;
   }
   bool pooled;
-  const UfsSlot slot = hostSlotTake (&pooled);
+  UfsSlot slot = hostSlotTake (&pooled);
   UfsPrd *prd = gSlotPrds[slot.index];
   const unsigned prds = hostBuildPrds (dst, uint64_t (blocks) * 4096, prd);
   if (!prds && blocks > kDataMax / 4096) {
@@ -606,6 +612,11 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
       if (status != kIOReturnSuccess) return status;
     }
     return kIOReturnSuccess;
+  }
+  if (!prds && !slot.data) {
+    // Only slot 0 owns a bounce buffer; drop the non-bounce slot before waiting so no thread holds two slots.
+    hostSlotGive (slot, pooled);
+    slot = hostSlotTakeBounce (&pooled);
   }
   gRootDiagnostic.lba = lba;
   uint8_t cdb[10] = { 0x28, 0, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
@@ -719,7 +730,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
     return kIOReturnBadArgument;
   }
   bool pooled;
-  const UfsSlot slot = hostSlotTake (&pooled);
+  UfsSlot slot = hostSlotTake (&pooled);
   UfsPrd *prd = gSlotPrds[slot.index];
   const unsigned prds = hostBuildPrds (src, uint64_t (blocks) * 4096, prd);
   if (!prds && blocks > kDataMax / 4096) {
@@ -730,6 +741,10 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
       if (status != kIOReturnSuccess) return status;
     }
     return kIOReturnSuccess;
+  }
+  if (!prds && !slot.data) {
+    hostSlotGive (slot, pooled);
+    slot = hostSlotTakeBounce (&pooled);
   }
   gRootDiagnostic.lba = lba;
   if (!prds) memcpy (slot.data, src, blocks * 4096U);
@@ -890,9 +905,9 @@ static IOReturn hostStoreSubmitAsync (bool write, bool fua, uint64_t lba, uint32
   const UfsSlot slot = hostSlotTake (&pooled);
   UfsPrd *prd = gSlotPrds[slot.index];
   const unsigned prds = hostBuildPrds (buf, dataBytes, prd);
-  // Single-command async requires zero-copy PRDs beyond kDataMax; report Unsupported so
-  // callers fall back to the chunked synchronous path instead of flagging a store error.
-  if (!prds && dataBytes > kDataMax) {
+  // Single-command async requires zero-copy PRDs when the slot has no bounce buffer (slots 1..31) or
+  // beyond kDataMax; report Unsupported so callers fall back to the chunked synchronous path cleanly.
+  if (!prds && (!slot.data || dataBytes > kDataMax)) {
     hostSlotGive (slot, pooled);
     return kIOReturnUnsupported;
   }
@@ -1051,7 +1066,7 @@ static IOReturn hostUnmap4k (uint64_t lba, uint32_t blocks, uint32_t *scsi)
 #else
   if (!gHost.ready || !blocks) return kIOReturnBadArgument;
   bool pooled;
-  const UfsSlot slot = hostSlotTake (&pooled);
+  const UfsSlot slot = hostSlotTakeBounce (&pooled);
   gRootDiagnostic.lba = lba;
   uint8_t cdb[10];
   ufsUnmapCommand (cdb, slot.data, lba, blocks);
@@ -1077,7 +1092,7 @@ static IOReturn hostScsiReadShort (uint8_t lun, const uint8_t *cdb, unsigned cdb
   *scsi = 0xffff;
   if (!gHost.ready || !dst || !bytes || bytes > kDataMax || (bytes & 3)) return kIOReturnBadArgument;
   bool pooled;
-  const UfsSlot slot = hostSlotTake (&pooled);
+  const UfsSlot slot = hostSlotTakeBounce (&pooled);
   IOReturn status;
   bool live = false;
   unsigned errors = 0;

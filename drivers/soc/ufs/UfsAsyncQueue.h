@@ -48,22 +48,34 @@ struct UfsSlotPool {
   bool isIdle () const { return freeMask == poolMask && busy == 0; }
   unsigned freeCount () const { return static_cast<unsigned> (__builtin_popcount (freeMask)); }
 
-  // Non-blocking allocation from the normal pool. Returns -1 when held or exhausted.
+  // Non-blocking allocation from the normal pool. Prefers non-bounce slots 1..30 so zero-copy I/O
+  // does not contend with slot-0 bounce commands; falls back to slot 0 only when 1..30 are exhausted.
   int tryAlloc (bool held = false)
   {
     if (held || !freeMask) return -1;
-    const unsigned idx = static_cast<unsigned> (__builtin_ctz (freeMask));
+    const uint32_t nonBounce = freeMask & ~1U;
+    const unsigned idx = static_cast<unsigned> (__builtin_ctz (nonBounce ? nonBounce : freeMask));
     freeMask &= ~(1U << idx);
     if (++busy > peak) peak = busy;
     return static_cast<int> (idx);
   }
 
-  // Atomic all-or-nothing batch allocation of `wanted` normal slots.
+  // Non-blocking allocation of slot 0 (the bounce-capable slot). Returns 0 if free, else -1.
+  int tryAllocBounce (bool held = false)
+  {
+    if (held || !(freeMask & 1U)) return -1;
+    freeMask &= ~1U;
+    if (++busy > peak) peak = busy;
+    return 0;
+  }
+
+  // Atomic all-or-nothing batch allocation of `wanted` normal slots, preferring non-bounce slots 1..30.
   bool tryAllocBatch (unsigned wanted, unsigned *outSlots, bool held = false)
   {
     if (held || !wanted || wanted > poolCount () || freeCount () < wanted) return false;
     for (unsigned i = 0; i < wanted; ++i) {
-      const unsigned idx = static_cast<unsigned> (__builtin_ctz (freeMask));
+      const uint32_t nonBounce = freeMask & ~1U;
+      const unsigned idx = static_cast<unsigned> (__builtin_ctz (nonBounce ? nonBounce : freeMask));
       freeMask &= ~(1U << idx);
       outSlots[i] = idx;
     }
@@ -82,6 +94,40 @@ struct UfsSlotPool {
     return true;
   }
 };
+
+// Waiter node and handoff helpers shared between RootCommands.h and host tests.
+// Freed slot 0 serves the oldest bounce waiter first (preventing starvation under 31-slot load),
+// then any normal waiter; non-bounce slots 1..30 serve normal waiters only.
+struct UfsSlotWaiter {
+  UfsSlotWaiter *next;
+  int slot;
+  bool needBounce;
+};
+
+static inline void ufsSlotWaitPush (UfsSlotWaiter *&head, UfsSlotWaiter *&tail, UfsSlotWaiter *waiter)
+{
+  waiter->next = nullptr;
+  if (tail) tail->next = waiter; else head = waiter;
+  tail = waiter;
+}
+
+static inline UfsSlotWaiter *ufsSlotWaitPopForSlot (UfsSlotWaiter *&head, UfsSlotWaiter *&tail, unsigned slotIndex)
+{
+  auto unlink = [&](UfsSlotWaiter *prev, UfsSlotWaiter *cur) {
+    if (prev) prev->next = cur->next; else head = cur->next;
+    if (tail == cur) tail = prev;
+    cur->next = nullptr;
+    return cur;
+  };
+  if (slotIndex == 0) {
+    for (UfsSlotWaiter *prev = nullptr, *cur = head; cur; prev = cur, cur = cur->next)
+      if (cur->needBounce) return unlink (prev, cur);
+    return head ? unlink (nullptr, head) : nullptr;
+  }
+  for (UfsSlotWaiter *prev = nullptr, *cur = head; cur; prev = cur, cur = cur->next)
+    if (!cur->needBounce) return unlink (prev, cur);
+  return nullptr;
+}
 
 // Legacy Single-DoorBell (SDB) queue backend for UFSHCI.
 // Mmio supplies: uint32_t read32(unsigned offset) (ordered with a read barrier, matching Linux readl/__iormb),

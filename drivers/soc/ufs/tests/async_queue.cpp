@@ -11,6 +11,7 @@
 //   7. CPU exit-latency QoS hold/linger/quiesce/resume state machine
 #include "../UfsAsyncQueue.h"
 #include "../UfsCpuQos.h"
+#include "../RootUnmap.h"
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -179,6 +180,14 @@ static void testTransportLayoutPrdCapacity ()
   static_assert ((kUcdStride - kPrdtOffset) / 16 == 256, "need 256 PRDs per UCD");
   static_assert (kRegionBDataOffset >= kRegionSlots * kUcdStride, "Region B overlap");
   static_assert ((kRegionBDataOffset & 4095) == 0, "Region B data not page aligned");
+  // Only slot 0 owns a 128 KiB bounce buffer; slots 1..31 carry UCDs only (saving 31 x 128 KiB = 3.875 MiB).
+  static_assert (ufsSlotHasBounce (0) && ufsSlotDataOffset (0) == kDataOffset, "slot 0 keeps bounce buffer");
+  static_assert (kDmaBytes == 221184U && kRegionBBytes == 81920U, "compact Region A + Region B without slots 1..31 bounce");
+  static_assert (kDmaBytes + kRegionBBytes == 303104U, "total contiguous DMA stays under 296 KiB");
+  for (unsigned s = 1; s < kSlots; ++s) {
+    assert (!ufsSlotHasBounce (s));
+    if (s < kRegionSlots) assert (ufsSlotDataOffset (s) == 0);
+  }
 }
 
 static void testRead10RangeBounds ()
@@ -214,6 +223,9 @@ static void testSlotPoolAndRecoverySlot ()
     assert (s >= 0 && s < 31);
     assert (!seen[s]);
     seen[s] = true;
+    // Non-bounce slots 1..30 must be preferred before falling back to bounce slot 0.
+    if (i < 30) assert (s >= 1 && s <= 30);
+    else assert (s == 0);
   }
   // Recovery slot 31 must never be handed out by normal allocation.
   assert (!seen[31]);
@@ -225,38 +237,109 @@ static void testSlotPoolAndRecoverySlot ()
   // Freeing recovery slot 31 through normal pool must be refused.
   assert (!pool.free (31));
 
-  // Free out of order and re-allocate.
+  // Free out of order and re-allocate: non-bounce slot 17 must be allocated before bounce slot 0.
   assert (pool.free (17));
   assert (!pool.free (17)); // double-free rejected
   assert (pool.free (0));
   assert (pool.tryAlloc (true) == -1); // held refuses allocation
-  assert (pool.tryAlloc (false) == 0);
   assert (pool.tryAlloc (false) == 17);
+  assert (pool.tryAlloc (false) == 0);
   assert (pool.tryAlloc (false) == -1);
 
   for (unsigned i = 0; i < 31; ++i) assert (pool.free (i));
   assert (pool.isIdle ());
   assert (pool.recoverySlot == 31);
 
-  // Atomic all-or-nothing batch allocation.
+  // Atomic all-or-nothing batch allocation prefers non-bounce slots 1..30 and takes slot 0 only last.
   unsigned batch[8] = {};
   assert (!pool.tryAllocBatch (0, batch, false));
   assert (!pool.tryAllocBatch (4, batch, true)); // held refuses
   assert (pool.freeCount () == 31);
   assert (pool.tryAllocBatch (4, batch, false));
   assert (pool.freeCount () == 27 && pool.busy == 4);
-  for (unsigned i = 0; i < 4; ++i) assert (batch[i] < 31);
+  for (unsigned i = 0; i < 4; ++i) assert (batch[i] >= 1 && batch[i] < 31);
+  // Slot 0 remains immediately available for concurrent bounce commands after non-bounce batch allocation.
+  assert (pool.freeMask & 1U);
   // Requesting more than free must fail atomically without leaking slots.
   unsigned big[31] = {};
   assert (!pool.tryAllocBatch (28, big, false));
   assert (pool.freeCount () == 27 && pool.busy == 4);
   assert (pool.tryAllocBatch (27, big, false));
   assert (pool.freeCount () == 0 && pool.busy == 31);
-  // Ensure recovery slot 31 was never returned in any batch.
-  for (unsigned i = 0; i < 27; ++i) assert (big[i] < 31);
+  // Ensure recovery slot 31 was never returned in any batch and slot 0 was taken only once 1..30 ran out.
+  for (unsigned i = 0; i < 26; ++i) assert (big[i] >= 1 && big[i] < 31);
+  assert (big[26] == 0);
   for (unsigned i = 0; i < 4; ++i) assert (pool.free (batch[i]));
   for (unsigned i = 0; i < 27; ++i) assert (pool.free (big[i]));
   assert (pool.isIdle ());
+
+  // Exclusive bounce slot (slot 0) allocation: succeeds only when slot 0 is free and not held.
+  assert (pool.tryAllocBounce (true) == -1);
+  assert (pool.tryAllocBounce (false) == 0);
+  assert (pool.freeCount () == 30 && pool.busy == 1);
+  // While slot 0 is held, normal allocation still serves slots 1..30, and a second bounce request fails cleanly.
+  assert (pool.tryAllocBounce (false) == -1);
+  const int nonBounce = pool.tryAlloc (false);
+  assert (nonBounce == 1);
+  assert (pool.tryAllocBounce (false) == -1);
+  assert (pool.free (0));
+  assert (pool.tryAllocBounce (false) == 0);
+  assert (pool.free (0) && pool.free (static_cast<unsigned> (nonBounce)));
+  assert (pool.isIdle ());
+}
+
+static void testBounceWaiterHandoffAndUnmapNullGuard ()
+{
+  UfsSlotWaiter *head = nullptr, *tail = nullptr;
+  // Empty queue returns nullptr for both bounce and non-bounce slots.
+  assert (ufsSlotWaitPopForSlot (head, tail, 0) == nullptr);
+  assert (ufsSlotWaitPopForSlot (head, tail, 5) == nullptr);
+
+  // Enqueue: [normal1, bounce1, normal2, bounce2]
+  UfsSlotWaiter normal1 = { nullptr, -1, false };
+  UfsSlotWaiter bounce1 = { nullptr, -1, true };
+  UfsSlotWaiter normal2 = { nullptr, -1, false };
+  UfsSlotWaiter bounce2 = { nullptr, -1, true };
+  ufsSlotWaitPush (head, tail, &normal1);
+  ufsSlotWaitPush (head, tail, &bounce1);
+  ufsSlotWaitPush (head, tail, &normal2);
+  ufsSlotWaitPush (head, tail, &bounce2);
+
+  // Freed slot 0 must prioritize oldest bounce waiter (bounce1) ahead of normal1 (preventing starvation).
+  assert (ufsSlotWaitPopForSlot (head, tail, 0) == &bounce1);
+  assert (bounce1.next == nullptr && head == &normal1 && tail == &bounce2);
+
+  // Freed non-bounce slot 7 must wake oldest normal waiter (normal1), never a bounce waiter.
+  assert (ufsSlotWaitPopForSlot (head, tail, 7) == &normal1);
+  assert (normal1.next == nullptr && head == &normal2 && tail == &bounce2);
+
+  // Freed slot 0 wakes remaining bounce waiter (bounce2) and updates tail cleanly.
+  assert (ufsSlotWaitPopForSlot (head, tail, 0) == &bounce2);
+  assert (bounce2.next == nullptr && head == &normal2 && tail == &normal2);
+
+  // Freed slot 0 with no bounce waiters falls back to oldest normal waiter (normal2), leaving queue empty.
+  assert (ufsSlotWaitPopForSlot (head, tail, 0) == &normal2);
+  assert (normal2.next == nullptr && head == nullptr && tail == nullptr);
+
+  // Non-bounce slot with ONLY bounce waiters queued must return nullptr (never hand a non-bounce slot to a bounce waiter).
+  UfsSlotWaiter bounceOnly = { nullptr, -1, true };
+  ufsSlotWaitPush (head, tail, &bounceOnly);
+  assert (ufsSlotWaitPopForSlot (head, tail, 1) == nullptr);
+  assert (ufsSlotWaitPopForSlot (head, tail, 30) == nullptr);
+  assert (head == &bounceOnly && tail == &bounceOnly);
+  assert (ufsSlotWaitPopForSlot (head, tail, 0) == &bounceOnly);
+  assert (head == nullptr && tail == nullptr);
+
+  // UNMAP guard must fail closed on null CDB or null parameter list (non-bounce slots have slot.data == nullptr).
+  uint8_t cdb[10] = {};
+  uint8_t list[kUfsUnmapListBytes] = {};
+  ufsUnmapCommand (cdb, list, 200, 4);
+  uint64_t lba = 0;
+  uint32_t blocks = 0;
+  assert (ufsUnmapAllowed (cdb, list, kUfsUnmapListBytes, 100, 1000, &lba, &blocks));
+  assert (lba == 200 && blocks == 4);
+  assert (!ufsUnmapAllowed (cdb, nullptr, kUfsUnmapListBytes, 100, 1000, &lba, &blocks));
+  assert (!ufsUnmapAllowed (nullptr, list, kUfsUnmapListBytes, 100, 1000, &lba, &blocks));
 }
 
 static void testOutOfOrderAsyncCompletion ()
@@ -291,7 +374,7 @@ static void testOutOfOrderAsyncCompletion ()
   // Complete out of order in batches: {30, 5, 0}, then {17}, then all remaining.
   gOrder.clear ();
   port.clockTick = 150;
-  mmio.db.fetch_and (~((1U << 30) | (1U << 5) | (1U << 0)));
+  mmio.db.fetch_and (~((1U << slots[30]) | (1U << slots[5]) | (1U << slots[0])));
   mmio.is |= kUfsIrqUtrcs;
   const unsigned r1 = engine.handleInterrupt ();
   assert (r1 == 3);
@@ -304,19 +387,19 @@ static void testOutOfOrderAsyncCompletion ()
   assert (gOrder.size () == 3);
   assert (recs[0].called && recs[5].called && recs[30].called);
   assert (recs[0].status == kUfsAsyncOk && !recs[0].live);
-  assert (pool.free (0) && pool.free (5) && pool.free (30));
+  assert (pool.free (slots[0]) && pool.free (slots[5]) && pool.free (slots[30]));
 
   // Complete slot 17 with non-zero OCS (device transfer error).
   port.clockTick = 200;
-  port.ocs[17] = 3;
-  mmio.db.fetch_and (~(1U << 17));
+  port.ocs[slots[17]] = 3;
+  mmio.db.fetch_and (~(1U << slots[17]));
   mmio.is |= kUfsIrqUtrcs;
   assert (engine.handleInterrupt () == 1);
   assert (port.lastDeliveryCount == 1);
   port.clockTick = 210;
   assert (engine.drainCompletions () == 1);
   assert (recs[17].called && recs[17].status == kUfsAsyncIoError && recs[17].ocs == 3 && !recs[17].live);
-  assert (pool.free (17));
+  assert (pool.free (slots[17]));
 
   // Complete all remaining 27 slots in one interrupt.
   port.clockTick = 250;
@@ -831,6 +914,7 @@ int main ()
   testTransportLayoutPrdCapacity ();
   testRead10RangeBounds ();
   testSlotPoolAndRecoverySlot ();
+  testBounceWaiterHandoffAndUnmapNullGuard ();
   testOutOfOrderAsyncCompletion ();
   testDirectWaitWakeAndRecovery ();
   testOcsInvalidReread ();
