@@ -121,9 +121,32 @@ int main()
     assert(dh.take(c2, 99) != 0);
 
     // Process exit releases all 32 slots of c1 without releasing c2's slot.
+    assert(dh.hasActiveHolds());
     assert(dh.releaseOwner(c1) == kDisplayHoldCapacityPerClient);
     assert(dh.drained(last));
     assert(dh.slotCount == 1);
+    assert(dh.hasActiveHolds());
+    assert(dh.releaseOwner(c2) == 1);
+    assert(!dh.hasActiveHolds());
+  }
+
+  // 6. hasActiveHolds() fast-path and UID eligibility contract.
+  {
+    DisplayHoldTracker dh;
+    const void *c = reinterpret_cast<const void *>(0x6001);
+    assert(!dh.hasActiveHolds());
+    assert(displayHoldUidEligible(0));
+    assert(displayHoldUidEligible(88));
+    assert(!displayHoldUidEligible(501));
+    const uint64_t t1 = dh.take(c, 88);
+    assert(t1 != 0 && dh.hasActiveHolds());
+    assert(dh.abandon(c, t1));
+    assert(!dh.hasActiveHolds());
+    const uint64_t t2 = dh.take(c, 88);
+    assert(t2 != 0 && dh.hasActiveHolds());
+    dh.noteSubmit(88, 0, 42);
+    assert(dh.end(c, 88, t2));
+    assert(!dh.hasActiveHolds());
   }
 
   std::printf("gpu display-hold host tests passed\n");

@@ -1086,6 +1086,37 @@ python3 -I userland/bench/snapdragon-hackintosh/tools/frame-pacing/report.py "$O
 '''
 
 [[test]]
+name = "gpu-submit-dcvs-opt"
+paths = ["drivers/soc/gpu/"]
+run = '''
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+k=drivers/soc/gpu/Sm8750Gpu/kits
+grep -q 'g.display_hold_lock' "$a/NativeAdrenoPublish.cpp"
+grep -q 'g830.hfi.perfVoteBw(level,bw)' "$a/Adreno830Start.cpp"
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
+cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -c "$k/AdrenoPM4/AdrenoPM4.c" -o "$OUT/obj/pm4.o"
+for f in "$k/ArmSmmu4K"/ArmSmmu4K*.c; do
+  case "$(basename "$f")" in ArmSmmu4KMmio.c) continue ;; esac
+  cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k/ArmSmmu4K" -c "$f" -o "$OUT/obj/$(basename "$f" .c).o"
+done
+cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" -I"$a" -Idrivers/common/include -c "$a/platform/sm8750/Sm8750Tsens.c" -o "$OUT/obj/tsens.o"
+c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/common/include -isystem drivers/common/scm -isystem "$a/platform/sm8750" -isystem drivers/soc/gpu \
+  -c drivers/soc/gpu/tests/submit-dcvs-opt.cpp -o "$OUT/obj/submit-dcvs-opt.o"
+for s in A830Dcvs A830PowerState A830Recovery NativeAdrenoMemory NativeAdrenoSmmuMemory NativeAdrenoVm NativeAdrenoRing NativeAdrenoSubmit; do
+  c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
+    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" -Idrivers/soc/gpu \
+    -c "$a/$s.cpp" -o "$OUT/obj/$s.o"
+done
+c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
+ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
+'''
+
+[[test]]
 name = "bench-frame-trace"
 paths = ["userland/bench/", "drivers/soc/frametrace/"]
 run = '''

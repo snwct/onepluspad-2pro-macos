@@ -21,9 +21,10 @@ enum : uint32_t {SubmitIndirectBuffer=0x3f,SubmitIbWords=3,SubmitMaxBuffers=(uin
     /* A cancelled follow-up job replays a 2-dword Type-7 CP_NOP packet (header + 1 payload dword, adreno_pm4.xml). */
     SubmitReplayMarginWords=256,SubmitCancelledWords=2};
 static_assert(NativeAdrenoSubmitJobWords>=SubmitMaxBuffers*(1+SubmitIbWords)+NativeAdrenoSubmitHoldWords,"a job's words");
-static_assert(NativeAdrenoSubmitJobs==NativeAdrenoSubmitRanges+NativeAdrenoSubmitSharedJobs &&
-              NativeAdrenoSubmitRanges<=sizeof(NativeAdrenoRangeMask)*8,
-              "one reserved job slot per client range, the rest shared");
+static_assert(NativeAdrenoSubmitJobs==NativeAdrenoSubmitRanges+NativeAdrenoSubmitSharedJobs+NativeAdrenoSubmitClientSharedJobs &&
+              NativeAdrenoSubmitRanges<=sizeof(NativeAdrenoRangeMask)*8 &&
+              NativeAdrenoSubmitClientMaxInFlight>=1,
+              "one reserved job slot per client range, dedicated render-server shared slots, and bounded client-shared slots");
 
 namespace {
 /* Ring fences are 32-bit sequence numbers: a is at or after b. */
@@ -69,13 +70,65 @@ NativeAdrenoSubmit::Job *NativeAdrenoSubmit::findLocked(uint32_t fence)
     if(fence)for(auto &job:jobs_)if(job.active && job.fence==fence)return &job;
     return nullptr;
 }
-NativeAdrenoSubmit::Job *NativeAdrenoSubmit::slotLocked(uint32_t range)
+NativeAdrenoSubmit::Job *NativeAdrenoSubmit::slotLocked(uint32_t range,uint64_t now_us)
 {
+    const uint32_t ws_shared_end=NativeAdrenoSubmitRanges+NativeAdrenoSubmitSharedJobs;
+    if(!range) {
+        if(!jobs_[0].active)return &jobs_[0];
+        for(uint32_t i=NativeAdrenoSubmitRanges;i<ws_shared_end;++i)if(!jobs_[i].active)return &jobs_[i];
+        return nullptr;
+    }
+    /* Adaptive non-WindowServer pipelining: each client range owns its reserved slot jobs_[range] and
+     * may borrow from the client-shared pool up to NativeAdrenoSubmitClientMaxInFlight ONLY while its
+     * recent GPU job execution EMA stays <= NativeAdrenoSubmitPipelineMaxExecUs (4 ms). Long-running
+     * compute clients (e.g. mediaanalysisd 75-125 ms jobs) stay strictly capped at 1 in-flight job so
+     * they cannot stack multiple non-preemptible jobs ahead of WindowServer on the single FIFO ring. */
+    const uint32_t ema=range_exec_ema_us_[range];
+    const bool stale=rangeEmaStaleLocked(range,now_us);
+    const bool allow_pipeline=!ema || stale || ema<=NativeAdrenoSubmitPipelineMaxExecUs;
+    if(!allow_pipeline)return jobs_[range].active?nullptr:&jobs_[range];
+
+    uint32_t in_flight=jobs_[range].active?1u:0u;
+    Job *free_shared=nullptr;
+    for(uint32_t i=ws_shared_end;i<NativeAdrenoSubmitJobs;++i) {
+        if(jobs_[i].active) {
+            if(jobs_[i].queue/NativeAdrenoSubmitRangeQueues==range)++in_flight;
+        } else if(!free_shared) {
+            free_shared=&jobs_[i];
+        }
+    }
+    if(in_flight>=NativeAdrenoSubmitClientMaxInFlight)return nullptr;
     if(!jobs_[range].active)return &jobs_[range];
-    /* Admission control (ARCHITECTURE 4.17, 5.4): only the render server's range takes the shared slots. */
-    if(range)return nullptr;
-    for(uint32_t i=NativeAdrenoSubmitRanges;i<NativeAdrenoSubmitJobs;++i)if(!jobs_[i].active)return &jobs_[i];
-    return nullptr;
+    return free_shared;
+}
+void NativeAdrenoSubmit::resetTimingLocked()
+{
+    last_retire_us_=0;
+    last_ws_activity_us_=0;
+    for(uint32_t i=0;i<NativeAdrenoSubmitRangeCount;++i) {
+        range_exec_ema_us_[i]=0;
+        range_last_done_tick_[i]=0;
+    }
+}
+bool NativeAdrenoSubmit::rangeEmaStaleLocked(uint32_t range,uint64_t now_us) const
+{
+    const uint32_t last=range_last_done_tick_[range];
+    if(!now_us || !last)return false;
+    uint32_t cur=uint32_t(now_us>>10);
+    if(!cur)cur=1u;
+    const uint32_t elapsed=cur-last;
+    return elapsed<0x80000000u && elapsed>(NativeAdrenoSubmitHeavyDecayUs>>10);
+}
+void NativeAdrenoSubmit::updateRangeEmaLocked(uint32_t range,uint64_t exec_us,uint64_t now_us)
+{
+    if(!now_us || range>=NativeAdrenoSubmitRangeCount)return;
+    const uint64_t cap=10ull*NativeAdrenoSubmitHeavyDecayUs;
+    const uint32_t clamped=exec_us>cap?uint32_t(cap):uint32_t(exec_us);
+    const bool stale=!range_exec_ema_us_[range] || rangeEmaStaleLocked(range,now_us);
+    range_exec_ema_us_[range]=stale?clamped:uint32_t((uint64_t(range_exec_ema_us_[range])*3u+clamped)/4u);
+    uint32_t tick=uint32_t(now_us>>10);
+    if(!tick)tick=1u;
+    range_last_done_tick_[range]=tick;
 }
 bool NativeAdrenoSubmit::rangeOutstandingLocked(uint32_t first,uint32_t count,uint32_t context) const
 {
@@ -101,7 +154,8 @@ IOReturn NativeAdrenoSubmit::releaseLocked(Job &job)
     }
     job.count=pending;   /* a retry only owns the references that did not retire */
     if(status)return poison();
-    job.active=false;job.count=0;job.fence=0;job.queue=0;job.word_count=0;job.context=0;job.source=0;job.kept=job.cancelled=false;
+    job.active=false;job.count=0;job.fence=0;job.queue=0;job.word_count=0;job.context=0;job.source=0;job.submit_us_lo=0;
+    job.kept=job.cancelled=job.timed=false;
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoSubmit::retireCompletedLocked()
@@ -109,11 +163,41 @@ IOReturn NativeAdrenoSubmit::retireCompletedLocked()
     if(halted_)return kIOReturnSuccess;   /* plan/replay owns retirement while S6 resets the timestamps */
     /* One read of the fence decides every job: the ring completes in order. */
     const uint32_t observed=completedValue();
+    const uint64_t now_us=now_us_?now_us_(clock_cookie_):0;
+    const uint64_t prev_retire_us=last_retire_us_;
+    uint32_t retired_count=0;
+    uint32_t batch_range=UINT32_MAX;
+    bool same_range=true,timing_valid=true,retired_ws=false;
+    uint64_t min_submit_us=UINT64_MAX;
     for(auto &job:jobs_) {
         if(!job.active || !job.fence || !atOrAfter(observed,job.fence))continue;
+        const uint32_t range=job.queue/NativeAdrenoSubmitRangeQueues;
+        if(!range)retired_ws=true;
+        if(!job.timed || job.cancelled || range>=NativeAdrenoSubmitRangeCount) {
+            timing_valid=false;
+        } else {
+            if(batch_range==UINT32_MAX)batch_range=range;
+            else if(batch_range!=range)same_range=false;
+            const uint32_t age_us=uint32_t(now_us)-job.submit_us_lo;
+            const uint64_t job_submit_us=age_us<0x80000000u && now_us>=age_us?now_us-age_us:now_us;
+            if(job_submit_us<min_submit_us)min_submit_us=job_submit_us;
+        }
         const IOReturn status=releaseLocked(job);
         if(status)return status;
         ++stats_.completed;
+        ++retired_count;
+    }
+    if(retired_count && now_us) {
+        /* Attribute execution time only when every retired job in this sweep belongs to a single range with valid
+         * submit timestamps: dividing by retired_count keeps coalesced short pipelined batches accurate, and skipping
+         * mixed-range sweeps prevents a heavy job from poisoning a short interactive client queued behind it. */
+        if(timing_valid && same_range && batch_range<NativeAdrenoSubmitRangeCount && min_submit_us!=UINT64_MAX) {
+            const uint64_t start_us=min_submit_us>prev_retire_us?min_submit_us:prev_retire_us;
+            const uint64_t span_us=now_us>start_us?now_us-start_us:0;
+            updateRangeEmaLocked(batch_range,span_us/retired_count,now_us);
+        }
+        if(retired_ws && now_us>last_ws_activity_us_)last_ws_activity_us_=now_us;
+        if(now_us>last_retire_us_)last_retire_us_=now_us;
     }
     return kIOReturnSuccess;
 }
@@ -123,8 +207,9 @@ IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring)
     if(attached_ || poisoned_ || vm_ || ring_)return kIOReturnBusy;
     if(!vm || !ring || vm->poisoned() || ring->poisoned())return kIOReturnBadArgument;
     vm_=vm;ring_=ring;attached_=true;stats_={};
-    for(auto &job:jobs_) {job.active=false;job.count=0;job.fence=0;job.queue=0;job.word_count=0;job.context=0;job.source=0;job.kept=job.cancelled=false;}
+    for(auto &job:jobs_) {job.active=false;job.count=0;job.fence=0;job.queue=0;job.word_count=0;job.context=0;job.source=0;job.submit_us_lo=0;job.kept=job.cancelled=job.timed=false;}
     for(auto &entry:history_)entry=0;
+    resetTimingLocked();
     hold_ranges_=0;held_fence_=0;plan_=NativeAdrenoSubmitPlan{};
     return kIOReturnSuccess;
 }
@@ -133,6 +218,7 @@ IOReturn NativeAdrenoSubmit::detach()
     NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
     if(poisoned_ || outstandingLocked())return kIOReturnBusy;
     if(!attached_)return kIOReturnNotReady;
+    resetTimingLocked();
     attached_=false;vm_=nullptr;ring_=nullptr;return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoSubmit::attachLocks(const NativeAdrenoSubmitLocks *locks)
@@ -142,6 +228,59 @@ IOReturn NativeAdrenoSubmit::attachLocks(const NativeAdrenoSubmitLocks *locks)
     if(locks && (!locks->lock || !locks->unlock))return kIOReturnBadArgument;
     locks_=locks?*locks:NativeAdrenoSubmitLocks{};
     return kIOReturnSuccess;
+}
+void NativeAdrenoSubmit::attachClock(uint64_t (*now_us)(void *cookie),void *cookie)
+{
+    NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
+    now_us_=now_us;
+    clock_cookie_=cookie;
+    resetTimingLocked();
+}
+bool NativeAdrenoSubmit::shouldPaceHeavyClient(uint32_t range,bool interactive_active,uint32_t *ws_fence_out) const
+{
+    if(ws_fence_out)*ws_fence_out=0;
+    if(!range || range>=NativeAdrenoSubmitRangeCount)return false;
+    NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
+    if(!attached_ || poisoned_ || halted_ || !now_us_)return false;
+    const uint64_t now_us=now_us_(clock_cookie_);
+    if(!now_us)return false;
+    const uint32_t ema=range_exec_ema_us_[range];
+    if(ema<NativeAdrenoSubmitHeavyExecUs)return false;
+    if(rangeEmaStaleLocked(range,now_us))return false;
+    const uint32_t done=completedValue();
+    uint32_t ws_fence=0;
+    bool ws_completed_unretired=false;
+    auto inspectWs=[&](const Job &j) {
+        if(!j.active || !j.fence || j.queue>=NativeAdrenoSubmitRangeQueues)return;
+        if(atOrAfter(done,j.fence)) {
+            ws_completed_unretired=true;
+        } else if(!ws_fence || atOrAfter(j.fence,ws_fence)) {
+            ws_fence=j.fence;
+        }
+    };
+    inspectWs(jobs_[0]);
+    const uint32_t ws_shared_end=NativeAdrenoSubmitRanges+NativeAdrenoSubmitSharedJobs;
+    for(uint32_t i=NativeAdrenoSubmitRanges;i<ws_shared_end;++i)inspectWs(jobs_[i]);
+    const bool ws_recent=last_ws_activity_us_ && now_us>=last_ws_activity_us_ &&
+                         (now_us-last_ws_activity_us_)<NativeAdrenoSubmitWsActiveWindowUs;
+    if(ws_fence || ws_completed_unretired || ws_recent || interactive_active) {
+        if(ws_fence_out)*ws_fence_out=ws_fence;
+        return true;
+    }
+    return false;
+}
+uint32_t NativeAdrenoSubmit::rangeExecEmaUs(uint32_t range) const
+{
+    if(range>=NativeAdrenoSubmitRangeCount)return 0;
+    NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
+    return range_exec_ema_us_[range];
+}
+void NativeAdrenoSubmit::resetRangeTiming(uint32_t range)
+{
+    if(range>=NativeAdrenoSubmitRangeCount)return;
+    NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
+    range_exec_ema_us_[range]=0;
+    range_last_done_tick_[range]=0;
 }
 bool NativeAdrenoSubmit::queueOutstanding(uint32_t queue) const
 {
@@ -215,12 +354,13 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     }
     /* A job slot: the range's own one, or (range 0) a shared one. Completed jobs are retired here only when that finds none: the
      * fence interrupt's retire_call keeps the slots clean, the submit path does not walk the jobs (ARCHITECTURE 5.4). */
-    Job *job=slotLocked(range);
+    const uint64_t now_us=now_us_?now_us_(clock_cookie_):0;
+    Job *job=slotLocked(range,now_us);
     if(!job) {
         ++stats_.sweeps;
         const IOReturn swept=retireCompletedLocked();
         if(swept)return SUBMIT_REFUSE(Other,swept);
-        job=slotLocked(range);
+        job=slotLocked(range,now_us);
     }
     if(!job) {
         /* The range's reserved slot holds the range's own job: the caller has work in flight and waits for its oldest fence. */
@@ -272,7 +412,9 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     }
     job->fence=value;job->queue=queue;job->count=(uint32_t)handle_count;job->active=true;
     /* The packets as the ring got them, for a recovery's replay (2 KiB at most, into the replay store; the ring copied them already). */
-    job->word_count=(uint32_t)word_count;job->context=context;job->source=source;job->kept=store_!=nullptr;
+    job->word_count=(uint32_t)word_count;job->context=context;job->source=source;
+    job->submit_us_lo=uint32_t(now_us);job->timed=now_us!=0;job->kept=store_!=nullptr;
+    if(!range && now_us>last_ws_activity_us_)last_ws_activity_us_=now_us;
     if(store_) {uint32_t *kept=keptWords(*job);for(size_t i=0;i<word_count;++i)kept[i]=words[i];}
     if(hold) {hold_ranges_=0;held_fence_=value;++stats_.holds;}
     /* Whose job this fence is, for a page fault's attribution (rangesInFlight): kept after the job retires. */
@@ -303,11 +445,9 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
             const NativeAdrenoRingFence result=state(fence,nullptr);
             if(result==NativeAdrenoRingFenceArgument)return kIOReturnBadArgument;
             if(result==NativeAdrenoRingFenceComplete) {
-                if(Job *job=findLocked(fence)) {
-                    const IOReturn status=releaseLocked(*job);
-                    if(status)return status;
-                    ++stats_.completed;
-                }
+                /* Retire every passed fence together so an older heavy job cannot misattribute its duration to a newer wait(). */
+                const IOReturn swept=retireCompletedLocked();
+                if(swept)return swept;
                 return kIOReturnSuccess;
             }
             if(!timeout_us || !clock || !clock->now_us || clock->now_us(clock->cookie)-began>=timeout_us) {
@@ -436,6 +576,7 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRangeMask *abandoned_ranges)
     NativeAdrenoRangeMask ranges=0;
     IOReturn result=kIOReturnSuccess;
     dropAllLocked(&ranges,&result);
+    resetTimingLocked();
     plan_=NativeAdrenoSubmitPlan{};
     if(abandoned_ranges)*abandoned_ranges=ranges;
     if(result)return poison();
@@ -474,6 +615,7 @@ IOReturn NativeAdrenoSubmit::plan(bool charge,NativeAdrenoSubmitPlan *out)
     NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
     if(!attached_) {*out=p;return kIOReturnNotReady;}
     p.done=completedValue();p.issued=ring_->lastSubmitted();
+    last_retire_us_=0;   /* recovery pause invalidates the pre-hang retirement baseline */
     /* The GPU stopped: the jobs the CP passed completed (a poisoned object retires nothing: it falls back below). */
     if(!poisoned_)
         for(auto &job:jobs_) {
@@ -550,6 +692,7 @@ IOReturn NativeAdrenoSubmit::replay(uint32_t *replayed)
         NativeAdrenoRangeMask ranges=0;
         IOReturn result=kIOReturnSuccess;
         dropAllLocked(&ranges,&result);
+        resetTimingLocked();
         if(result)return poison();
         poisoned_=false;
         return kIOReturnSuccess;
@@ -580,6 +723,7 @@ IOReturn NativeAdrenoSubmit::replay(uint32_t *replayed)
             continue;
         }
         if(!job.kept) {poisoned_=true;return kIOReturnNotReady;}   /* the plan saw every one kept; a store detached since */
+        job.timed=false;job.submit_us_lo=0;   /* exclude pre-hang wait and recovery latency from post-replay EMA attribution */
         const IOReturn status=ring_->replayFramed(keptWords(job),job.word_count,job.fence,after,job.source);
         if(status) {poisoned_=true;return status;}   /* the device is lost then (A830Recovery) */
         after=job.fence;

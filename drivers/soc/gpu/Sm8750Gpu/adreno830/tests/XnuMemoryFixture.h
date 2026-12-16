@@ -45,6 +45,11 @@ struct MemoryFixture {
     unsigned multi_created=0,multi_live=0;
     IOReturn cpu_status=kIOReturnSuccess;
     SegmentMode mode=Contiguous;
+    /* Optional import descriptor controls for multi-page contiguous/alignment/tier host tests (default: scattered 4 KiB pages). */
+    bool import_contiguous=false;
+    size_t import_segment_bytes=0;
+    uint64_t import_physical_override=0;
+    bool import_unaligned_physical=false;
     std::vector<IOBufferMemoryDescriptor *> live;
     std::vector<void *> metadata;
     std::vector<unsigned> cache_operations;
@@ -126,9 +131,17 @@ public:
         uint64_t base=physical_base,physical=base+offset;
         if(fixture.mode==Scattered || (fixture.mode==ScatterUnlessContiguous && !contiguous)) {
             physical=base+2*offset;
-            if(fixture.mode==ScatterUnlessContiguous)*length=4096;
+            *length=4096;
         }
-        if(fixture.mode==Paired)physical=base+offset+((offset/8192)*4096);
+        if(fixture.mode==Paired) {
+            physical=base+offset+((offset/8192)*4096);
+            const size_t pair_rem=8192-(offset&8191);
+            if(*length>pair_rem)*length=pair_rem;
+        }
+        if(offset==0 && (fixture.mode==ZeroPhysical || fixture.mode==UnalignedPhysical ||
+                         fixture.mode==ShortSegment || fixture.mode==HighPhysical)) {
+            if(*length>4096)*length=4096;
+        }
         if(offset==4096) {
             if(fixture.mode==ZeroPhysical)physical=0;
             if(fixture.mode==UnalignedPhysical)++physical;
@@ -167,8 +180,14 @@ public:
     static IOMemoryDescriptor *withAddressRange(uint64_t address,uint64_t bytes,unsigned options,task_t task) {
         if(!task || task==kernel_task || !(options&kIOMemoryMapperNone))std::abort();
         if(fixture.allocation_fail)return nullptr;
-        auto *d=new IOMemoryDescriptor;d->options=options;d->address=address;d->bytes=bytes;d->physical_base=fixture.next_physical;
-        fixture.next_physical+=2*bytes+0x10000;++fixture.imported;++fixture.imports_live;return d;
+        auto *d=new IOMemoryDescriptor;d->options=options;d->address=address;d->bytes=bytes;
+        if(fixture.import_physical_override) {
+            d->physical_base=fixture.import_physical_override;
+        } else {
+            d->physical_base=fixture.next_physical;
+            fixture.next_physical+=2*bytes+0x10000;
+        }
+        ++fixture.imported;++fixture.imports_live;return d;
     }
     IOReturn prepare() {++fixture.prepared;if(fixture.write_protected_imports && (options&1))return 2;return fixture.prepare_fail?kIOReturnIOError:kIOReturnSuccess;}
     IOReturn complete() {++fixture.completed;return fixture.complete_fail?kIOReturnIOError:kIOReturnSuccess;}
@@ -176,7 +195,22 @@ public:
     uint64_t getLength() {return bytes;}
     uint64_t getPhysicalSegment(size_t offset,size_t *length,unsigned options) {
         if((offset&4095) || offset>=bytes || options!=kIOMemoryMapperNone)std::abort();
-        ++fixture.segment_calls;*length=4096;return physical_base+2*offset;
+        ++fixture.segment_calls;
+        if(fixture.import_contiguous) {
+            size_t rem=bytes-offset;
+            if(fixture.import_segment_bytes) {
+                const size_t chunk_rem=fixture.import_segment_bytes-(offset%fixture.import_segment_bytes);
+                if(rem>chunk_rem)rem=chunk_rem;
+            }
+            *length=rem;
+            uint64_t pa=physical_base+offset;
+            if(fixture.import_unaligned_physical)pa|=1u;
+            return pa;
+        }
+        *length=4096;
+        uint64_t pa=physical_base+2*offset;
+        if(fixture.import_unaligned_physical)pa|=1u;
+        return pa;
     }
 };
 #endif

@@ -8,13 +8,18 @@
 /* IBs of one submission: a whole frame, so the ring prologue (cache flush, idle wait, thread switch) runs once per frame. */
 enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
 /* Job slots of the one shared ring (ARCHITECTURE 5.4): every client range (queue / NativeAdrenoSubmitRangeQueues = 0..31, the
- * connection slots of the publish shell, NativeAdrenoMaxClients) owns one reserved slot, the other twelve are shared. Range 0, the
- * render server's, may also take the shared ones; every other range has at most its reserved job in flight (admission control in
- * place of preemption, ARCHITECTURE 4.17). So a caller with nothing in flight always finds its own slot free and is never told Busy
- * for want of a slot. 32 ranges since 2026-10-30 (every app may be a Metal client); a recovery's range masks are 32 bits.
- * UniXNU-piano (2026-11-22, private GPU-SLOTS.md): 64 ranges on macOS, one per connection slot of the publish shell (an installed session
- * refused every app after 24 GPU connections), so the masks are 64 bits (NativeAdrenoRangeMask) and the ring has 64 reserved + 12
- * shared jobs; the upstream build keeps 32 and 44. */
+ * connection slots of the publish shell, NativeAdrenoMaxClients) owns one reserved slot; twelve shared slots are reserved
+ * exclusively for range 0 (WindowServer) so apps can never starve it, and nine client-shared slots let non-WindowServer
+ * ranges pipeline up to NativeAdrenoSubmitClientMaxInFlight (4) concurrent in-flight jobs (admission control in place of
+ * preemption, ARCHITECTURE 4.17). A caller with nothing in flight always finds its own reserved slot free and is never told
+ * Busy for want of a slot. 32 ranges since 2026-10-30 (every app may be a Metal client); a recovery's range masks are 32 bits.
+ * On macOS (64 ranges, one per connection slot of the publish shell so sessions do not refuse apps after 24 GPU connections), the
+ * masks are 64 bits (NativeAdrenoRangeMask) and the ring has 64 reserved + 12 WindowServer shared + 9 client-shared jobs (85 total);
+ * the non-macOS build keeps 32 + 12 + 9 = 53.
+ * Pool sizing derivation: NativeAdrenoSubmitClientMaxInFlight (4) covers triple-buffered swapchain frames plus 1 concurrent compute
+ * or blit submission per client without serializing CPU/GPU; NativeAdrenoSubmitClientSharedJobs (9 = 3 * (4 - 1)) supports 3 fully
+ * pipelined non-WS apps simultaneously while keeping Sm8750Gpu static __DATA within the KC native-kext gap and bounding shared
+ * occupancy well within the 64-entry fence history (NativeAdrenoSubmitHistory). */
 #ifdef ADRENO830_MACOS
 enum : uint32_t {NativeAdrenoSubmitRangeCount=64};   /* NativeAdrenoRangeMask (NativeAdrenoStatus.h) is 64 bits */
 #else
@@ -22,9 +27,16 @@ enum : uint32_t {NativeAdrenoSubmitRangeCount=32};
 #endif
 enum : uint32_t {
     NativeAdrenoSubmitRanges=NativeAdrenoSubmitRangeCount,
-    NativeAdrenoSubmitJobs=NativeAdrenoSubmitRanges+12,
+    NativeAdrenoSubmitSharedJobs=12,                       /* shared slots reserved exclusively for range 0 (WindowServer) */
+    NativeAdrenoSubmitClientSharedJobs=9,                  /* shared pool for range >= 1 (3 fully pipelined apps, fits KC __DATA) */
+    NativeAdrenoSubmitClientMaxInFlight=4,                 /* triple-buffered frames + 1 compute/blit per short non-WS range */
+    /* Thresholds derived from A830Fence.h (A830FenceQueueFwUs = 4000, A830FenceQueueSlowUs = 16000) and A830Dcvs.h (statusMs = 1000). */
+    NativeAdrenoSubmitPipelineMaxExecUs=4000,              /* A830Fence.h A830FenceQueueFwUs: >4 ms/job stays at 1 in-flight */
+    NativeAdrenoSubmitHeavyExecUs=32000,                   /* 2 * A830FenceQueueSlowUs (~1 30 Hz frame): yield to active WS/touch */
+    NativeAdrenoSubmitWsActiveWindowUs=48000,              /* 3 * A830FenceQueueSlowUs (48 ms: covers 24/30/60/120 Hz + encode gap) */
+    NativeAdrenoSubmitHeavyDecayUs=1000000,                /* A830Dcvs.h statusMs (1000 ms): idle EMA decay back to short */
+    NativeAdrenoSubmitJobs=NativeAdrenoSubmitRanges+NativeAdrenoSubmitSharedJobs+NativeAdrenoSubmitClientSharedJobs,
     NativeAdrenoSubmitRangeQueues=8,                       /* NativeAdrenoAbiMaxQueues: one client's queues */
-    NativeAdrenoSubmitSharedJobs=NativeAdrenoSubmitJobs-NativeAdrenoSubmitRanges,
     NativeAdrenoSubmitRetryLimitUs=200000,                 /* the longest in-kernel wait for ring space (ARCHITECTURE 5.4) */
     NativeAdrenoSubmitHistory=64,                          /* fences whose client range is remembered (page-fault attribution) */
     /* UniXNU-piano (2026-11-22, test only): the hold packet in front of a held job (armHold): CP_WAIT_TIMESTAMP (header + 4) on the
@@ -33,7 +45,7 @@ enum : uint32_t {
     NativeAdrenoSubmitHoldOffset=0x800,
     /* A job's packets as the ring got them (kept for a recovery's replay): one CP_INDIRECT_BUFFER (4 words) per buffer, the hold. */
     NativeAdrenoSubmitJobWords=NativeAdrenoSubmitMaxBuffers*4+NativeAdrenoSubmitHoldWords,
-    /* The replay store attachReplayStore() takes: every job slot's words (157 KiB on macOS, 91 KiB upstream). Outside the object, so the
+    /* The replay store attachReplayStore() takes: every job slot's words (172 KiB on macOS for 85 slots, 107 KiB non-macOS for 53 slots). Outside the object, so the
      * kext's static data stays as it was (gpu-recover2's first KC: 0x43180 bytes of __DATA found no gap in the kext collection). */
     NativeAdrenoSubmitReplayStoreWords=NativeAdrenoSubmitJobs*NativeAdrenoSubmitJobWords,
 };
@@ -128,17 +140,23 @@ class NativeAdrenoSubmit final {
         uint32_t fence=0;
         uint32_t queue=0;
         uint32_t count=0;
-        bool active=false;
+        bool active=false,kept=false,cancelled=false,timed=false;
         uint64_t handles[NativeAdrenoSubmitMaxBuffers]{};
         /* UniXNU-piano (2026-11-22): what the ring got, for a recovery's replay: the packets (in the replay store's slice of this job
-         * slot, kept says they are there), the client's GPU context, the source. */
-        uint32_t word_count=0,context=0,source=0;
-        bool kept=false,cancelled=false;
+         * slot, kept says they are there), the client's GPU context, the source, and low-32 us submit timestamp (valid when timed). */
+        uint32_t word_count=0,context=0,source=0,submit_us_lo=0;
     } jobs_[NativeAdrenoSubmitJobs];
+    static_assert(sizeof(Job)==1056,"Job size stays compact inside Sm8750Gpu static __DATA");
     NativeAdrenoVm *vm_=nullptr;
     NativeAdrenoRing *ring_=nullptr;
     NativeAdrenoSubmitLocks locks_{};
     NativeAdrenoSubmitStats stats_{};
+    uint64_t (*now_us_)(void *cookie)=nullptr;
+    void *clock_cookie_=nullptr;
+    uint64_t last_retire_us_=0;
+    uint64_t last_ws_activity_us_=0;
+    uint32_t range_exec_ema_us_[NativeAdrenoSubmitRangeCount]{};
+    uint32_t range_last_done_tick_[NativeAdrenoSubmitRangeCount]{};   /* (now_us >> 10) in ~1 ms ticks (nonzero when set) */
     bool attached_=false,poisoned_=false,halted_=false;
     /* submit()'s distinct buffers and ring words, used under the Ring lock: too large for the kernel stack at 128 IBs */
     uint64_t scratch_handles_[NativeAdrenoSubmitMaxBuffers]{};
@@ -158,11 +176,14 @@ class NativeAdrenoSubmit final {
     uint64_t history_[NativeAdrenoSubmitHistory]{};
     /* The unlocked bodies; every public method takes the Ring lock around one of them. */
     Job *findLocked(uint32_t fence);
-    Job *slotLocked(uint32_t range);
+    Job *slotLocked(uint32_t range,uint64_t now_us);
     bool rangeOutstandingLocked(uint32_t first,uint32_t count,uint32_t context=0) const;
     size_t outstandingLocked() const;
+    bool rangeEmaStaleLocked(uint32_t range,uint64_t now_us) const;
+    void updateRangeEmaLocked(uint32_t range,uint64_t exec_us,uint64_t now_us);
     IOReturn releaseLocked(Job &);
     IOReturn retireCompletedLocked();
+    void resetTimingLocked();
     IOReturn poison();
     void dropReferences(const uint64_t *handles,size_t count);
     /* The CP's completed fence (memptrs + 4) and a fence's state without waiting: Complete, Timeout (not yet) or Argument (never
@@ -179,6 +200,14 @@ public:
     IOReturn detach();
     /* Installs (or with null clears) the lock hooks; only while no job is outstanding. */
     IOReturn attachLocks(const NativeAdrenoSubmitLocks *);
+    /* Optional monotonic microsecond clock for adaptive non-WS pipelining and heavy-client pacing. */
+    void attachClock(uint64_t (*now_us)(void *cookie),void *cookie=nullptr);
+    /* Returns true when a heavy non-WS range (>= NativeAdrenoSubmitHeavyExecUs EMA) should yield
+     * briefly before entering the single FIFO ring because WindowServer or user input is active. */
+    bool shouldPaceHeavyClient(uint32_t range,bool interactive_active,uint32_t *ws_fence_out=nullptr) const;
+    uint32_t rangeExecEmaUs(uint32_t range) const;
+    /* Clears a range's execution-time EMA when a client closes or a slot is reused. */
+    void resetRangeTiming(uint32_t range);
     void lock(NativeAdrenoSubmitLock which) const {if(locks_.lock)locks_.lock(locks_.cookie,which);}
     void unlock(NativeAdrenoSubmitLock which) const {if(locks_.unlock)locks_.unlock(locks_.cookie,which);}
     /* One submission into the ring for client range queue / NativeAdrenoSubmitRangeQueues (0..NativeAdrenoSubmitRanges - 1, i.e. 0..63;

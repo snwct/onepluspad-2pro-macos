@@ -750,6 +750,7 @@ IOReturn A830Hfi::send(uint8_t,const uint32_t *,uint8_t,A830HfiAck *) {return hi
 IOReturn A830Hfi::confirmThermalExit(bool) {return hit("A830Hfi::confirmThermalExit");}
 IOReturn A830Hfi::perfVote(uint8_t level,uint8_t bus) {level_=level;bus_=bus;return hit("A830Hfi::perfVote");}
 IOReturn A830Hfi::perfVote(uint8_t level,uint8_t bus,uint32_t) {level_=level;bus_=bus;return hit("A830Hfi::perfVote(ab)");}
+IOReturn A830Hfi::perfVoteBw(uint8_t level,uint32_t bw) {level_=level;bus_=uint8_t(bw&0xffu);return hit("A830Hfi::perfVoteBw");}
 IOReturn A830Hfi::drainDebug() {return hit("A830Hfi::drainDebug");}
 /* The late drain: the design profile drains nothing (the real one returns at once); annibale finds lateFound. */
 uint32_t A830Hfi::drainLate(uint32_t microseconds)

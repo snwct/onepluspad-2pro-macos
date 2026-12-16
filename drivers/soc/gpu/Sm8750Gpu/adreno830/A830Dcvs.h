@@ -157,6 +157,7 @@ public:
     bool deadlineBoostEnabled() const {return __atomic_load_n(&deadlineBoostEnabled_,__ATOMIC_ACQUIRE)!=0;}
     bool deadlineBoostActive(uint64_t now) const {return deadlineBoostUntil_ && now<deadlineBoostUntil_;}
     bool isIdle() const {return __atomic_load_n(&idle_,__ATOMIC_ACQUIRE);}
+    bool inputActive() const;
     /* A boost floor of khz (0: the touch boost's level) for holdMs (0: the touch hold), from any thread (sm8750-gpu-boost). Requests
      * combine: the highest floor until the latest end; every ceiling (knob, thermal, guard, external slots, Low Power Mode) wins. */
     void requestBoost(uint32_t khz,uint32_t holdMs,uint32_t capKhz=0);
@@ -203,6 +204,8 @@ private:
     void sampleThermal();   /* the GPU sensors for the status rows and adreno830_thermal_state() */
     void publishThermal(bool active);   /* the word adreno830_thermal_state() reads */
     void sampleTouch(uint64_t now);
+    void advanceTouchUntilAtomic(uint64_t until);
+    void resetVotedBw() {bw_=uint32_t(bus_)|A830_HFI_BW_NO_AB;abBucket_=0;abDown_=0;abDownWindow_=0;}
     void checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger);
     void periodic(uint64_t now);
     bool readBusy(uint64_t *ticks);
@@ -221,8 +224,14 @@ private:
     bool initialized_=false,started_=false;
     /* levels */
     uint8_t level_=0,bus_=0,floor_=1,knobCeiling_=1;
+    uint32_t bw_=0;
+    uint32_t abBucket_=0;
+    uint32_t abDownWindow_=0;
+    uint16_t abDown_=0;
+    uint64_t touchUntilAtomic_=0;
     /* a vote the GMU refused: not sent again before the next window's decision */
     uint8_t refusedLevel_=0,refusedBus_=0;
+    uint32_t refusedBw_=0;
     uint32_t refusedWindow_=0;
     uint32_t published_=0;                    /* adreno830_thermal_state: deci-C (int16) | A830Thermal* flags << 16 */
     /* busy sampling */
@@ -244,6 +253,7 @@ private:
              seenUnderruns_=0;
     uint64_t lastSubmitNs_=0,lastVsyncNs_=0,lastWindow_=0;
     uint32_t seenSeqno_=0,hookedSubmits_=0;   /* ring seqno seen, hook count at that time (submissions without the hook) */
+    uint32_t seenWakes_=0,seenIfpcCycles_=0;  /* power state counters seen (detect slumber/IFPC resets at unchanged level/bus) */
     uint32_t touchSeen_=0,inputEvents_=0,inputSeen_=0,parked_=0;
     bool touchPrimed_=false;
 #ifdef ADRENO830_MACOS
@@ -292,6 +302,7 @@ void adreno830_dcvs_underruns(uint32_t total);     /* cumulative MDP INTF1 under
 void adreno830_dcvs_submit(void);
 /* Input kexts (ErhaiTouch/ErhaiKeyboard): event-driven boost and slumber pre-wake, lock-free. */
 void sm8750_gpu_input_boost(void);
+uint32_t adreno830_dcvs_input_active(void);
 /* BootProgress RamoopsLog, some seconds before a timed reset (pagani-reset-after): the GPU drops to its lowest level and bus
  * so the SoC and the DRAM stacked on it cool down before the reset (a hot DRAM loses more of the log across it). Interrupt
  * safe; BootProgress carries a weak empty default. */

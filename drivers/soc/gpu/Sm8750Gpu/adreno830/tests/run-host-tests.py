@@ -48,7 +48,7 @@ KNOWN = {
         'poison on failure, Busy vs NoResources, exact publication, A830Fence waiter, ring lock, recovery (16 cases)', 'M4/M10'),
     'test_submit': (SUBMIT, ['smmu', 'pm4'],
         'PASS: 12 execbuf cases over software SMMU/CP peers: exact framed IB packet and fence with no SMMU access, cache '
-        'maintenance or TLBI on submit; 9 pre-reference refusals; 44 job slots with one reserved per range (32) and Busy only with '
+        'maintenance or TLBI on submit; 9 pre-reference refusals; 53 job slots with one reserved per range (32) and Busy only with '
         'work in flight; ring-full retry within 200 ms; teardown waits; halt/recover/resume; the hang\'s culprit range by fence '
         '(never a passed or poisoned job); poisoned-commit retention; lock hooks', 'M7/M10'),
     'test_userclient': (SUBMIT + ['NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'],

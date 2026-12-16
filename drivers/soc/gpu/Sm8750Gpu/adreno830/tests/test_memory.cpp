@@ -37,7 +37,7 @@ static unsigned successes()
         CHECK(memory.allocate(16384,output,mode==Contiguous,16384)==kIOReturnSuccess);
         CHECK(memory.bytes()==16384 && memory.mapping() && memory.descriptor() && !memory.quarantined());
         size_t count=mode==Contiguous?1:mode==Scattered?4:2;
-        CHECK(memory.spanCount()==count && fixture.prepared==1 && fixture.segment_calls==4);
+        CHECK(memory.spanCount()==count && fixture.prepared==1 && fixture.segment_calls==count);
         for(size_t i=0;i<16384;++i)CHECK(static_cast<unsigned char *>(memory.mapping())[i]==0);
         uint64_t bytes=0;
         for(size_t i=0;i<count;++i) {

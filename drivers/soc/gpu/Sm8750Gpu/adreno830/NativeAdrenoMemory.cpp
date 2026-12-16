@@ -596,11 +596,17 @@ struct TierLocked {
     ~TierLocked() {IOLockUnlock(lock);}
 };
 #endif
-bool tierOwnsPhysical(uint64_t physical)
+bool tierOwnsRange(uint64_t physical,size_t bytes)
 {
     // The qualified runs are immutable after publication, including when all slabs are allocated.
-    return physical>=a830tier::kRegionLo && physical<a830tier::kRegionHi &&
-        __atomic_load_n(&gpuTier.active,__ATOMIC_ACQUIRE) && gpuTier.slabs.owns(physical);
+    if(!bytes || physical>UINT64_MAX-bytes)return false;
+    const uint64_t end=physical+bytes;
+    if(end<=a830tier::kRegionLo || physical>=a830tier::kRegionHi)return false;
+    if(!__atomic_load_n(&gpuTier.active,__ATOMIC_ACQUIRE))return false;
+    const uint64_t start=physical>a830tier::kRegionLo?physical:a830tier::kRegionLo;
+    const uint64_t stop=end<a830tier::kRegionHi?end:a830tier::kRegionHi;
+    for(uint64_t pa=start;pa<stop;pa+=4096)if(gpuTier.slabs.owns(pa))return true;
+    return false;
 }
 }
 
@@ -863,18 +869,28 @@ IOReturn NativeAdrenoMemory::allocateBacking(size_t bytes,unsigned bits,bool con
     spans_=NativeAdrenoNewMeta(NativeAdrenoPhysicalSpan,span_capacity_);
     if(!spans_) {status=kIOReturnNoMemory;goto failed;}
     failure_.stage="physical-spans";
-    for(size_t offset=0;offset<bytes;offset+=4096) {
-        IOByteCount length=0;
-        addr64_t physical=descriptor_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
-        if(!physical || (physical&4095) || length<4096 || physical>=limit || 4096>limit-physical)
-            {status=kIOReturnUnsupported;goto failed;}
-        if(contiguous && offset && physical!=spans_[0].physical+offset)
-            {status=kIOReturnUnsupported;goto failed;}
-        if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
-            spans_[span_count_-1].bytes+=4096;
-        else spans_[span_count_++]={offset,physical,4096};
+    {
+        size_t lookup_calls=0;
+        for(size_t offset=0;offset<bytes;) {
+            const size_t remaining=bytes-offset;
+            IOByteCount length=0;
+            const addr64_t physical=descriptor_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+            ++lookup_calls;
+            if(!physical || (physical&4095) || length<4096)
+                {status=kIOReturnUnsupported;goto failed;}
+            size_t step=length<remaining?size_t(length):remaining;
+            step&=~size_t(4095);
+            if(!step || physical>=limit || step>limit-physical)
+                {status=kIOReturnUnsupported;goto failed;}
+            if(contiguous && offset && physical!=spans_[0].physical+offset)
+                {status=kIOReturnUnsupported;goto failed;}
+            if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
+                spans_[span_count_-1].bytes+=step;
+            else spans_[span_count_++]={offset,physical,step};
+            offset+=step;
+        }
+        NativeAdrenoP0bAdd(&native_adreno_p0b_lookup[p0bKind][1],lookup_calls);
     }
-    NativeAdrenoP0bAdd(&native_adreno_p0b_lookup[p0bKind][1],bytes/4096);
     NativeAdrenoP0bAdd(&native_adreno_p0b_lookup[p0bKind][2],span_count_);
     if(p0bClock)NativeAdrenoP0bAdd(&native_adreno_p0b_lookup[p0bKind][0],NativeAdrenoP0bNow()-p0bClock);
     failure_.stage="zero-cache";
@@ -958,17 +974,22 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
     spans_=NativeAdrenoNewMeta(NativeAdrenoPhysicalSpan,span_capacity_);
     if(!spans_) {status=kIOReturnNoMemory;goto failed;}
     failure_.stage="import-physical-spans";
-    for(size_t offset=0;offset<bytes;offset+=4096) {
+    for(size_t offset=0;offset<bytes;) {
+        const size_t remaining=bytes-offset;
         IOByteCount length=0;
-        addr64_t physical=imported_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
-        const bool tierAlias=tierOwnsPhysical(physical);
+        const addr64_t physical=imported_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+        size_t step=length<remaining?size_t(length):remaining;
+        step&=~size_t(4095);
+        const bool badSeg=!physical || (physical&4095) || length<4096 || !step || physical>=limit || step>limit-physical;
+        const bool tierAlias=!badSeg && tierOwnsRange(physical,step);
         if(tierAlias)noteTierRequest(NativeAdrenoTierImportDenied);
-        if(!physical || (physical&4095) || length<4096 || physical>=limit || 4096>limit-physical || tierAlias)
+        if(badSeg || tierAlias)
             {native_adreno_import_stage=18;native_adreno_import_fail_pa=physical;native_adreno_import_fail_offset=offset;
              status=kIOReturnUnsupported;goto failed;}
         if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
-            spans_[span_count_-1].bytes+=4096;
-        else spans_[span_count_++]={offset,physical,4096};
+            spans_[span_count_-1].bytes+=step;
+        else spans_[span_count_++]={offset,physical,step};
+        offset+=step;
     }
     native_adreno_import_stage=19;
     native_adreno_pool_stats[7]=native_adreno_pool_stats[7]+(uint32_t)span_count_;
@@ -985,18 +1006,23 @@ IOReturn NativeAdrenoMemory::importDevice(IOMemoryDescriptor *scanout,uint64_t o
     span_capacity_=bytes/4096;
     spans_=NativeAdrenoNewMeta(NativeAdrenoPhysicalSpan,span_capacity_);
     if(!spans_) {span_capacity_=0;return kIOReturnNoMemory;}
-    for(size_t at=0;at<bytes;at+=4096) {
+    for(size_t at=0;at<bytes;) {
+        const size_t remaining=bytes-at;
         IOByteCount length=0;
         const addr64_t physical=scanout->getPhysicalSegment(offset+at,&length,kIOMemoryMapperNone);
-        const bool tierAlias=tierOwnsPhysical(physical);
+        size_t step=length<remaining?size_t(length):remaining;
+        step&=~size_t(4095);
+        const bool badSeg=!physical || (physical&4095) || length<4096 || !step || step>UINT64_MAX-physical;
+        const bool tierAlias=!badSeg && tierOwnsRange(physical,step);
         if(tierAlias)noteTierRequest(NativeAdrenoTierImportDenied);
-        if(!physical || (physical&4095) || length<4096 || physical>UINT64_MAX-4096 || tierAlias) {
+        if(badSeg || tierAlias) {
             NativeAdrenoDeleteMeta(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
             spans_=nullptr;span_count_=span_capacity_=0;
             return kIOReturnUnsupported;
         }
-        if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)spans_[span_count_-1].bytes+=4096;
-        else spans_[span_count_++]={at,physical,4096};
+        if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)spans_[span_count_-1].bytes+=step;
+        else spans_[span_count_++]={at,physical,step};
+        at+=step;
     }
     /* Device memory: no wiring, no kernel mapping, no cache maintenance; the GPU writes it non-cacheable. */
     device_=true;prepared_=true;bytes_=bytes;mapping_=nullptr;read_only_=false;
@@ -1202,21 +1228,28 @@ IOReturn NativeAdrenoMemory::allocateParts(size_t bytes,uint64_t limit,unsigned 
     spans_=NativeAdrenoNewMeta(NativeAdrenoPhysicalSpan,span_capacity_);
     if(!spans_) {status=kIOReturnNoMemory;failure_.status=status;(void)release();return status;}
     failure_.stage="physical-spans";
-    size_t base=0;
+    size_t base=0,lookup_calls=0;
     for(unsigned i=0;i<count;++i) {
         const size_t size=parts_[i]->getLength();
-        for(size_t offset=0;offset<size;offset+=4096) {
+        for(size_t offset=0;offset<size;) {
+            const size_t remaining=size-offset;
             IOByteCount length=0;
             const addr64_t physical=parts_[i]->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
-            if(!physical || (physical&4095) || length<4096 || physical>=limit || 4096>limit-physical)
+            ++lookup_calls;
+            if(!physical || (physical&4095) || length<4096)
                 {status=kIOReturnUnsupported;failure_.status=status;(void)release();return status;}
-            if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)spans_[span_count_-1].bytes+=4096;
-            else spans_[span_count_++]={base+offset,physical,4096};
+            size_t step=length<remaining?size_t(length):remaining;
+            step&=~size_t(4095);
+            if(!step || physical>=limit || step>limit-physical)
+                {status=kIOReturnUnsupported;failure_.status=status;(void)release();return status;}
+            if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)spans_[span_count_-1].bytes+=step;
+            else spans_[span_count_++]={base+offset,physical,step};
+            offset+=step;
         }
         base+=size;
     }
     if(base!=bytes) {status=kIOReturnUnsupported;failure_.status=status;(void)release();return status;}
-    NativeAdrenoP0bAdd(&native_adreno_p0b_lookup[0][1],bytes/4096);
+    NativeAdrenoP0bAdd(&native_adreno_p0b_lookup[0][1],lookup_calls);
     NativeAdrenoP0bAdd(&native_adreno_p0b_lookup[0][2],span_count_);
     if(walkClock)NativeAdrenoP0bAdd(&native_adreno_p0b_lookup[0][0],NativeAdrenoP0bNow()-walkClock);
     failure_.stage="cpu-view";

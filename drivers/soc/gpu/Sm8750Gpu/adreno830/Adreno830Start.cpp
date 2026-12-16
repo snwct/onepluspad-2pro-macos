@@ -2624,23 +2624,20 @@ void bindPower(Adreno830Device *d)
 uint32_t gVoteRefusals;
 IOReturn dcvsPerfVote(void *,uint8_t level,uint32_t bw)
 {
-    const uint8_t bus=uint8_t(bw&0xff);
-    IOReturn r;
-    if(bw&0x100u) {
-        const uint32_t top=adreno830_ddr_kbps(g830.board->ddr_levels-1u);
-        const uint64_t ab=uint64_t(bw>>16)*top*4ull/65536ull;
-        r=g830.hfi.perfVote(level,bus,uint32_t(ab));
-    } else r=g830.hfi.perfVote(level,bus);
+    const IOReturn r=g830.hfi.perfVoteBw(level,bw);
     if(r==kIOReturnSuccess)return r;
     const A830HfiFailure &why=g830.hfi.failure();
     if(why.reason!=A830ReasonHfiStatus)return A830ReturnNotResponding;
     const uint32_t count=++gVoteRefusals;
 #ifndef ADRENO830_HOST_TEST
+    const uint8_t bus=uint8_t(bw&0xff);
     uint64_t mark=1;
     while(mark<count)mark*=10;
     if(count<=8 || mark==count)
         IOLog("Sm8750Gpu: gpu dcvs: the GMU refused GX_BW_PERF_VOTE level %u bus %u (status %#x, refusal %u): the level stays, "
               "the next decision votes again\n",unsigned(level),unsigned(bus),unsigned(why.value),count);
+#else
+    (void)count;
 #endif
     return r;
 }

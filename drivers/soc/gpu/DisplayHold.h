@@ -45,6 +45,11 @@ struct DisplayHoldWaitResult {
   bool timedOut;
 };
 
+inline bool displayHoldUidEligible(uint32_t uid)
+{
+  return uid == 0 || uid == 88;
+}
+
 inline bool displayHoldFenceNewer(uint64_t a, uint64_t b)
 {
   if (a <= 0xffffffffull && b <= 0xffffffffull)
@@ -74,10 +79,16 @@ struct DisplayHoldTracker {
   uint64_t touchSeq = 0;
   Slot slots[kDisplayHoldMaxSlots]{};
   uint32_t slotCount = 0;
+  uint32_t activeSlotsAtomic = 0;
   ProcEntry procs[kDisplayHoldMaxProcesses]{};
   uint32_t procCount = 0;
   EndedEntry ended[kDisplayHoldEndedHistory]{};
   uint32_t endedCursor = 0;
+
+  bool hasActiveHolds() const
+  {
+    return __atomic_load_n(&activeSlotsAtomic, __ATOMIC_ACQUIRE) != 0;
+  }
 
   void noteSubmit(int32_t pid, uint32_t ring, uint64_t seqno)
   {
@@ -100,6 +111,7 @@ struct DisplayHoldTracker {
     uint64_t ticket = nextTicket++;
     if (!ticket) ticket = nextTicket++;
     slots[slotCount++] = Slot{ticket, owner, pid};
+    __atomic_store_n(&activeSlotsAtomic, slotCount, __ATOMIC_RELEASE);
     return ticket;
   }
 
@@ -142,6 +154,7 @@ struct DisplayHoldTracker {
         ++i;
       }
     }
+    if (removed) __atomic_store_n(&activeSlotsAtomic, slotCount, __ATOMIC_RELEASE);
     return removed;
   }
 
@@ -196,6 +209,7 @@ private:
       if (slots[i].ticket == ticket && (!owner || slots[i].owner == owner)) {
         slots[i] = slots[--slotCount];
         slots[slotCount] = Slot{};
+        __atomic_store_n(&activeSlotsAtomic, slotCount, __ATOMIC_RELEASE);
         return true;
       }
     }

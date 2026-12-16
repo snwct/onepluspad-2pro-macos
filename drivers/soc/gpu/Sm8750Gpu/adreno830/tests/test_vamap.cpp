@@ -103,7 +103,7 @@ static void windows64()
     const NativeAdrenoClientWindow *w=NativeAdrenoClientWindowsFor(0x20000000ull+0xFE0000000ull);
     CHECK(w==NativeAdrenoClientWindows64G && NativeAdrenoClientWindowsFor(0x400000000ull)==NativeAdrenoClientWindows16G &&
           NativeAdrenoClientWindowsFor(0x400001000ull)==NativeAdrenoClientWindows64G);
-    CHECK(NativeAdrenoMaxClients==64 && NativeAdrenoSubmitRanges==64 && NativeAdrenoSubmitJobs==76);
+    CHECK(NativeAdrenoMaxClients==64 && NativeAdrenoSubmitRanges==64 && NativeAdrenoSubmitJobs==85);
     CHECK(NativeAdrenoClientWindowsValid(w,0x20000000ull,0xFFFFFE000ull) && !NativeAdrenoClientWindowsValid(w,0x20000000ull,0xFFFFFD000ull));
     CHECK(NativeAdrenoClientWindowsEnd(w)==0xFFFFFE000ull && NativeAdrenoClientWindowsEnd(w)<=(UINT64_C(1)<<36) &&
           NativeAdrenoClientWindowsStayBelowLines(w) && NativeAdrenoClientWindowCount(w)==59);

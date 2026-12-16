@@ -57,9 +57,11 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
         return kIOReturnBadArgument;
     config_=config;table_=table;io_=io;env_=env;ops_=ops;power_=power;recovery_=recovery;tsens_=tsens;
     stats_={};
-    refusedLevel_=refusedBus_=0;refusedWindow_=0;
+    refusedLevel_=refusedBus_=0;refusedBw_=0;refusedWindow_=0;
     Sm8750ThermalInit(&thermal_);
     level_=config.initialLevel;bus_=config.initialBus;
+    resetVotedBw();
+    __atomic_store_n(&touchUntilAtomic_,0ull,__ATOMIC_RELEASE);
     floor_=levelAtLeast(config.minMhz*1000u);
     sustainLevel_=config.sustainKhz?levelAtMost(config.sustainKhz):table.count;
     setAcd(config.acd);
@@ -71,6 +73,10 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     lastSubmitNs_=lastVsyncNs_=lastWindow_=0;touchPrimed_=false;inputEvents_=inputSeen_=0;
     boostKhz_=0;boostUntilNs_=0;
     seenSeqno_=power->submittedSeqno();hookedSubmits_=0;
+    {
+        const A830PowerStats &pstats=power->stats();
+        seenWakes_=pstats.wakes;seenIfpcCycles_=pstats.ifpcCycles;
+    }
     nextStatus_=nextWatchdog_=0;residencyStart_=statusStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
     for(auto &ns:residencyNs_)ns=0;
     underrunStreak_=0;underrunAt_=0;busMax_=floorRaised_=false;
@@ -216,8 +222,17 @@ void A830Dcvs::noteSubmit()
     if(__atomic_load_n(&idle_,__ATOMIC_ACQUIRE))env_.wake(env_.context);
 }
 
+void A830Dcvs::advanceTouchUntilAtomic(uint64_t until)
+{
+    uint64_t prev=__atomic_load_n(&touchUntilAtomic_,__ATOMIC_RELAXED);
+    while(until>prev &&
+          !__atomic_compare_exchange_n(&touchUntilAtomic_,&prev,until,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED)) {}
+}
+
 void A830Dcvs::noteInput()
 {
+    if(initialized_ && env_.nowNs && (!power_ || power_->config().screenSlumber==A830SlumberOff || !power_->screenOff()))
+        advanceTouchUntilAtomic(env_.nowNs(env_.context)+ms(config_.touchHoldMs));
     __atomic_fetch_add(&inputEvents_,1u,__ATOMIC_RELEASE);
     env_.wake(env_.context);
 }
@@ -320,6 +335,9 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     if(recovery_ && recovery_->pending()) {
         recovery_->runPending();
         haveSample_=false;   /* the GMU busy counter restarted with the GMU */
+        lastBusyPermille_=0;
+        resetVotedBw();
+        refusedLevel_=refusedBus_=0;refusedBw_=0;
         now=env_.nowNs(env_.context);
     }
     if(recovery_ && recovery_->lost()) {
@@ -344,7 +362,10 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     if(power_->config().screenSlumber!=A830SlumberOff) {
         const bool off=(__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0;
         /* The display back: its first frames get the touch boost (a GPU woken for them starts at that level and keeps it). */
-        if(!off && power_->screenOff())touchUntil_=now+ms(config_.touchHoldMs);
+        if(!off && power_->screenOff()) {
+            touchUntil_=now+ms(config_.touchHoldMs);
+            advanceTouchUntilAtomic(touchUntil_);
+        }
         power_->setScreenOff(off,now);
     }
     sampleTouch(now);
@@ -362,10 +383,18 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
             }
             hookedSubmits_=__atomic_load_n(&submits_,__ATOMIC_RELAXED);
         }
-        /* After a wake or a recovery the GMU runs what it was started with. */
+        /* After a wake, IFPC cycle, or recovery the GMU runs what it was started with (HFI M9 sends no AB). */
+        const A830PowerStats &pstats=power_->stats();
+        const bool powerReset=pstats.wakes!=seenWakes_ || pstats.ifpcCycles!=seenIfpcCycles_;
+        if(powerReset) {seenWakes_=pstats.wakes;seenIfpcCycles_=pstats.ifpcCycles;}
         if(power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
             account(now);
             level_=power_->votedLevel();bus_=power_->votedBus();
+            resetVotedBw();
+            refusedLevel_=refusedBus_=0;refusedBw_=0;
+        } else if(powerReset) {
+            resetVotedBw();
+            refusedLevel_=refusedBus_=0;refusedBw_=0;
         }
         /* 4. Window: two TEs when the display reports them, else the timer. */
         const bool teMode=__atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE) &&
@@ -429,7 +458,9 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         /* Asleep (or being recovered): no register, no vote. The GPU is idle, so the governor sits at the floor and
          * the next GMU start (HFI M9) gets the floor or a boost still running (A830PowerState adds its wake boosts). */
         haveSample_=false;
+        lastBusyPermille_=0;
         account(now);
+        resetVotedBw();
         policy_=floor_;down_=saturated_=0;raisedLast_=false;
         deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
         for(unsigned i=0;i<kDeadlineInboxSize;++i)
@@ -485,7 +516,15 @@ void A830Dcvs::sampleTouch(uint64_t now)
     ++stats_.touches;
     if(now>=touchUntil_)++stats_.touchBoosts;
     touchUntil_=now+ms(config_.touchHoldMs);   /* held until 300 ms after the last touch */
+    advanceTouchUntilAtomic(touchUntil_);
     power_->noteTouch();
+}
+
+bool A830Dcvs::inputActive() const
+{
+    if(!initialized_ || !env_.nowNs)return false;
+    const uint64_t until=__atomic_load_n(&touchUntilAtomic_,__ATOMIC_ACQUIRE);
+    return until && env_.nowNs(env_.context)<until;
 }
 
 bool A830Dcvs::readBusy(uint64_t *ticks)
@@ -728,15 +767,52 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
 {
     if(!level || level>table_.count)return;
     power_->setTarget(level,bus);    /* sent as HFI M9 if the GMU starts before this vote goes out */
-    if(level==level_ && bus==bus_)return;
-    /* The GMU refused this very vote: it goes again with the next window's decision, not on every tick before it. */
-    if(level==refusedLevel_ && bus==refusedBus_ && stats_.windows==refusedWindow_)return;
-    /* bw: the bus level under KGSL's no-AB mark 0xFFFF0000; the AB vote replaces the mark when the GMU takes one. */
-    uint32_t bw=bus|A830_HFI_BW_NO_AB;
+    /* bw: the bus level under KGSL's no-AB mark 0xFFFF0000; the AB vote replaces the mark when the GMU takes one.
+     * When waking, boosting, active, or in fixed mode with no measured busy window yet (busyPermille == 0), apply a
+     * non-zero AB floor from the target bus level instead of voting AB = 0 MB/s with ab_valid = 1; only withdraw AB
+     * to 0 when truly idle at the floor with no active boost. */
+    uint32_t bw=uint32_t(bus)|A830_HFI_BW_NO_AB;
+    uint32_t abBucket=0;
     if(config_.abVote) {
         const uint32_t ddr=bus<table_.ddrLevels?table_.ddrKbps[bus]:0;
-        bw=abQuantize(uint32_t(uint64_t(ddr)*A830_DDR_CHANNELS*busyPermille/1000),table_.ddrKbps[table_.ddrLevels-1])|bus;
+        const bool boosting=(now<wakeUntil_) || (now<touchUntil_) || (now<lateUntil_) ||
+            deadlineBoostActive(now) || (now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE));
+        const bool trulyIdle=config_.governor && __atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && !boosting && level<=floor_;
+        const uint32_t effectiveBusy=busyPermille?busyPermille:(trulyIdle?0u:uint32_t(config_.targetBusyPermille));
+        /* Quantize busy into 8 octiles (kAbStep = 1000 / (2 * A830_DDR_CHANNELS) = 125 permille, rounded up so
+         * bandwidth is never under-voted) with half-step downward hysteresis (kAbHyst = kAbStep / 2) and
+         * config_.downWindows (A830Dcvs.h) downward hold at unchanged (level, bus) so alternating 30 Hz busy/idle
+         * windows do not ping-pong HFI AB votes while step-ups and idle AB=0 releases remain immediate. */
+        if(effectiveBusy) {
+            constexpr uint32_t kAbStep=1000u/(2u*A830_DDR_CHANNELS);
+            constexpr uint32_t kAbHyst=kAbStep/2u;
+            abBucket=((effectiveBusy+kAbStep-1u)/kAbStep)*kAbStep;
+            if(abBucket>1000u)abBucket=1000u;
+            if(level==level_ && bus==bus_ && abBucket_>=kAbStep && abBucket<abBucket_) {
+                if(effectiveBusy+kAbHyst>=abBucket_-kAbStep) {
+                    abBucket=abBucket_;
+                    abDown_=0;
+                    abDownWindow_=stats_.windows;
+                } else {
+                    if(stats_.windows!=abDownWindow_) {
+                        abDownWindow_=stats_.windows;
+                        if(abDown_<config_.downWindows)++abDown_;
+                    }
+                    if(abDown_<config_.downWindows)abBucket=abBucket_;
+                }
+            } else {
+                abDown_=0;
+                abDownWindow_=stats_.windows;
+            }
+        } else {
+            abDown_=0;
+            abDownWindow_=stats_.windows;
+        }
+        bw=abQuantize(uint32_t(uint64_t(ddr)*A830_DDR_CHANNELS*abBucket/1000),table_.ddrKbps[table_.ddrLevels-1])|bus;
     }
+    if(level==level_ && bus==bus_ && bw==bw_)return;
+    /* The GMU refused this very vote: it goes again with the next window's decision, not on every tick before it. */
+    if(level==refusedLevel_ && bus==refusedBus_ && bw==refusedBw_ && stats_.windows==refusedWindow_)return;
     power_->lock();
     IOReturn result=A830ReturnNotResponding;
     /* Under the mutex no power transition runs; only an Active GMU takes a vote (asleep: target recorded above). */
@@ -756,12 +832,12 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
             recovery_->report(A830FaultHfi,uint32_t(result));
             return;
         }
-        refusedLevel_=level;refusedBus_=bus;refusedWindow_=stats_.windows;
+        refusedLevel_=level;refusedBus_=bus;refusedBw_=bw;refusedWindow_=stats_.windows;
         return;
     }
-    refusedLevel_=refusedBus_=0;
+    refusedLevel_=refusedBus_=0;refusedBw_=0;
     account(now);
-    level_=level;bus_=bus;
+    level_=level;bus_=bus;bw_=bw;abBucket_=abBucket;abDown_=0;abDownWindow_=stats_.windows;
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
     erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level)/1000,0,uint32_t(level)|uint32_t(bus)<<8|1u<<16);
 #endif
@@ -956,6 +1032,12 @@ extern "C" void adreno830_dcvs_submit(void)
 extern "C" void sm8750_gpu_input_boost(void)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteInput();
+}
+
+extern "C" uint32_t adreno830_dcvs_input_active(void)
+{
+    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
+    return dcvs && dcvs->inputActive()?1u:0u;
 }
 
 extern "C" void adreno830_dcvs_park(void)

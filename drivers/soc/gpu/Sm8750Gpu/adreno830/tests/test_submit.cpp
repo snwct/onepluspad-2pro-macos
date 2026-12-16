@@ -193,15 +193,17 @@ int main()
         CHECK(p.submit.detach()==kIOReturnSuccess);
         ++cases;
     }
-    /* Job slots (ARCHITECTURE 5.4): 44, one reserved per client range (thirty-two, the publish shell's connection slots); the render
-     * server's range 0 also takes the 12 shared ones; any other range has at most one job in flight; a range with nothing in flight
-     * always finds its slot. Completed jobs free their slots on demand, without a wait. */
+    /* Job slots (ARCHITECTURE 5.4): 53 (85 on macOS), one reserved per client range; the render server's range 0 also takes
+     * the 12 WindowServer shared slots; non-WindowServer ranges share 9 client-shared slots capped at 4 in flight each; a range
+     * with nothing in flight always finds its slot. Completed jobs free their slots on demand, without a wait. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
-#ifdef ADRENO830_MACOS   /* UniXNU-piano (GPU-SLOTS): 64 ranges, 64 + 12 jobs */
-        CHECK(NativeAdrenoSubmitRanges==64 && NativeAdrenoSubmitSharedJobs==12 && NativeAdrenoSubmitJobs==76);
+#ifdef ADRENO830_MACOS   /* 64 ranges: 64 reserved + 12 WS shared + 9 client shared jobs */
+        CHECK(NativeAdrenoSubmitRanges==64 && NativeAdrenoSubmitSharedJobs==12 && NativeAdrenoSubmitClientSharedJobs==9 &&
+              NativeAdrenoSubmitClientMaxInFlight==4 && NativeAdrenoSubmitJobs==85);
 #else
-        CHECK(NativeAdrenoSubmitRanges==32 && NativeAdrenoSubmitSharedJobs==12 && NativeAdrenoSubmitJobs==44);
+        CHECK(NativeAdrenoSubmitRanges==32 && NativeAdrenoSubmitSharedJobs==12 && NativeAdrenoSubmitClientSharedJobs==9 &&
+              NativeAdrenoSubmitClientMaxInFlight==4 && NativeAdrenoSubmitJobs==53);
 #endif
         NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,256};
         uint32_t fence=0,last=0;
@@ -212,14 +214,28 @@ int main()
         const uint32_t busy=p.submit.stats().busy;
         CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnBusy && !fence && p.submit.stats().busy==busy+1);
         CHECK(p.submit.rangeOutstanding(0,8) && p.submit.queueOutstanding(3) && !p.submit.queueOutstanding(0));
-        /* Every other range still has its reserved slot, while range 0 holds all the shared ones (any queue of the range). */
+        /* Every other range still has its reserved slot, while range 0 holds all the WS shared ones (any queue of the range). */
         for(uint32_t range=1;range<NativeAdrenoSubmitRanges;++range)
             CHECK(p.submit.submit(&buffer,1,range*NativeAdrenoSubmitRangeQueues+range%NativeAdrenoSubmitRangeQueues,&fence,nullptr,5+range)==
                   kIOReturnSuccess && fence==last+range);
+        last=fence;
+        /* Non-WS clients pipeline up to NativeAdrenoSubmitClientMaxInFlight (4) jobs via the client-shared pool without starving range 0. */
+        for(uint32_t extra=1;extra<NativeAdrenoSubmitClientMaxInFlight;++extra) {
+            CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6)==kIOReturnSuccess && fence==last+extra);
+        }
+        last=fence;
+        /* Range 1 reached its 4-job per-client cap: a 5th concurrent job returns Busy. */
+        CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6)==kIOReturnBusy);
+        /* Fill the remaining client-shared slots across ranges 2..3 so every slot in NativeAdrenoSubmitJobs is active. */
+        for(uint32_t range=2;range<=3;++range) {
+            for(uint32_t extra=1;extra<NativeAdrenoSubmitClientMaxInFlight;++extra) {
+                CHECK(p.submit.submit(&buffer,1,range*NativeAdrenoSubmitRangeQueues,&fence,nullptr,5+range)==kIOReturnSuccess);
+            }
+        }
         CHECK(p.submit.outstanding()==NativeAdrenoSubmitJobs);
         CHECK(p.submit.rangeOutstanding((NativeAdrenoSubmitRanges-1)*NativeAdrenoSubmitRangeQueues,NativeAdrenoSubmitRangeQueues));
-        /* A range other than 0 never has two in flight. */
-        CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6)==kIOReturnBusy);
+        /* With the client-shared pool full, another non-WS range with 1 job in flight gets Busy. */
+        CHECK(p.submit.submit(&buffer,1,4*NativeAdrenoSubmitRangeQueues,&fence,nullptr,9)==kIOReturnBusy);
         /* The CP passes the first two fences: their slots come back at the next submission without any wait() (one sweep). */
         complete(2,0);
         const uint32_t sweeps=p.submit.stats().sweeps;
@@ -501,7 +517,7 @@ int main()
         "intervals, empty, past the issued fence, a kernel fence unknown, kept after retirement, forgotten after 64 and by a new "
         "attachment, more than 64 refused) and the stamp source passed through\n",historyCases);
     std::printf("PASS: %u execbuf cases over software SMMU/CP peers: exact framed IB packet and fence with no SMMU access, cache "
-        "maintenance or TLBI on submit; 9 pre-reference refusals; 44 job slots with one reserved per range (32) and Busy only with work in "
+        "maintenance or TLBI on submit; 9 pre-reference refusals; 53 job slots with one reserved per range (32) and Busy only with work in "
         "flight; ring-full retry within 200 ms; teardown waits; halt/recover/resume; the hang's culprit range by fence (never a passed "
         "or poisoned job); poisoned-commit retention; lock hooks\n",cases);
 }
