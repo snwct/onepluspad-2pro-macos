@@ -210,6 +210,8 @@ static bool hostLinkRestore (unsigned number, const char *what)
       hostPowerLog ("%s %u: AHIT %08x did not read back (%08x): auto-hibernate stays off", what, number, gPower.ahitSaved,
                     read32 (gHost.hc, 0x18));
   }
+  // Reprogram UTRIACR after potential GDSC collapse during s2idle before hostResume() releases the queue hold.
+  hostRestoreIntrAggr (number, what);
   return true;
 }
 

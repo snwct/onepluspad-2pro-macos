@@ -159,8 +159,11 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
   for (unsigned index = 0; index < 8; index++) {
     words[index] = 0;
   }
-  // I (bit 24): the completion sets IS.UTRCS and raises the interrupt (UFSHCI UTRD dword 0; Linux ufshcd UTP_REQ_DESC_INT_CMD).
-  words[0] = 0x10000000U | (direction << 25) | (hostInterruptMode () ? 1U << 24 : 0U);
+  // I (bit 24): regular SCSI data commands clear bit 24 when UTRIACR aggregation is active
+  // (UFSHCI 4.0 §6.1.1 / Linux ufshcd UTP_REQ_DESC_INT_CMD); control/non-data commands set bit 24.
+  const bool intrCmd = ufsUtrdIntrCmd (hostInterruptMode (), hostIntrAggrActive (),
+                                       slot.ucd[0] == 1U && dataBytes > 0);
+  words[0] = 0x10000000U | (direction << 25) | (intrCmd ? 1U << 24 : 0U);
   words[2] = 0x0fU;
   words[4] = static_cast<uint32_t> (ucdPhys);
   words[5] = static_cast<uint32_t> (ucdPhys >> 32);

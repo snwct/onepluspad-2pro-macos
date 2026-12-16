@@ -385,13 +385,15 @@ static void hostWrite (unsigned offset, uint32_t value)
   __asm__ volatile ("dsb sy" ::: "memory");
 }
 
+static bool hostInterruptMode (void);
+static bool hostIntrAggrActive (void);
+static void hostRestoreIntrAggr (unsigned number, const char *what);
 #include "RootQueue.h"
 
 // Completion interrupt, async engine, DMA cache, and CPU QoS hooks of RootCommands.h / RootPower.h; defined after them.
 struct UfsSlot;
 struct UfsPrd;
 static uint64_t gDmaLimit = 0;
-static bool hostInterruptMode (void);
 static bool hostAsyncSubmit (const UfsSlot &slot, uint64_t deadline, UfsAsyncCallback cb, void *ctx);
 static bool hostAsyncSubmitDirect (const UfsSlot &slot, uint64_t deadline);
 static void hostAsyncWaitDirect (unsigned slotIndex, int *status, uint32_t *ocs, bool *live);
@@ -584,7 +586,23 @@ struct XnuUfsAsyncPort {
 static XnuUfsAsyncPort gUfsAsyncPort;
 static UfsAsyncEngine<UfsSdbQueue<XnuUfsMmio>, XnuUfsAsyncPort> gAsyncEngine (gUfsQueue, gUfsAsyncPort);
 
+static bool gIntrAggr = false;
 static bool hostInterruptMode (void) { return gIrqMode && !hostRecoverOwner (); }
+static bool hostIntrAggrActive (void) { return gIntrAggr; }
+static void hostRestoreIntrAggr (unsigned number, const char *what)
+{
+  if (!hostInterruptMode () || !hostIntrAggrActive ()) return;
+  gUfsQueue.programIntrAggr ();
+  const uint32_t iacr = read32 (gHost.hc, kUfsRegUtriacr);
+  if (iacr & kUfsIacrEnable) {
+    gRootDiagnostic.iacr = iacr;
+  } else {
+    hostWrite (kUfsRegUtriacr, 0U);
+    gIntrAggr = false;
+    gUfsQueue.intrAggr = false;
+    hostPowerLog ("%s %u: UTRIACR did not read back IAEN (%08x): interrupt aggregation disabled", what, number, iacr);
+  }
+}
 static bool hostAsyncSubmit (const UfsSlot &slot, uint64_t deadline, UfsAsyncCallback cb, void *ctx)
 {
   return gAsyncEngine.submit (slot.index, slot.entry, deadline, cb, ctx);
@@ -845,15 +863,33 @@ static void hostEnableInterrupt (void)
   uint64_t router = 0;
   if (armcpu_spi_attach (kUfsIrq, false, hostInterrupt, nullptr, &readback, &router) != kIOReturnSuccess) return;
   hostWrite (0x20, kUfsIrqUtrcs);
+  // Enable conservative UFSHCI 4.0 UTRIACR interrupt aggregation (IACTH=4, IATOVAL=1 [40 us])
+  // using Linux ufshcd's two-step sequence; verify IAEN readback before clearing UTRD.I on data commands.
+  hostWrite (kUfsRegUtriacr, ufsUtriacrEncode (true));
+  hostWrite (kUfsRegUtriacr, ufsUtriacrResetValue ());
+  const uint32_t iacr = read32 (gHost.hc, kUfsRegUtriacr);
+  if (iacr & kUfsIacrEnable) {
+    gIntrAggr = true;
+    gUfsQueue.intrAggr = true;
+    gRootDiagnostic.iacr = iacr;
+  } else {
+    hostWrite (kUfsRegUtriacr, 0);
+    gIntrAggr = false;
+    gUfsQueue.intrAggr = false;
+  }
   gUfsQueue.enableInterrupts ();
   if (armcpu_spi_set_enabled (kUfsIrq, true) != kIOReturnSuccess) {
     gUfsQueue.maskInterrupts ();
+    hostWrite (kUfsRegUtriacr, 0);
+    gIntrAggr = false;
+    gUfsQueue.intrAggr = false;
     return;
   }
   gIrqMode = true;
   native_ufs_irq_mode = 1;
-  IOLog ("NativeUfs: interrupt mode enabled (INTID %u, IE %08x, %u data slots + 1 recovery slot, %u delivery workers, cpu qos %u us)\n",
-         kUfsIrq, kUfsIrqEnableMask, gSlotPool.poolCount (), kDeliveryWorkers, kUfsCpuQosLimitUs);
+  IOLog ("NativeUfs: interrupt mode enabled (INTID %u, IE %08x, UTRIACR %08x, %u data slots + 1 recovery slot, %u delivery workers, cpu qos %u/%u us linger %u us)\n",
+         kUfsIrq, kUfsIrqEnableMask, gRootDiagnostic.iacr, gSlotPool.poolCount (), kDeliveryWorkers,
+         kUfsCpuQosSingleLimitUs, kUfsCpuQosLimitUs, kUfsCpuQosLingerUs);
 }
 
 // The request list on a write-combined page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots use

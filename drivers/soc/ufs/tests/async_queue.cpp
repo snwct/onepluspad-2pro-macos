@@ -25,25 +25,43 @@ namespace {
 #include "../RootTransportLayout.h"
 
 struct FakeMmio {
+  struct WriteRec {
+    unsigned offset;
+    uint32_t value;
+  };
   std::atomic<uint32_t> is {0};
   std::atomic<uint32_t> ie {0};
+  std::atomic<uint32_t> iacr {0};
   std::atomic<uint32_t> db {0};
+  std::atomic<unsigned> iacrWrites {0};
   std::atomic<unsigned> clearCalls {0};
+  bool recordWrites = false;
+  std::mutex logMu;
+  std::vector<WriteRec> writeLog;
 
   uint32_t read32 (unsigned offset) const
   {
     switch (offset) {
       case 0x20: return is.load (std::memory_order_acquire);
       case 0x24: return ie.load (std::memory_order_acquire);
+      case 0x4C: return iacr.load (std::memory_order_acquire);
       case 0x58: return db.load (std::memory_order_acquire);
       default: return 0;
     }
   }
   void write32 (unsigned offset, uint32_t value)
   {
+    if (recordWrites) {
+      std::lock_guard<std::mutex> g (logMu);
+      writeLog.push_back ({ offset, value });
+    }
     switch (offset) {
       case 0x20: is.fetch_and (~value, std::memory_order_acq_rel); break; // W1C
       case 0x24: ie.store (value, std::memory_order_release); break;
+      case 0x4C:
+        iacr.store (value, std::memory_order_release);
+        iacrWrites.fetch_add (1, std::memory_order_relaxed);
+        break;
       case 0x58: db.fetch_or (value, std::memory_order_acq_rel); break;  // doorbell write-1-to-ring
       case 0x5C:                                                         // UTRLCLR: must not be used without device-side ABORT TASK
         clearCalls.fetch_add (1, std::memory_order_relaxed);
@@ -621,11 +639,19 @@ static void testRetryVerdict ()
 }
 
 struct FakeQosPort {
+  struct Op {
+    bool isHold;
+    int handle;
+    uint32_t limitUs;
+  };
   uint64_t nowUs = 1000;
   bool active = true;
   bool locked = false;
+  bool failNextHold = false;
   int nextHandle = 1;
   int activeHandle = -1;
+  std::vector<int> liveHandles;
+  std::vector<Op> ops;
   uint32_t lastLimit = 0;
   unsigned holdCalls = 0;
   unsigned releaseCalls = 0;
@@ -638,17 +664,34 @@ struct FakeQosPort {
   uint64_t ticks (uint32_t us) const { return us; }
   int hold (uint32_t limitUs)
   {
-    assert (locked && activeHandle < 0);
+    assert (locked);
+    if (failNextHold) {
+      failNextHold = false;
+      return -1;
+    }
     lastLimit = limitUs;
     ++holdCalls;
-    activeHandle = nextHandle++;
-    return activeHandle;
+    const int h = nextHandle++;
+    liveHandles.push_back (h);
+    activeHandle = h;
+    ops.push_back ({ true, h, limitUs });
+    return h;
   }
   void release (int handle)
   {
-    assert (locked && handle == activeHandle);
+    assert (locked);
+    bool found = false;
+    for (auto it = liveHandles.begin (); it != liveHandles.end (); ++it) {
+      if (*it == handle) {
+        liveHandles.erase (it);
+        found = true;
+        break;
+      }
+    }
+    assert (found);
     ++releaseCalls;
-    activeHandle = -1;
+    activeHandle = liveHandles.empty () ? -1 : liveHandles.back ();
+    ops.push_back ({ false, handle, 0 });
   }
   bool wanted () const { return active; }
   void arm (uint64_t delayTicks)
@@ -770,58 +813,191 @@ static void testCpuQosLifecycle ()
   FakeQosPort port;
   UfsCpuQos q;
 
-  // First command acquires latency hold; second concurrent command takes lockless fast path.
-  ufsCpuQosBegin (port, q);
-  assert (port.holdCalls == 1 && port.lastLimit == kUfsCpuQosLimitUs && port.activeHandle >= 0);
-  const unsigned locksAfterFirst = port.lockCalls;
-  ufsCpuQosBegin (port, q);
-  assert (port.holdCalls == 1 && port.lockCalls == locksAfterFirst);
+  // Verify tuned defaults: 200 us isolated QD=1 (allows ret 129 us, blocks cl5 1983 us),
+  // 44 us burst WFI-only, 2000 us linger, UINT32_MAX unheld sentinel (never 0).
+  assert (q.singleLimitUs == 200U && q.limitUs == 44U && q.lingerUs == 2000U);
+  assert (q.activeLimitUs == kUfsCpuQosUnheld && kUfsCpuQosUnheld == UINT32_MAX);
 
-  // First command completes while second is still in flight -> no linger timer armed yet.
-  port.nowUs += 50;
-  ufsCpuQosEnd (port, q);
-  assert (port.armCalls == 0 && port.activeHandle >= 0);
-
-  // Last command completes -> arms one-shot 10 ms linger timer.
+  // Isolated QD=1 command acquires 200 us hold, lingers 2 ms, then releases cleanly.
+  ufsCpuQosBegin (port, q);
+  assert (port.holdCalls == 1 && port.lastLimit == kUfsCpuQosSingleLimitUs && port.activeHandle >= 0);
   port.nowUs += 50;
   ufsCpuQosEnd (port, q);
   assert (port.armCalls == 1 && port.lastDelayUs == kUfsCpuQosLingerUs && port.activeHandle >= 0);
+  port.nowUs += kUfsCpuQosLingerUs;
+  ufsCpuQosTimer (port, q);
+  assert (port.releaseCalls == 1 && port.activeHandle < 0 && q.activeLimitUs == kUfsCpuQosUnheld && q.heldTicks > 0);
 
-  // New command runs within linger window -> fast path, no re-hold; early timer firing re-arms remaining window.
-  port.nowUs += 4000;
+  // Concurrent burst (QD >= 2): first acquires 200 us, second tightens to 44 us (acquiring 44 us
+  // BEFORE releasing 200 us so there is zero unheld gap), third takes lockless fast path.
+  port.nowUs += 10000;
+  port.ops.clear ();
+  ufsCpuQosBegin (port, q);
+  const int looseHandle = port.activeHandle;
+  assert (port.holdCalls == 2 && port.lastLimit == kUfsCpuQosSingleLimitUs && looseHandle >= 0);
+  ufsCpuQosBegin (port, q);
+  assert (port.holdCalls == 3 && port.releaseCalls == 2 && port.lastLimit == kUfsCpuQosLimitUs && port.activeHandle >= 0);
+  assert (port.liveHandles.size () == 1 && port.activeHandle != looseHandle);
+  assert (port.ops.size () == 3);
+  assert (port.ops[0].isHold && port.ops[0].handle == looseHandle && port.ops[0].limitUs == kUfsCpuQosSingleLimitUs);
+  assert (port.ops[1].isHold && port.ops[1].handle == port.activeHandle && port.ops[1].limitUs == kUfsCpuQosLimitUs);
+  assert (!port.ops[2].isHold && port.ops[2].handle == looseHandle);
+  const unsigned locksAfterBurst = port.lockCalls;
+  ufsCpuQosBegin (port, q);
+  assert (port.holdCalls == 3 && port.lockCalls == locksAfterBurst);
+
+  // Completing 2 of 3 leaves 1 in flight -> no linger timer armed yet.
+  port.nowUs += 50;
+  ufsCpuQosEnd (port, q);
+  ufsCpuQosEnd (port, q);
+  assert (port.armCalls == 1 && port.activeHandle >= 0);
+
+  // Last command completes -> arms one-shot 2 ms linger timer.
+  port.nowUs += 50;
+  ufsCpuQosEnd (port, q);
+  assert (port.armCalls == 2 && port.lastDelayUs == kUfsCpuQosLingerUs && port.activeHandle >= 0);
+
+  // New command runs within linger window -> fast path at 44 us, no re-hold; early timer re-arms remaining window.
+  port.nowUs += 500;
   ufsCpuQosBegin (port, q);
   port.nowUs += 100;
   ufsCpuQosEnd (port, q);
-  assert (port.holdCalls == 1 && port.armCalls == 1);
-  port.nowUs += 2000; // only 2 ms idle since lastIdle, need 8 ms more
+  assert (port.holdCalls == 3 && port.armCalls == 2);
+  port.nowUs += 500; // only 500 us idle since lastIdle, need 1500 us more
   ufsCpuQosTimer (port, q);
-  assert (port.releaseCalls == 0 && port.activeHandle >= 0);
-  assert (port.armCalls == 2 && port.lastDelayUs == kUfsCpuQosLingerUs - 2000);
+  assert (port.releaseCalls == 2 && port.activeHandle >= 0);
+  assert (port.armCalls == 3 && port.lastDelayUs == kUfsCpuQosLingerUs - 500);
 
-  // Timer fires after full linger idle -> releases hold and accounts heldTicks.
+  // Timer fires after full linger idle -> releases 44 us hold and restores UINT32_MAX sentinel.
   port.nowUs += kUfsCpuQosLingerUs;
   ufsCpuQosTimer (port, q);
-  assert (port.releaseCalls == 1 && port.activeHandle < 0 && q.heldTicks > 0);
+  assert (port.releaseCalls == 3 && port.activeHandle < 0 && q.activeLimitUs == kUfsCpuQosUnheld);
 
-  // Re-acquires on next burst, then quiesce immediately releases and suppresses holds during sleep.
+  // Failed hold(44) during tightening MUST keep the existing 200 us hold intact.
   port.nowUs += 50000;
   ufsCpuQosBegin (port, q);
-  assert (port.holdCalls == 2 && port.activeHandle >= 0);
+  const int keptHandle = port.activeHandle;
+  assert (port.holdCalls == 4 && port.lastLimit == kUfsCpuQosSingleLimitUs && q.activeLimitUs == kUfsCpuQosSingleLimitUs);
+  port.failNextHold = true;
+  ufsCpuQosBegin (port, q);
+  assert (port.holdCalls == 4 && port.releaseCalls == 3 && port.activeHandle == keptHandle);
+  assert (q.handle == keptHandle && q.activeLimitUs == kUfsCpuQosSingleLimitUs);
   ufsCpuQosEnd (port, q);
+  ufsCpuQosEnd (port, q);
+
+  // Rapid consecutive QD=1 I/Os within linger window tighten from 200 us to 44 us once hold succeeds.
+  port.nowUs += 300; // still inside 2 ms linger window
+  ufsCpuQosBegin (port, q);
+  assert (port.holdCalls == 5 && port.releaseCalls == 4 && port.lastLimit == kUfsCpuQosLimitUs);
+  ufsCpuQosEnd (port, q);
+
+  // Quiesce immediately releases and suppresses holds during sleep.
   ufsCpuQosQuiesce (port, q);
-  assert (port.releaseCalls == 2 && port.activeHandle < 0 && port.cancelCalls == 1);
+  assert (port.releaseCalls == 5 && port.activeHandle < 0 && port.cancelCalls == 1 && q.activeLimitUs == kUfsCpuQosUnheld);
 
   ufsCpuQosBegin (port, q);
-  assert (port.holdCalls == 2 && port.activeHandle < 0); // suppressed while quiesced
+  assert (port.holdCalls == 5 && port.activeHandle < 0); // suppressed while quiesced
   ufsCpuQosEnd (port, q);
 
   // Resume re-enables holds.
   ufsCpuQosResume (port, q);
   ufsCpuQosBegin (port, q);
-  assert (port.holdCalls == 3 && port.activeHandle >= 0);
+  assert (port.holdCalls == 6 && port.lastLimit == kUfsCpuQosSingleLimitUs && port.activeHandle >= 0);
   ufsCpuQosEnd (port, q);
   ufsCpuQosQuiesce (port, q);
-  assert (port.activeHandle < 0);
+  assert (port.activeHandle < 0 && q.activeLimitUs == kUfsCpuQosUnheld);
+}
+
+static void testInterruptAggregation ()
+{
+  // UFSHCI 4.0 UTRIACR (offset 0x4C) two-step Linux ufshcd contract:
+  // polled mode writes 0; step 1 sets IAEN(31) | IAPWEN(24) | IACTH(4<<8) | IATOVAL(1 = 40 us) with CTR=0;
+  // step 2 resets counter/timer separately with IAEN(31) | CTR(16) and IAPWEN=0.
+  assert (ufsUtriacrEncode (false) == 0U);
+  assert (ufsUtriacrEncode (false, 4, 1, true) == 0U);
+  assert (ufsUtriacrEncode (true) == 0x81000401U);
+  assert ((ufsUtriacrEncode (true) & kUfsIacrEnable) != 0);
+  assert ((ufsUtriacrEncode (true) & kUfsIacrParamWrite) != 0);
+  assert ((ufsUtriacrEncode (true) & kUfsIacrReset) == 0);
+  assert (((ufsUtriacrEncode (true) >> kUfsIacrCountShift) & kUfsIacrCountMask) == 4U);
+  assert ((ufsUtriacrEncode (true) & kUfsIacrTimeoutMask) == 1U);
+  assert (ufsUtriacrEncode (true, 4, 1, true) == 0x81010401U);
+  assert (ufsUtriacrResetValue () == 0x80010000U);
+
+  // UTRD DW0 bit 24 (UTP_REQ_DESC_INT_CMD): clear on regular data commands when aggregation is active,
+  // set on control/non-data commands and when aggregation is disabled in IRQ mode, clear in polled mode.
+  assert (!ufsUtrdIntrCmd (false, false, true));
+  assert (!ufsUtrdIntrCmd (false, true, true));
+  assert (ufsUtrdIntrCmd (true, false, true));
+  assert (ufsUtrdIntrCmd (true, false, false));
+  assert (!ufsUtrdIntrCmd (true, true, true));
+  assert (ufsUtrdIntrCmd (true, true, false));
+
+  // UfsSdbQueue MMIO behavior: disabled preserves 0x4C untouched; enabled uses two-step programIntrAggr()
+  // and resets counter/timer on ackTransferCompletion().
+  FakeMmio mmio;
+  mmio.recordWrites = true;
+  UfsSdbQueue<FakeMmio> q { mmio };
+  q.programIntrAggr ();
+  q.enableInterrupts ();
+  q.ackTransferCompletion ();
+  assert (mmio.iacrWrites.load () == 0 && mmio.iacr.load () == 0U);
+
+  mmio.writeLog.clear ();
+  q.intrAggr = true;
+  q.programIntrAggr ();
+  q.enableInterrupts ();
+  assert (mmio.iacrWrites.load () == 2 && mmio.writeLog.size () == 3);
+  assert (mmio.writeLog[0].offset == kUfsRegUtriacr && mmio.writeLog[0].value == 0x81000401U);
+  assert (mmio.writeLog[1].offset == kUfsRegUtriacr && mmio.writeLog[1].value == 0x80010000U);
+  assert (mmio.writeLog[2].offset == 0x24U && mmio.writeLog[2].value == kUfsIrqEnableMask);
+  assert ((mmio.iacr.load () & kUfsIacrEnable) != 0);
+  mmio.is.store (kUfsIrqUtrcs);
+  q.ackTransferCompletion ();
+  assert (mmio.is.load () == 0U);
+  assert (mmio.iacrWrites.load () == 3 && mmio.iacr.load () == 0x80010000U);
+
+  // Recovery ordering: finishRecovery() MUST reprogram UTRIACR (IAEN=1) strictly BEFORE ringing any
+  // doorbell for requeued regular data commands (UTRD DW0.I == 0) after a host reset zeroed 0x4C.
+  FakeMmio recMmio;
+  recMmio.recordWrites = true;
+  UfsSdbQueue<FakeMmio> recQ { recMmio };
+  recQ.intrAggr = true;
+  FakePort recPort (recMmio);
+  UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (recQ, recPort);
+  engine.reset (8);
+  CompletionRecord r0 {0};
+  assert (engine.submit (0, 0, 1000, recordCb, &r0));
+  assert (engine.startRecovery ());
+  // Simulate host reset clearing UTRIACR to 0.
+  recMmio.iacr.store (0U);
+  recMmio.db.store (0U);
+  recMmio.writeLog.clear ();
+  assert (engine.finishRecovery (true, true) == 1U);
+  assert (recMmio.writeLog.size () >= 4);
+  assert (recMmio.writeLog[0].offset == kUfsRegUtriacr && recMmio.writeLog[0].value == 0x81000401U);
+  assert (recMmio.writeLog[1].offset == kUfsRegUtriacr && recMmio.writeLog[1].value == 0x80010000U);
+  assert (recMmio.writeLog[2].offset == 0x58U && recMmio.writeLog[2].value == 1U);
+  assert (recMmio.writeLog[3].offset == 0x24U && recMmio.writeLog[3].value == kUfsIrqEnableMask);
+  // Complete the requeued command and verify IRQ completion works.
+  recPort.ocs[0] = 0;
+  recMmio.db.store (0U);
+  recMmio.is.store (kUfsIrqUtrcs);
+  assert (engine.handleInterrupt () == 1U);
+  assert (engine.drainCompletions () == 1U && r0.called && r0.status == kUfsAsyncOk);
+
+  // Suspend/resume GDSC collapse: UTRIACR cleared to 0 across sleep must be restored by programIntrAggr()
+  // before the first post-resume regular data command rings its doorbell.
+  recMmio.iacr.store (0U);
+  recMmio.writeLog.clear ();
+  recQ.programIntrAggr ();
+  assert ((recMmio.read32 (kUfsRegUtriacr) & kUfsIacrEnable) != 0);
+  CompletionRecord r1 {1};
+  assert (engine.submit (1, 1, 2000, recordCb, &r1));
+  assert (recMmio.writeLog.size () == 3);
+  assert (recMmio.writeLog[0].offset == kUfsRegUtriacr && recMmio.writeLog[0].value == 0x81000401U);
+  assert (recMmio.writeLog[1].offset == kUfsRegUtriacr && recMmio.writeLog[1].value == 0x80010000U);
+  assert (recMmio.writeLog[2].offset == 0x58U && recMmio.writeLog[2].value == 2U);
 }
 
 } // namespace
@@ -841,6 +1017,7 @@ int main ()
   testTimeoutStressConcurrency ();
   testRetryVerdict ();
   testCpuQosLifecycle ();
+  testInterruptAggregation ();
   std::printf ("ufs-async-queue: all tests passed\n");
   return 0;
 }

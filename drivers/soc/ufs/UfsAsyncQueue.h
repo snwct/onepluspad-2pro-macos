@@ -12,7 +12,50 @@ enum : uint32_t {
   kUfsScsiTimeoutUs = 30000000U,   // 30 s, matching Linux SD_TIMEOUT
   kUfsOcsInvalid = 0x0FU,          // OCS_INVALID_COMMAND_STATUS (Linux include/ufs/ufshci.h)
   kUfsMaxSlots = 32U,
+  // UFSHCI 4.0 (JEDEC JESD223E §5.4.1 / Linux include/ufs/ufshci.h) UTRIACR at offset 0x4C:
+  // bit 31 IAEN, bit 24 IAPWEN (required to latch IACTH/IATOVAL), bit 20 IASB (RO),
+  // bit 16 CTR (counter/timer reset), bits 12:8 IACTH, bits 7:0 IATOVAL (40 us ticks).
+  kUfsRegUtriacr = 0x4CU,
+  kUfsIacrEnable = 1U << 31,
+  kUfsIacrParamWrite = 1U << 24,
+  kUfsIacrStatus = 1U << 20,
+  kUfsIacrReset = 1U << 16,
+  kUfsIacrCountShift = 8U,
+  kUfsIacrCountMask = 0x1FU,
+  // UFSHCI 4.0 (JEDEC JESD223E §5.4.1 / Linux include/ufs/ufshci.h) IATOVAL field bits 7:0 (40 us ticks).
+  kUfsIacrTimeoutMask = 0xFFU,
+  // JEDEC JESD223E §5.4.1 (UTRIACR: IACTH 1..31, IATOVAL 40 us ticks 1..255): deliberately
+  // conservative below Linux include/ufs/ufshcd.h defaults (INT_AGGR_DEF_TH=16, INT_AGGR_DEF_TO=2
+  // [80 us]) to bound QD=1 tail latency to <= 40 us while still batching high-QD bursts.
+  kUfsIacrDefaultCount = 4U,
+  kUfsIacrDefaultTimeout = 1U,
 };
+
+// Linux drivers/ufs/core/ufshcd.c ufshcd_config_intr_aggr(): step 1 latches IACTH/IATOVAL with
+// IAEN|IAPWEN (CTR=0); step 2 resets counter/timer separately via ufsUtriacrResetValue() (IAEN|CTR, IAPWEN=0).
+static constexpr uint32_t ufsUtriacrEncode (bool enable, uint8_t count = kUfsIacrDefaultCount,
+                                            uint8_t timeout = kUfsIacrDefaultTimeout, bool reset = false)
+{
+  if (!enable) return 0U;
+  const uint32_t c = static_cast<uint32_t> (count) & kUfsIacrCountMask;
+  const uint32_t t = static_cast<uint32_t> (timeout) & kUfsIacrTimeoutMask;
+  return kUfsIacrEnable | kUfsIacrParamWrite | (reset ? kUfsIacrReset : 0U) | (c << kUfsIacrCountShift) | t;
+}
+
+static constexpr uint32_t ufsUtriacrResetValue ()
+{
+  return kUfsIacrEnable | kUfsIacrReset;
+}
+
+// UFSHCI 4.0 §6.1.1 / Linux ufshcd.c (UTP_REQ_DESC_INT_CMD, UTRD DW0 bit 24):
+// regular data commands clear bit 24 when UTRIACR aggregation is active so the controller
+// batches completions; control/non-data commands and non-aggregated IRQ mode set bit 24.
+static constexpr bool ufsUtrdIntrCmd (bool irqMode, bool intrAggrActive, bool isRegularData)
+{
+  if (!irqMode) return false;
+  if (intrAggrActive && isRegularData) return false;
+  return true;
+}
 
 enum : int {
   kUfsAsyncOk = 0,
@@ -89,10 +132,23 @@ struct UfsSlotPool {
 template <class Mmio>
 struct UfsSdbQueue {
   Mmio &mmio;
+  bool intrAggr = false;
 
   void submit (uint32_t entry) { mmio.write32 (0x58, 1U << entry); }
   uint32_t readInterruptStatus () { return mmio.read32 (0x20); }
-  void ackTransferCompletion () { mmio.write32 (0x20, kUfsIrqUtrcs); }
+  void ackTransferCompletion ()
+  {
+    mmio.write32 (0x20, kUfsIrqUtrcs);
+    // Match Linux ufshcd_transfer_req_compl(): reset aggregation counter/timer before reading UTRLDBR.
+    if (intrAggr) mmio.write32 (kUfsRegUtriacr, ufsUtriacrResetValue ());
+  }
+  void programIntrAggr ()
+  {
+    if (!intrAggr) return;
+    // Two-step Linux ufshcd contract: latch IACTH/IATOVAL (IAPWEN=1, CTR=0), then reset counter/timer (IAPWEN=0, CTR=1).
+    mmio.write32 (kUfsRegUtriacr, ufsUtriacrEncode (true));
+    mmio.write32 (kUfsRegUtriacr, ufsUtriacrResetValue ());
+  }
   void enableInterrupts () { mmio.write32 (0x24, kUfsIrqEnableMask); }
   void maskInterrupts () { mmio.write32 (0x24, 0); }
   uint32_t completedMask (uint32_t outstanding) { return outstanding & ~mmio.read32 (0x58); }
@@ -559,6 +615,9 @@ public:
     port.unlockIrq ();
     for (unsigned i = 0; i < preps; ++i) port.prepareRequeue (prep[i]);
     port.lockIrq ();
+    // Program UTRIACR BEFORE ringing any doorbell so requeued regular data commands (UTRD DW0.I == 0)
+    // can never complete while IAEN is still 0 after a host reset.
+    queue.programIntrAggr ();
     const uint64_t nowTick = port.now ();
     for (unsigned s = 0; s < maxSlots; ++s) {
       if (!slots[s].active || !slots[s].held) continue;
