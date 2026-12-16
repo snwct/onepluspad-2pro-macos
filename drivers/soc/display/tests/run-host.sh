@@ -132,6 +132,10 @@ $CXX_BIN -std=c++20 -O1 $FLAGS -Idrivers/soc/gpu -I"drivers/soc/display/NativeGo
   drivers/soc/display/tests/display-hold.cpp -o "$OUT/display-hold"
 "$OUT/display-hold"
 
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"drivers/soc/display/Sm8750Dpu" \
+  "drivers/soc/display/Sm8750Dpu/tests/dpu_clean_host.cpp" -o "$OUT/dpu_clean_host"
+"$OUT/dpu_clean_host"
+
 $CXX_BIN -std=c++20 -O2 $FLAGS -I"$OUT" -I"drivers/soc/display/Sm8750Dpu" \
   "drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp" -o "$OUT/dpu_flip_host"
 ASAN_OPTIONS=detect_leaks=0 "$OUT/dpu_flip_host"

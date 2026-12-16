@@ -69,5 +69,7 @@ int main()
   assert(prepare(CleanReason::handoff).action == Action::refused && events == std::vector<Event>{scanout});
   failInit = failFallback = false;
   assert(prepare(CleanReason::eligible).action == Action::initialized);
+  assert((events == std::vector<Event>{fullBacking, check}));
+  assert(prepare(CleanReason::eligible).action == Action::skipped && events == std::vector<Event>{dsb});
   std::puts("Sm8750Dpu conditional clean host tests: all passed");
 }

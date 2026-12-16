@@ -381,14 +381,22 @@ class Flipper {
   const char *failure = nullptr;
   Stats st;
   Cadence cad;
+  struct CursorCleanState {
+    bool cleaned = false;
+    uint32_t seed = 0;
+    uint64_t off = 0;
+    uint64_t end = 0;
+  };
   CleanEpoch cleanEpochs[smmu::kSlots];
   uint64_t backingBytes[smmu::kSlots] = {};
   uint64_t cursorBackingBytes[smmu::kCursorSlots] = {};
+  CursorCleanState cursorClean[smmu::kCursorSlots] = {};
   uint64_t *pages = nullptr;   // kSlotPages entries, the caller's (kSlotPages * 8 bytes: not in the kext's __DATA)
 
   void invalidateCleanEpochs()
   {
     for (auto &epoch : cleanEpochs) epoch = {};
+    for (auto &cc : cursorClean) cc = {};
     programmedValid = false;  // timing/power discontinuities also invalidate register assumptions
     cursorProgrammedValid = false;
     cursorCurrent = {};
@@ -942,6 +950,7 @@ class Flipper {
     hw.surfaceRelease(cursorSlots.slot[s].cookie);
     cursorSlots.clear(s);
     cursorBackingBytes[s] = 0;
+    cursorClean[s] = {};
   }
   struct PreparedCursor {
     bool apply = false;
@@ -979,6 +988,7 @@ class Flipper {
     const bool spanFits = c.offset <= length && need.bytes <= length - c.offset;
     if (cs >= 0 && (length != cursorBackingBytes[cs] || !spanFits)) return kSm8750DpuFlipSize;
     if (!spanFits || length > uint64_t(smmu::kCursorSlotPages - smmu::kGuardPages) * 4096) return kSm8750DpuFlipSize;
+    bool newlyMapped = false;
     if (cs < 0) {
       cs = cursorSlots.victim();
       if (cs < 0) return kSm8750DpuFlipSlots;
@@ -1002,18 +1012,36 @@ class Flipper {
       }
       cursorSlots.take(unsigned(cs), c.surface, c.memory, cookie, count);
       cursorBackingBytes[cs] = length;
+      cursorClean[cs] = {};
+      newlyMapped = true;
       ++st.cursorMaps;
     }
     const uint64_t cleanOff = c.offset + uint64_t(c.glyphY) * c.rowBytes;
     const uint64_t cleanLen = (uint64_t(c.glyphH) - 1) * c.rowBytes + uint64_t(c.glyphX + c.glyphW) * 4;
-    const uint64_t cleanStart = hw.nowUs();
-    const bool cleaned = hw.surfaceCleanPhysical(tables.cursorSlotL3(unsigned(cs)), cleanOff, cleanLen);
-    st.cursorCleanUs += hw.nowUs() - cleanStart;
-    if (!cleaned) return kSm8750DpuFlipClean;
-    ++st.cursorCleans;
+    const uint64_t cleanEnd = cleanOff + cleanLen;
+    const CursorCleanState &cc = cursorClean[cs];
+    const bool surfaceChanged = newlyMapped || cs != cursorSlots.shown;
+    const bool sameValidSeed = !surfaceChanged && cc.cleaned && c.seed != 0 && c.seed == cc.seed;
+    const bool rangeCovered = sameValidSeed && cleanOff >= cc.off && cleanEnd <= cc.end;
+    const bool pixelsDirty = dirtyPixels || !sameValidSeed;
+    if (pixelsDirty || !rangeCovered) {
+      const uint64_t cleanStart = hw.nowUs();
+      const bool cleaned = hw.surfaceCleanPhysical(tables.cursorSlotL3(unsigned(cs)), cleanOff, cleanLen);
+      st.cursorCleanUs += hw.nowUs() - cleanStart;
+      if (!cleaned) return kSm8750DpuFlipClean;
+      const bool contiguousUnion = sameValidSeed && !dirtyPixels && cleanOff <= cc.end && cleanEnd >= cc.off;
+      if (contiguousUnion) {
+        const uint64_t nextOff = cleanOff < cc.off ? cleanOff : cc.off;
+        const uint64_t nextEnd = cleanEnd > cc.end ? cleanEnd : cc.end;
+        cursorClean[cs] = {true, c.seed, nextOff, nextEnd};
+      } else {
+        cursorClean[cs] = {true, c.seed, cleanOff, cleanEnd};
+      }
+      ++st.cursorCleans;
+    }
     const uint32_t iova = smmu::cursorSlotIova(unsigned(cs)) + uint32_t(c.offset);
     out.target = cursor::plan(iova, uint32_t(c.rowBytes), uint32_t(c.width), uint32_t(c.height), c.panelX, c.panelY,
-                              c.glyphX, c.glyphY, c.glyphW, c.glyphH, dirtyPixels);
+                              c.glyphX, c.glyphY, c.glyphW, c.glyphH, pixelsDirty);
     out.apply = true;
     out.slot = out.target.visible() ? cs : -1;
     return kSm8750DpuFlipShown;
@@ -1024,7 +1052,7 @@ class Flipper {
     r.latchUs = r.workUs = 0;
     if (state != State::ready || !cursorReady || slots.shown < 0) return refuse(r, kSm8750DpuFlipOff);
     PreparedCursor pc{};
-    const uint32_t curErr = prepareCursor(r.cursor, pc, true);
+    const uint32_t curErr = prepareCursor(r.cursor, pc, false);
     if (curErr != kSm8750DpuFlipShown) return refuse(r, curErr);
     const bool curChanged = pc.apply && (!cursorProgrammedValid || !cursorCurrent.sameGeometry(pc.target) ||
                                          !cursorProgrammed.sameGeometry(pc.target) || pc.target.dirtyPixels ||
@@ -1103,7 +1131,6 @@ class Flipper {
       return refuse(r, kSm8750DpuFlipSize);
     uint64_t mapUs = 0;
     bool mapped = false;
-    CleanPages before{};
     if (s < 0) {
       s = slots.victim();
       if (s < 0) return refuse(r, kSm8750DpuFlipSlots);
@@ -1119,9 +1146,6 @@ class Flipper {
         hw.surfaceRelease(cookie);
         return refuse(r, kSm8750DpuFlipSize);
       }
-      const uint64_t start = hw.nowUs();
-      before = hw.surfaceAttributes(pages, count);
-      st.cleanCheckUs += hw.nowUs() - start;
       if (!mapPages(unsigned(s), count, &why)) {
         hw.note("flip: a %llux%llu surface not mapped into window %d: %s", (unsigned long long)r.width, (unsigned long long)r.height, s, why);
         hw.surfaceRelease(cookie);
@@ -1136,7 +1160,7 @@ class Flipper {
       st.mapUs += mapUs;
     }
     const uint64_t c0 = hw.nowUs();
-    const auto action = cleanForFlip(unsigned(s), r, need.bytes, producerComplete, mapped ? &before : nullptr);
+    const auto action = cleanForFlip(unsigned(s), r, need.bytes, producerComplete, mapped);
     if (action == CleanEpoch::Action::refused) return refuse(r, kSm8750DpuFlipClean);
     const uint64_t cleanUs = hw.nowUs() - c0;
     PreparedCursor pc{};
@@ -1145,7 +1169,7 @@ class Flipper {
     const Target t{smmu::slotIova(unsigned(s)) + uint32_t(r.offset), uint32_t(r.rowBytes), true, r.sourceX, r.sourceY, sw, sh};
     const bool baseChanged = !(s == slots.shown && sameTarget(current, t) && programmedValid && sameTarget(programmed, t));
     const bool curNewProgram = pc.apply && (!cursorProgrammedValid || !cursorProgrammed.sameGeometry(pc.target) ||
-                                            cursorSlots.pending >= 0);
+                                            pc.target.dirtyPixels || cursorSlots.pending >= 0);
     const bool curNeedsWait = pc.apply && (curNewProgram || !cursorCurrent.sameGeometry(pc.target));
     if (!baseChanged && !curNeedsWait) {
       ++st.reshows;
@@ -1394,6 +1418,7 @@ class Flipper {
       hw.surfaceRelease(cursorSlots.slot[i].cookie);
       cursorSlots.clear(i);
       cursorBackingBytes[i] = 0;
+      cursorClean[i] = {};
     }
     hw.withIntrLock([&] {
       vblankKeepFrames = 0;
@@ -1407,27 +1432,36 @@ class Flipper {
   }
 
  private:
-  CleanEpoch::Action cleanForFlip(unsigned s, const Sm8750DpuFlipRequest &r, uint64_t bytes, bool producerComplete, const CleanPages *before)
+  CleanEpoch::Action cleanForFlip(unsigned s, const Sm8750DpuFlipRequest &r, uint64_t bytes, bool producerComplete, bool mapped)
   {
     const smmu::Slot &slot = slots.slot[s];
     const uint64_t *ptes = tables.slotL3(s);
-    const bool reportMap = before && st.maps <= cfg.detailFlips;
+    const bool reportMap = mapped && st.maps <= cfg.detailFlips;
     uint32_t mode = 0;
-    CleanPages after{};
+    CleanPages attrs{};
     const auto verify = [&] {
       const uint64_t start = hw.nowUs();
       mode = hw.surfaceCacheMode(slot.cookie);
-      if (reportMap || mode == kSurfaceWriteCombined) after = hw.surfaceAttributes(ptes, slot.pages);
+      if (reportMap || mode == kSurfaceWriteCombined) attrs = hw.surfaceAttributes(ptes, slot.pages);
       st.cleanCheckUs += hw.nowUs() - start;
-      return cleanEligibility(mode, after);
+      return cleanEligibility(mode, attrs);
     };
     CleanReason reason = CleanReason::eligible;
     if (cfg.forceFullClean) reason = CleanReason::forced;
     else if (!producerComplete) reason = CleanReason::handoff;
-    if (reason == CleanReason::eligible) reason = verify();
-    else if (reportMap) verify();
-    if (reason == CleanReason::eligible && before && !before->allWriteCombined()) reason = CleanReason::attributes;
-    const CleanPages mappedAttributes = after;
+    if (reason == CleanReason::eligible) {
+      if (cleanEpochs[s].initialized) {
+        // Retained, wired slot pages and their pmap cache attributes stay pinned until eviction,
+        // rebind, or invalidation; skip the per-flip full-backing page walk on steady-state flips.
+        mode = hw.surfaceCacheMode(slot.cookie);
+        if (!mode) reason = CleanReason::unknownMode;
+        else if (mode != kSurfaceWriteCombined) reason = CleanReason::mode;
+      } else {
+        reason = verify();
+      }
+    } else if (reportMap) {
+      verify();
+    }
     const auto clean = [&](bool wholeBacking) {
       const uint64_t start = hw.nowUs();
       const bool ok = hw.surfaceCleanPhysical(ptes, wholeBacking ? 0 : r.offset, wholeBacking ? backingBytes[s] : bytes);
@@ -1439,10 +1473,9 @@ class Flipper {
     const auto result = cleanEpochs[s].prepare(reason, clean, verify, [&] { hw.barrier(); });
     if (result.reason != CleanReason::eligible) ++st.cleanReasons[unsigned(result.reason)];
     if (reportMap)
-      hw.note("clean map %llu: span %u off %u row %u mode %#x WC/other/unknown %u/%u/%u -> %u/%u/%u init %u reason %s",
+      hw.note("clean map %llu: span %u off %u row %u mode %#x WC/other/unknown %u/%u/%u init %u reason %s",
               static_cast<unsigned long long>(st.maps), unsigned(backingBytes[s]), unsigned(r.offset), unsigned(r.rowBytes), mode,
-              before->wc, before->other, before->unknown, mappedAttributes.wc, mappedAttributes.other, mappedAttributes.unknown,
-              result.action == CleanEpoch::Action::initialized, cleanReasonName(result.reason));
+              attrs.wc, attrs.other, attrs.unknown, result.action == CleanEpoch::Action::initialized, cleanReasonName(result.reason));
     return result.action;
   }
 

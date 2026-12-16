@@ -1169,22 +1169,29 @@ static void testConditionalClean()
       r.hw.cleanEvents.emplace_back(i % 2 ? "CPU published" : "GPU retired");
       CHECK(show(*surface) == kSm8750DpuFlipShown);
       const auto &events = r.hw.cleanEvents;
+      const auto checks = std::count(events.begin(), events.end(), "check");
       const auto check = std::find(events.begin(), events.end(), "check");
       const auto clean = std::find(events.begin(), events.end(), "clean");
       const auto flush = std::find(events.begin(), events.end(), "flush");
-      CHECK(check < flush && flush != events.end());
-      CHECK(std::find(check, flush, "barrier") != flush);
-      if (i == 0) CHECK(check < clean && clean < flush);
-      else CHECK(clean == events.end());
+      CHECK(flush != events.end());
+      if (i == 0) {
+        // Initial bind performs pre-clean verify() + one-time post-clean TOCTOU verify() (2 walks, down from 3).
+        CHECK(checks == 2 && check < clean && clean < flush);
+        CHECK(std::find(check, flush, "barrier") != flush);
+      } else {
+        // Retained, pinned, initialized swapchain slots skip per-flip page-attribute walks and cache cleans.
+        CHECK(checks == 0 && clean == events.end());
+        CHECK(std::find(events.begin(), flush, "barrier") != flush);
+      }
     }
   }
   CHECK(r.f.st.maps == 3 && r.f.st.cleanInits == 3 && r.f.st.cleans == 3 && r.f.st.cleanSkips == 12);
-  CHECK(r.f.st.cleanUs == 300 && r.f.st.cleanCheckUs >= 150);
+  CHECK(r.f.st.cleanUs == 300 && r.f.st.cleanCheckUs == 60);
   CHECK(r.ram.cleans >= 3 && r.smmu.onlyBankWrites());
 
   r.hw.cleanEvents.clear();
   CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanSkips == 13);
-  CHECK((r.hw.cleanEvents == std::vector<std::string>{"check", "barrier"}));
+  CHECK((r.hw.cleanEvents == std::vector<std::string>{"barrier"}));
   auto q = req(&c);
   q.offset = 4096;
   CHECK(r.f.request(q, true) == kSm8750DpuFlipShown && r.f.current.base % sm::kSlotBytes == 4096);
@@ -1192,11 +1199,21 @@ static void testConditionalClean()
   q.offset = UINT64_MAX - 63;
   CHECK(r.f.request(q, true) == kSm8750DpuFlipSize && r.f.st.cleanSkips == 14);
 
-  // The last backing page is outside the pixel span. It still invalidates the epoch.
+  // While initialized, steady-state flips skip the full page walk; invalidating or rebinding triggers a full
+  // page-attribute re-verification covering the entire backing (including the last page outside the pixel span).
   r.hw.nonWcPage = c.pages.back();
+  r.hw.cleanEvents.clear();
+  CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanSkips == 15);
+  CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "check") == 0 &&
+        std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "clean") == 0);
+  r.f.invalidateCleanEpochs();
+  r.hw.cleanEvents.clear();
   CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanReasons[unsigned(CleanReason::attributes)] == 1);
+  CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "check") == 1);
   r.hw.nonWcPage = 0;
+  r.hw.cleanEvents.clear();
   CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanInits == 4);
+  CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "check") == 2);
   c.cacheMode = 0x700;
   CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanReasons[unsigned(CleanReason::mode)] == 1);
   c.cacheMode = kSurfaceWriteCombined;
@@ -1207,7 +1224,7 @@ static void testConditionalClean()
   r.hw.cleanEvents.clear();
   CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanReasons[unsigned(CleanReason::forced)] == 1);
   CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "clean") == 1);
-  CHECK(r.f.st.cleanSkips == 14 && !r.f.cleanEpochs[r.f.slots.shown].initialized);
+  CHECK(r.f.st.cleanSkips == 15 && !r.f.cleanEpochs[r.f.slots.shown].initialized);
   r.f.cfg.forceFullClean = false;
   CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanInits == 6);
   r.hw.failCleanBytes = allocation;   // the required initial clean fails; the scanout-only fallback works
@@ -1215,14 +1232,18 @@ static void testConditionalClean()
   CHECK(r.f.st.cleanFailures == 1 && r.f.st.cleanInits == 6 && r.f.st.cleanFull == 5);
   r.hw.failCleanBytes = UINT64_MAX;
   CHECK(show(e) == kSm8750DpuFlipClean && r.f.st.cleanFailures == 3 && r.f.st.cleanInits == 6);
-  CHECK(r.f.slots.slot[r.f.slots.shown].key == &d && r.f.st.cleanSkips == 14);
+  CHECK(r.f.slots.slot[r.f.slots.shown].key == &d && r.f.st.cleanSkips == 15);
   CHECK(a.refs == 0 && r.f.st.evictions == 1);
   r.hw.failCleanBytes = 0;
   CHECK(show(e) == kSm8750DpuFlipShown && r.f.st.cleanInits == 7);
+  r.hw.cleanEvents.clear();
   CHECK(show(a) == kSm8750DpuFlipShown && r.f.st.cleanInits == 8 && a.refs == 1);
+  CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "check") == 2);
   q = req(&a);
-  q.memory = &q;   // new descriptor for the same surface identity
+  q.memory = &q;   // new descriptor for the same surface identity -> rebind triggers re-verification
+  r.hw.cleanEvents.clear();
   CHECK(r.f.request(q, true) == kSm8750DpuFlipShown && r.f.st.cleanInits == 9 && a.refs == 2);
+  CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "check") == 2);
   CHECK(show(a) == kSm8750DpuFlipShown && r.f.st.cleanInits == 10);
 
   e.mapFails = true;
@@ -1234,7 +1255,7 @@ static void testConditionalClean()
   r.dpu.latchNever = true;
   // A successful acquisition clean preceding a failed latch is a pass, but never a shown initialization.
   c.cacheMode = kSurfaceWriteCombined;
-  CHECK(show(c) == kSm8750DpuFlipLatch && r.f.st.cleanInits == 11 && r.f.st.cleanSkips == 14 && r.f.st.cleanFull == 5);
+  CHECK(show(c) == kSm8750DpuFlipLatch && r.f.st.cleanInits == 11 && r.f.st.cleanSkips == 15 && r.f.st.cleanFull == 5);
   CHECK(r.f.st.flips + r.f.st.reshows == r.f.st.cleanInits + r.f.st.cleanSkips + r.f.st.cleanFull);
 }
 
@@ -1678,7 +1699,7 @@ static void testVblankOffDelay()
   CHECK((r.dpu.en & kVsyncIntf1) == 0 && !r.f.vblank.enabled);
 }
 
-static Sm8750DpuCursorRequest curReq(FakeSurface *s, int32_t px, int32_t py, uint32_t w = 64, uint32_t h = 64)
+static Sm8750DpuCursorRequest curReq(FakeSurface *s, int32_t px, int32_t py, uint32_t w = 64, uint32_t h = 64, uint32_t seed = 1)
 {
   Sm8750DpuCursorRequest c{};
   if (!s) {
@@ -1686,6 +1707,7 @@ static Sm8750DpuCursorRequest curReq(FakeSurface *s, int32_t px, int32_t py, uin
     return c;
   }
   c.op = kSm8750DpuCursorShow;
+  c.seed = seed;
   c.surface = s;
   c.memory = s;
   c.rowBytes = w * 4;
@@ -1861,12 +1883,12 @@ static void testCursorPlane()
 // driver merges the swaps that arrive meanwhile into the following commit).
 static void testCursorOnlyMoves()
 {
-  auto curOnly = [](FakeSurface *s, int32_t x, int32_t y) {
+  auto curOnly = [](FakeSurface *s, int32_t x, int32_t y, uint32_t seed = 7) {
     Sm8750DpuFlipRequest q{};
     q.size = sizeof q;
     q.version = kSm8750DpuFlipVersion;
     q.keepBase = 1;
-    q.cursor = curReq(s, x, y);
+    q.cursor = curReq(s, x, y, 64, 64, seed);
     return q;
   };
 
@@ -1874,32 +1896,108 @@ static void testCursorOnlyMoves()
   r.hw.attachIrq();
   CHECK(r.ready() && r.f.cursorReady);
   FakeSurface d0(0x8d0000000ull, 2400ull * 13568), d1(0x8d4000000ull, 2400ull * 13568);
-  FakeSurface c0(0x8e0000000ull, 64ull * 256);
+  FakeSurface c0(0x8e0000000ull, 64ull * 256), c1(0x8e0100000ull, 64ull * 256);
 
+  // (a) Same surface + same non-zero seed + position moves: skips dc cvac & dirtyPixels == false.
   Sm8750DpuFlipRequest q = req(&d0);
-  q.cursor = curReq(&c0, 200, 300);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.st.cursorFlips == 1);
+  q.cursor = curReq(&c0, 200, 300, 64, 64, 7);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.st.cursorFlips == 1 && r.f.st.cursorCleans == 1);
 
   for (int32_t x : {260, 1660, 2300}) {   // in DMA4, across the seam, in DMA5
     const uint32_t frames = r.dpu.frameCount;
-    q = curOnly(&c0, x, 340);
+    q = curOnly(&c0, x, 340, 7);
     CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && q.latchTimeAbs != 0);
     CHECK(r.dpu.frameCount == frames + 1 && r.f.cursorSlots.pending == -1);
     CHECK(r.f.cursorCurrent.sameGeometry(r.f.cursorProgrammed));
   }
-  CHECK(r.f.st.cursorOnlyFlips == 3 && r.f.st.lateLatches == 0);
+  CHECK(r.f.st.cursorOnlyFlips == 3 && r.f.st.lateLatches == 0 && r.f.st.cursorCleans == 1);
+
+  // Redundant same-coordinate + same non-zero seed skips both clean and DPU flush.
+  {
+    const uint32_t frames = r.dpu.frameCount;
+    q = curOnly(&c0, 2300, 340, 7);
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 0);
+    CHECK(r.dpu.frameCount == frames && r.f.st.cursorOnlyFlips == 3 && r.f.st.cursorCleans == 1);
+  }
+
+  // (b) Same surface + CHANGED seed + SAME position (in-place glyph redraw, e.g. Arrow -> I-beam):
+  //     must run dc cvac AND set dirtyPixels = true forcing a DPU flush!
+  {
+    const uint32_t frames = r.dpu.frameCount;
+    q = curOnly(&c0, 2300, 340, 8);
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1);
+    CHECK(r.dpu.frameCount == frames + 1 && r.f.st.cursorOnlyFlips == 4 && r.f.st.cursorCleans == 2);
+    // Subsequent move with the new seed (8) skips dc cvac again.
+    q = curOnly(&c0, 2310, 340, 8);
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.st.cursorOnlyFlips == 5 && r.f.st.cursorCleans == 2);
+  }
+
+  // Same surface + CHANGED seed on a desktop reshow flip (flipSurface) also cleans & flushes cursor pipe.
+  {
+    const uint32_t frames = r.dpu.frameCount;
+    q = req(&d0);
+    q.cursor = curReq(&c0, 2310, 340, 64, 64, 9);
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1);
+    CHECK(r.dpu.frameCount == frames + 1 && r.f.st.cursorCleans == 3);
+  }
+
+  // (c) seed == 0 (unknown / legacy caller): fail-closed always cleans and forces DPU flush even at identical position.
+  {
+    const uint32_t frames = r.dpu.frameCount;
+    q = curOnly(&c0, 2310, 340, 0);
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1);
+    CHECK(r.dpu.frameCount == frames + 1 && r.f.st.cursorOnlyFlips == 6 && r.f.st.cursorCleans == 4);
+    // Repeated seed == 0 at identical position STILL fail-closed cleans & flushes.
+    q = curOnly(&c0, 2310, 340, 0);
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1);
+    CHECK(r.dpu.frameCount == frames + 2 && r.f.st.cursorOnlyFlips == 7 && r.f.st.cursorCleans == 5);
+  }
+
+  // (d) Same non-zero seed + expanded overlapping glyph rect: cleans and unions [off, end), so returning to the
+  //     earlier subrect skips dc cvac; disjoint rect with uncleaned middle gap does NOT falsely cover the gap.
+  {
+    // Switch to c1 with seed=11 and partial glyph rows [16, 32) -> cleans [16*256, 32*256).
+    q = curOnly(&c1, 2200, 340, 11);
+    q.cursor.glyphX = 0; q.cursor.glyphY = 16; q.cursor.glyphW = 64; q.cursor.glyphH = 16;
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.st.cursorCleans == 6);
+    // Expand upwards to overlapping rows [0, 24) with same seed=11 -> cleans & unions to [0, 32*256).
+    q = curOnly(&c1, 2200, 340, 11);
+    q.cursor.glyphX = 0; q.cursor.glyphY = 0; q.cursor.glyphW = 64; q.cursor.glyphH = 24;
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.st.cursorCleans == 7);
+    // Returning to rows [16, 32) or full [0, 32) is covered by the union -> ZERO cleans!
+    q = curOnly(&c1, 2210, 340, 11);
+    q.cursor.glyphX = 0; q.cursor.glyphY = 16; q.cursor.glyphW = 64; q.cursor.glyphH = 16;
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.st.cursorCleans == 7);
+    q = curOnly(&c1, 2220, 340, 11);
+    q.cursor.glyphX = 0; q.cursor.glyphY = 0; q.cursor.glyphW = 64; q.cursor.glyphH = 32;
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.st.cursorCleans == 7);
+    // Disjoint jump to rows [48, 64) leaves [32, 48) uncleaned: must clean [48, 64), and then visiting [32, 48) must clean!
+    q = curOnly(&c1, 2220, 340, 11);
+    q.cursor.glyphX = 0; q.cursor.glyphY = 48; q.cursor.glyphW = 64; q.cursor.glyphH = 16;
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.st.cursorCleans == 8);
+    q = curOnly(&c1, 2220, 340, 11);
+    q.cursor.glyphX = 0; q.cursor.glyphY = 32; q.cursor.glyphW = 64; q.cursor.glyphH = 16;
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.st.cursorCleans == 9);
+  }
 
   const uint32_t frames = r.dpu.frameCount;
-  q = req(&d1);   // a new frame and the cursor in one commit
-  q.cursor = curReq(&c0, 2200, 360);
+  q = req(&d1);   // a new frame and the same cursor/seed/covered rect in one commit: no cursor clean needed
+  q.cursor = curReq(&c1, 2200, 360, 64, 64, 11);
+  q.cursor.glyphX = 0; q.cursor.glyphY = 32; q.cursor.glyphW = 64; q.cursor.glyphH = 16;
   CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.dpu.frameCount == frames + 1);
-  CHECK(r.f.cursorCurrent.sameGeometry(r.f.cursorProgrammed) && r.f.st.cursorOnlyFlips == 3);
+  CHECK(r.f.cursorCurrent.sameGeometry(r.f.cursorProgrammed) && r.f.st.cursorCleans == 9);
+
+  // Panel wake invalidation forces a clean even with the same non-zero seed.
+  r.f.invalidateCleanEpochs();
+  q = req(&d1);
+  q.cursor = curReq(&c1, 2200, 360, 64, 64, 11);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.st.cursorCleans == 10);
 
   q = req(nullptr);
   CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.slots.shown == -1 && r.f.cursorSlots.shown == -1);
   r.f.revert("cursor-only moves cleanup");
   CHECK(r.dpu.refusedStores == 0);
-  CHECK(r.hw.liveCookies == 0 && d0.refs == 0 && d1.refs == 0 && c0.refs == 0);
+  CHECK(r.hw.liveCookies == 0 && d0.refs == 0 && d1.refs == 0 && c0.refs == 0 && c1.refs == 0);
 }
 
 int main(int argc, char **argv)
