@@ -2140,6 +2140,87 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "kernel-el0-timebase-fasttrap"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch",
+  "tests/kernel/test_el0_timebase_fasttrap.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/arm64_timebase_fasttrap_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch"
+! grep -qE '^\+.*\bmrs\b.*CNTVCTSS_EL0' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch" || exit 1
+grep -q 'CNTVCT_EL0' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch"
+grep -q 'CPU_BASE_TIMEBASE' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch"
+grep -q 'kdbg_trace_emit_ptr' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch"
+grep -q 'kdbg_typefilter' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch"
+grep -q 'arm64_timebase_from_counter_with_base' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch"
+python3 - "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch" "$OUT/fasttrap_check.S" <<'PY'
+import sys
+from pathlib import Path
+
+patch = Path(sys.argv[1]).read_text().splitlines()
+in_locore, hunks, cur = False, [], []
+for line in patch:
+    if line.startswith('diff --git '):
+        if in_locore and cur:
+            hunks.append(cur)
+        in_locore = line.endswith(' b/osfmk/arm64/locore.s')
+        cur = []
+    elif in_locore and line.startswith('@@ '):
+        if cur:
+            hunks.append(cur)
+        cur = []
+    elif in_locore and line[:1] in (' ', '+') and not line.startswith('+++'):
+        cur.append(line[1:])
+if in_locore and cur:
+    hunks.append(cur)
+
+assert len(hunks) == 3, f'expected 3 locore.s hunks, got {len(hunks)}'
+entry_start = next(i for i, l in enumerate(hunks[1]) if l.startswith('el0_synchronous_vector_64_long:'))
+entry_end = next(i for i in range(len(hunks[1]) - 1, entry_start, -1) if hunks[1][i].strip() == '#endif')
+entry_lines = hunks[1][entry_start:entry_end + 1]
+ool_start = next(i for i, l in enumerate(hunks[2]) if l.startswith('#if defined(ARM64_BOARD_CONFIG_BCM2837)'))
+ool_end = next(i for i in range(len(hunks[2]) - 1, ool_start, -1) if hunks[2][i].strip() == '#endif')
+ool_lines = hunks[2][ool_start:ool_end + 1]
+
+asm = '\n'.join([
+    '#include "arm64_timebase_fasttrap_policy.h"',
+    '#define EXT(x) _##x',
+    '#define ACT_CPUDATAP 0x100',
+    '#define CPU_PENDING_AST 0x40',
+    '#define CPU_BASE_TIMEBASE 0x80',
+    '#define __ARM_KERNEL_PROTECT__ 0',
+    '#define CONFIG_SPTM 0',
+    '#define HAS_MTE 0',
+    '#define HAS_ARM_FEAT_SME 0',
+    '#define SOP_DEBUG 0',
+    '#define HAS_APPLE_GENERIC_TIMER 0',
+    '#define HAS_CONTINUOUS_HWCLOCK 0',
+    '.macro ERET_NO_STRAIGHT_LINE_SPECULATION',
+    '  eret',
+    '  sb',
+    '.endmacro',
+    '.text',
+    '.align 2',
+    *entry_lines,
+    '  nop',
+    *ool_lines,
+]) + '\n'
+Path(sys.argv[2]).write_text(asm)
+PY
+if command -v clang >/dev/null 2>&1; then
+  clang -target arm64-apple-darwin -march=armv8.5a+crypto -DARM64_BOARD_CONFIG_BCM2837=1 -DDEVELOPMENT=1 \
+    -I"$OUT/xnu/osfmk/arm64" -x assembler-with-cpp -c "$OUT/fasttrap_check.S" -o "$OUT/fasttrap_dev.o"
+  clang -target arm64-apple-darwin -march=armv8.5a+crypto -DARM64_BOARD_CONFIG_BCM2837=1 -DDEVELOPMENT=0 -DDEBUG=0 \
+    -I"$OUT/xnu/osfmk/arm64" -x assembler-with-cpp -c "$OUT/fasttrap_check.S" -o "$OUT/fasttrap_rel.o"
+fi
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_el0_timebase_fasttrap.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "metal-submit-frontend"
 paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/submit_frontend.py", "tests/metal/test_submit_frontend.cpp"]
 run = '''
