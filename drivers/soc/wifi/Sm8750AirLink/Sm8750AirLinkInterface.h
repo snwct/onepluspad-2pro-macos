@@ -102,6 +102,7 @@ public:
 
 private:
   static int onTxEthernet(void *context, const uint8_t *frame, uint32_t length);
+  static void onTxBackpressure(void *context);
   static void onBsdPoll(OSObject *owner, IOTimerEventSource *timer);
   static void onRxDrain(OSObject *owner, IOInterruptEventSource *source, int count);
 
@@ -113,6 +114,7 @@ private:
   static void onPeerState(void *ctx, const uint8_t mac[6], int active);
 
   void syncQueuesAndLink();
+  void scheduleBsdPoll(bool resetLinkWindow = false);
   void pushRadioConfig(bool active = true);
   void pushSyncFrame();
   void pushMifFrame();
@@ -158,4 +160,8 @@ private:
   bool radioReady_ = false;
   bool retiring_ = false;
   bool syncingHwAddr_ = false;
+  bool diagPublished_ = false;
+  char lastCtrlDiag_[160]{};
+  char lastDpDiag_[224]{};
+  char lastBsdDiag_[32]{};
 };

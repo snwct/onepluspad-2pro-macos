@@ -1376,4 +1376,62 @@ inline size_t formatSummary(const State &s, char *out, size_t cap)
   return n > 0 ? (size_t(n) < cap ? size_t(n) : cap - 1u) : 0u;
 }
 
+// BSD attach/link-state watcher cadence (ms): 100 ms fast settle (matching Sm8750Wifi WifiLink.h
+// settleMs = 100), 1000 ms pre-attach fallback, and 10000 ms (6 wakeups/min) steady-state watchdog.
+// IO80211AWDLProtocol ABI (awdl-abi.py allowed_overrides) forbids overriding enable()/disable(),
+// so the 10 s steady-state watchdog catches manual ifconfig awdl0 up/down without IORegistry churn.
+constexpr uint32_t kBsdPollFastMs = 100u;
+constexpr uint32_t kBsdPollSlowMs = 1000u;
+constexpr uint32_t kBsdPollIdleMs = 10000u;
+// 100 fast ticks x 100 ms = 10 s attach/settle window matching Sm8750Wifi WifiLink.h settleMs x 100.
+constexpr uint32_t kFastBsdAttachPolls = 100u;
+
+struct BsdPollStatus {
+  bool bsdUp = false;
+  bool queuesEnabled = false;
+  bool linkReportedUp = false;
+  bool radioReady = false;
+  bool pendingTransmit = false;
+  uint32_t bsdChecks = 0u;
+  uint32_t linkPolls = 0u;
+};
+
+// Returns the next bsdPollTimer_ timeout in ms: fast 100 ms while attaching/settling or draining
+// TX backpressure, stepping back to the 10 s ABI-safe steady-state watchdog once settled.
+inline uint32_t nextBsdPollMs(const BsdPollStatus &st)
+{
+  if (!st.bsdUp) {
+    return st.bsdChecks < kFastBsdAttachPolls ? kBsdPollFastMs : kBsdPollSlowMs;
+  }
+  if (st.pendingTransmit) {
+    return kBsdPollFastMs;
+  }
+  if (st.queuesEnabled && st.linkReportedUp) {
+    return kBsdPollIdleMs;
+  }
+  // When queues are already enabled and only radioReady is missing, onRadioState -> onRxDrain wakes us.
+  if (st.queuesEnabled && !st.radioReady) {
+    return kBsdPollIdleMs;
+  }
+  return st.linkPolls < kFastBsdAttachPolls ? kBsdPollFastMs : kBsdPollIdleMs;
+}
+
+// Compare next against a bounded NUL-terminated cache; copy on change (or force) and return true iff changed.
+inline bool updateCachedText(char *cached, size_t cap, const char *next, bool force)
+{
+  if (!cached || cap == 0u) return true;
+  const char *v = next ? next : "";
+  if (!force) {
+    const size_t curLen = strlen(cached);
+    if (curLen < cap && strncmp(cached, v, cap - 1u) == 0 && v[curLen] == '\0') {
+      return false;
+    }
+  }
+  size_t len = strlen(v);
+  if (len >= cap) len = cap - 1u;
+  if (len > 0u) memcpy(cached, v, len);
+  cached[len] = '\0';
+  return true;
+}
+
 }  // namespace sm8750_airlink

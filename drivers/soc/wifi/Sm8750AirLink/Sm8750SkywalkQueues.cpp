@@ -378,7 +378,9 @@ bool Sm8750SkywalkQueues::completeReceive(const Frame &frame)
 bool Sm8750SkywalkQueues::drain()
 {
   if (!__atomic_load_n(&open_, __ATOMIC_ACQUIRE)) return false;
-  flushTransmit();
+  if (!flushTransmit() && backpressure_) {
+    backpressure_(context_);
+  }
   bool more = false;
   Frame &scratch = rx_[kRxDepth];
   for (uint32_t i = 0u; i < kDrainBatch; ++i) {

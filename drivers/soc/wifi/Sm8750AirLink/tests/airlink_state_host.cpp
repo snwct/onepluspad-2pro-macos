@@ -655,6 +655,62 @@ void testEthernetAndActionRxHelpers()
   assert(rcfg.master_channel == 6u && rcfg.bw_mhz == 20u);
 }
 
+void testBsdPollSettleAndDiagCache()
+{
+  // Before BSD attach: fast 100 ms for the 10 s window, then slow 1000 ms.
+  BsdPollStatus st{};
+  assert(nextBsdPollMs(st) == kBsdPollFastMs);
+  st.bsdChecks = kFastBsdAttachPolls - 1u;
+  assert(nextBsdPollMs(st) == kBsdPollFastMs);
+  st.bsdChecks = kFastBsdAttachPolls;
+  assert(nextBsdPollMs(st) == kBsdPollSlowMs);
+
+  // Attached, waiting for queues/link: fast 100 ms within settle window, then 10 s steady-state watchdog.
+  st.bsdUp = true;
+  st.radioReady = true;
+  st.linkPolls = 0u;
+  assert(nextBsdPollMs(st) == kBsdPollFastMs);
+  st.linkPolls = kFastBsdAttachPolls - 1u;
+  assert(nextBsdPollMs(st) == kBsdPollFastMs);
+  st.linkPolls = kFastBsdAttachPolls;
+  assert(nextBsdPollMs(st) == kBsdPollIdleMs);
+
+  // Queues enabled, radio not yet ready: 10 s watchdog (onRadioState -> onRxDrain wakes immediately on resume).
+  st.queuesEnabled = true;
+  st.linkReportedUp = false;
+  st.radioReady = false;
+  st.linkPolls = 0u;
+  assert(nextBsdPollMs(st) == kBsdPollIdleMs);
+
+  // Queues enabled + radio ready, link not yet reported: fast poll until link comes up.
+  st.radioReady = true;
+  assert(nextBsdPollMs(st) == kBsdPollFastMs);
+
+  // Fully settled (BSD attached + queues enabled + link reported up): 10 s steady-state watchdog (6 wakeups/min).
+  st.linkReportedUp = true;
+  assert(nextBsdPollMs(st) == kBsdPollIdleMs);
+
+  // Transient TX completion backpressure re-arms fast poll, then returns to 10 s watchdog once drained.
+  st.pendingTransmit = true;
+  assert(nextBsdPollMs(st) == kBsdPollFastMs);
+  st.pendingTransmit = false;
+  assert(nextBsdPollMs(st) == kBsdPollIdleMs);
+
+  // Diagnostics delta cache: suppresses unchanged updates, detects mutations and truncation.
+  char cache[8]{};
+  assert(updateCachedText(cache, sizeof(cache), "bsd=1", true));
+  assert(strcmp(cache, "bsd=1") == 0);
+  assert(!updateCachedText(cache, sizeof(cache), "bsd=1", false));
+  assert(updateCachedText(cache, sizeof(cache), "bsd=1 q", false));
+  assert(strcmp(cache, "bsd=1 q") == 0);
+  assert(!updateCachedText(cache, sizeof(cache), "bsd=1 q", false));
+  assert(updateCachedText(cache, sizeof(cache), "bsd=1 q2", false));
+  assert(strcmp(cache, "bsd=1 q") == 0);
+  assert(updateCachedText(cache, sizeof(cache), nullptr, false));
+  assert(cache[0] == '\0');
+  assert(!updateCachedText(cache, sizeof(cache), "", false));
+}
+
 }  // namespace
 
 int main()
@@ -664,6 +720,7 @@ int main()
   testAwdlControlIoctlsAndSyncTemplate();
   testPeerCacheCap();
   testEthernetAndActionRxHelpers();
+  testBsdPollSettleAndDiagCache();
   printf("airlink_state_host: PASS\n");
   return 0;
 }

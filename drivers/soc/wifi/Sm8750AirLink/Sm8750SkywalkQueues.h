@@ -19,6 +19,7 @@ class IOSkywalkTxSubmissionQueue;
 class Sm8750SkywalkQueues {
 public:
   using SendFn = int (*)(void *context, const uint8_t *frame, uint32_t length);
+  using BackpressureFn = void (*)(void *context);
 
   static constexpr uint32_t kQueues = 4u;
   static constexpr uint32_t kFrameMax = 1600u;
@@ -39,6 +40,7 @@ public:
   void enableQueues();
   void disableQueues();
   // Poll/re-arm stranded TX completions if kTxComplete experienced transient backpressure; call on loop_.
+  void setTxBackpressureCallback(BackpressureFn fn) { backpressure_ = fn; }
   bool hasPendingTransmit() const { return __atomic_load_n(&txPending_, __ATOMIC_ACQUIRE) != 0u; }
   void pokeTransmit();
 
@@ -88,6 +90,7 @@ private:
   bool eventsAttached_ = false;
   bool open_ = false;
   SendFn send_ = nullptr;
+  BackpressureFn backpressure_ = nullptr;
   void *context_ = nullptr;
 
   IOLock *rxLock_ = nullptr;
