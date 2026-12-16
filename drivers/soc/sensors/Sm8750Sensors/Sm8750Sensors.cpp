@@ -902,6 +902,22 @@ void fileServiceStopped()
 
 }
 
+struct StatusCache {
+  bool valid;
+  bool engineValid;
+  char dsp[200];
+  uint64_t state, reason, channelUp, channelUps;
+  char sns[200];
+  char pack[160];
+  char smmu[200];
+  char arena[200];
+  char rpc[300];
+  uint64_t lightRaw, lightSampleValid, lightStatus, lightValidSamples, lightInvalidSamples;
+  uint64_t lightSampleMs, lightValidMs, lightConsumer;
+  char streams[SS_STREAMS][320];
+};
+StatusCache gStatusCache;
+
 }  // namespace
 
 OSDefineMetaClassAndStructors(Sm8750AlsService, IOHIDEventService)
@@ -1129,23 +1145,27 @@ void Sm8750Sensors::rpcThread(void *self, wait_result_t)
 
 void Sm8750Sensors::publishStatus(const SgDsp &d, const Sm8750AdspHealth &h)
 {
+  StatusCache &prev = gStatusCache;
+  const int force = !prev.valid;
   char line[200];
   snprintf(line, sizeof line, "stage %d up %u fatal %u/%u link %u charger_pd %#x gen %u%s%s", h.stage, h.dsp_up, h.fatal,
            h.fatal_reports, h.link_generation, h.charger_pd, h.charger_generation, h.crash[0] ? " crash: " : "", h.crash);
-  setProperty("sm8750-sensors-dsp", line);
+  if (snt_cache_str(prev.dsp, sizeof prev.dsp, line, force)) setProperty("sm8750-sensors-dsp", line);
   IOLockLock(gGuardLock);
   const int state = gGuard.state, reason = gGuard.reason;
   IOLockUnlock(gGuardLock);
-  setProperty("sm8750-sensors-guard", sg_state_name(state));
-  setProperty("sm8750-sensors-guard-reason", sg_reason_name(reason));
-  setProperty("sm8750-sensors-channel", uint64_t(__atomic_load_n(&gChannelUp, __ATOMIC_ACQUIRE)), 32);
-  setProperty("sm8750-sensors-channel-ups", uint64_t(__atomic_load_n(&gChannelUps, __ATOMIC_ACQUIRE)), 32);
+  if (snt_cache_u64(&prev.state, uint64_t(uint32_t(state)), force)) setProperty("sm8750-sensors-guard", sg_state_name(state));
+  if (snt_cache_u64(&prev.reason, uint64_t(uint32_t(reason)), force)) setProperty("sm8750-sensors-guard-reason", sg_reason_name(reason));
+  const uint32_t channelUp = __atomic_load_n(&gChannelUp, __ATOMIC_ACQUIRE);
+  if (snt_cache_u64(&prev.channelUp, uint64_t(channelUp), force)) setProperty("sm8750-sensors-channel", uint64_t(channelUp), 32);
+  const uint32_t channelUps = __atomic_load_n(&gChannelUps, __ATOMIC_ACQUIRE);
+  if (snt_cache_u64(&prev.channelUps, uint64_t(channelUps), force)) setProperty("sm8750-sensors-channel-ups", uint64_t(channelUps), 32);
   if (gSns.up) snprintf(line, sizeof line, "node %u port %u instance %#x (generation %u)", gSns.node, gSns.port, gSns.instance, gSns.generation);
   else snprintf(line, sizeof line, "not announced (generation %u)", gSns.generation);
-  setProperty("sm8750-sensors-sns", line);
-  setProperty("sm8750-sensors-pack", gPackText);
-  setProperty("sm8750-sensors-smmu", gSmmuText);
-  setProperty("sm8750-sensors-arena", gArenaText);
+  if (snt_cache_str(prev.sns, sizeof prev.sns, line, force)) setProperty("sm8750-sensors-sns", line);
+  if (snt_cache_str(prev.pack, sizeof prev.pack, gPackText, force)) setProperty("sm8750-sensors-pack", gPackText);
+  if (snt_cache_str(prev.smmu, sizeof prev.smmu, gSmmuText, force)) setProperty("sm8750-sensors-smmu", gSmmuText);
+  if (snt_cache_str(prev.arena, sizeof prev.arena, gArenaText, force)) setProperty("sm8750-sensors-arena", gArenaText);
   const SsrStatus &s = gCore->status;   // a snapshot for a line: a torn counter does no harm
   static const char *const releases[] = {"none", "done", "refused", "unanswered", "withheld"};
   char rpc[300];
@@ -1153,31 +1173,57 @@ void Sm8750Sensors::publishStatus(const SgDsp &d, const Sm8750AdspHealth &h)
            "declined %u bytes %llu%s%s", s.stage, s.error, s.attaches, ssr_frame_name(s.frame), s.inits,
            s.release >= 0 && s.release <= SSR_RELEASE_WITHHELD ? releases[s.release] : "?", s.calls, s.opens, s.missing, s.reads,
            s.refused, s.declined, (unsigned long long)s.bytes, s.note[0] ? " first missing " : "", s.note);
-  setProperty("sm8750-sensors-rpc", rpc);
+  if (snt_cache_str(prev.rpc, sizeof prev.rpc, rpc, force)) setProperty("sm8750-sensors-rpc", rpc);
+  prev.valid = true;
   if (gEngine) {
+    const int eforce = !prev.engineValid;
     const SsLight &l = gEngine->light;
-    setProperty("sm8750-sensors-light-raw", uint64_t(l.raw_bits), 32);
-    setProperty("sm8750-sensors-light-sample-valid", bool(l.sample_valid));
-    setProperty("sm8750-sensors-light-status", uint64_t(gEngine->ch[SS_LIGHT].sample_status), 64);
-    setProperty("sm8750-sensors-light-valid-samples", uint64_t(l.samples), 32);
-    setProperty("sm8750-sensors-light-invalid-samples", uint64_t(l.invalid), 32);
-    setProperty("sm8750-sensors-light-sample-ms", l.sample_ms, 64);
-    setProperty("sm8750-sensors-light-valid-ms", l.valid_ms, 64);
-    setProperty("sm8750-sensors-light-consumer", bool(gEngine->cond.light_consumer));
-    if (OSDictionary *streams = OSDictionary::withCapacity(SS_STREAMS)) {
-      for (int i = 0; i < SS_STREAMS; ++i) {
-        char text[320];
-        ss_status(gEngine, i, text, sizeof text);
-        strlcat(text, "; consumer: ", sizeof text);
-        strlcat(text, i == SS_LIGHT ? gLightWhy : gAccelWhy, sizeof text);
-        if (OSString *v = OSString::withCString(text)) {
-          streams->setObject(ss_stream_name(i), v);
+    if (snt_cache_u64(&prev.lightRaw, uint64_t(l.raw_bits), eforce)) setProperty("sm8750-sensors-light-raw", uint64_t(l.raw_bits), 32);
+    if (snt_cache_u64(&prev.lightSampleValid, uint64_t(l.sample_valid != 0), eforce))
+      setProperty("sm8750-sensors-light-sample-valid", bool(l.sample_valid));
+    const uint64_t lightStatus = uint64_t(gEngine->ch[SS_LIGHT].sample_status);
+    if (snt_cache_u64(&prev.lightStatus, lightStatus, eforce)) setProperty("sm8750-sensors-light-status", lightStatus, 64);
+    if (snt_cache_u64(&prev.lightValidSamples, uint64_t(l.samples), eforce))
+      setProperty("sm8750-sensors-light-valid-samples", uint64_t(l.samples), 32);
+    if (snt_cache_u64(&prev.lightInvalidSamples, uint64_t(l.invalid), eforce))
+      setProperty("sm8750-sensors-light-invalid-samples", uint64_t(l.invalid), 32);
+    if (snt_cache_u64(&prev.lightSampleMs, l.sample_ms, eforce)) setProperty("sm8750-sensors-light-sample-ms", l.sample_ms, 64);
+    if (snt_cache_u64(&prev.lightValidMs, l.valid_ms, eforce)) setProperty("sm8750-sensors-light-valid-ms", l.valid_ms, 64);
+    if (snt_cache_u64(&prev.lightConsumer, uint64_t(gEngine->cond.light_consumer != 0), eforce))
+      setProperty("sm8750-sensors-light-consumer", bool(gEngine->cond.light_consumer));
+    char streamText[SS_STREAMS][320];
+    bool streamsChanged = eforce != 0;
+    for (int i = 0; i < SS_STREAMS; ++i) {
+      ss_status(gEngine, i, streamText[i], sizeof streamText[i]);
+      strlcat(streamText[i], "; consumer: ", sizeof streamText[i]);
+      strlcat(streamText[i], i == SS_LIGHT ? gLightWhy : gAccelWhy, sizeof streamText[i]);
+      if (!streamsChanged && strcmp(prev.streams[i], streamText[i]) != 0) streamsChanged = true;
+    }
+    if (streamsChanged) {
+      bool ok = false;
+      if (OSDictionary *streams = OSDictionary::withCapacity(SS_STREAMS)) {
+        ok = true;
+        for (int i = 0; i < SS_STREAMS; ++i) {
+          OSString *v = OSString::withCString(streamText[i]);
+          if (!v || !streams->setObject(ss_stream_name(i), v)) {
+            ok = false;
+            if (v) v->release();
+            break;
+          }
           v->release();
         }
+        if (ok) setProperty("sm8750-sensors-streams", streams);
+        streams->release();
       }
-      setProperty("sm8750-sensors-streams", streams);
-      streams->release();
+      if (!ok) {
+        // Retry on the next tick without advancing prev.streams or prev.engineValid on OOM.
+        prev.engineValid = false;
+        return;
+      }
+      for (int i = 0; i < SS_STREAMS; ++i)
+        snt_cache_str(prev.streams[i], sizeof prev.streams[i], streamText[i], 1);
     }
+    prev.engineValid = true;
   }
   (void)d;
 }

@@ -102,4 +102,31 @@ static inline void snt_km(SntText *t, const char *key, int64_t milli)
     snt_char(t, '=');
     snt_milli(t, milli);
 }
+/* Compare VALUE against a bounded NUL-terminated cache; copy on change (or FORCE) and return 1 iff changed. */
+static inline int snt_cache_str(char *cached, size_t cap, const char *value, int force)
+{
+    if (!cached || !cap) return 1;
+    const char *v = value ? value : "";
+    int changed = force != 0;
+    if (!changed) {
+        size_t i = 0;
+        for (; i + 1 < cap; ++i) {
+            if (cached[i] != v[i]) { changed = 1; break; }
+            if (!v[i]) break;
+        }
+        if (!changed && i + 1 == cap && v[i] != 0) changed = 1;
+    }
+    if (!changed) return 0;
+    size_t i = 0;
+    for (; i + 1 < cap && v[i]; ++i) cached[i] = v[i];
+    cached[i] = 0;
+    return 1;
+}
+static inline int snt_cache_u64(uint64_t *cached, uint64_t value, int force)
+{
+    if (!cached) return 1;
+    if (!force && *cached == value) return 0;
+    *cached = value;
+    return 1;
+}
 #endif

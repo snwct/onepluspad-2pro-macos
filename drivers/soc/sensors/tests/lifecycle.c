@@ -2,10 +2,12 @@
 #include "SensorsGuard.h"
 #include "SensorsRpc.h"
 #include "SensorsHealth.h"
+#include "SensorsText.h"
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 static uint64_t now(void *p) { (void)p; return 100; }
-static void wait(void *p,uint32_t ms) {(void)p;(void)ms;}
+static void wait_ms(void *p,uint32_t ms) {(void)p;(void)ms;}
 int main(void) {
     Sm8750AdspHealth h={.version=SM8750_ADSP_HEALTH_VERSION,.dsp_up=1,.fatal_reports=4};
     h.crash[0]='x';
@@ -28,7 +30,7 @@ int main(void) {
     sg_disable(&g); d.link_generation++;
     assert(sg_observe(&g,&d,7)==SG_OFF);
     SsrCore *c=calloc(1,sizeof(*c)); SsrConfig cfg={0};
-    SsrOps ops={.now_ms=now,.wait=wait};
+    SsrOps ops={.now_ms=now,.wait=wait_ms};
     ssr_core_init(c,&ops,&cfg); ssr_core_abort(c,"test");
     assert(ssr_core_retry(c));
     ssr_core_abort(c,"test"); c->status.release=SSR_RELEASE_UNANSWERED;
@@ -36,4 +38,31 @@ int main(void) {
     ssr_core_channel(c,0); assert(ssr_core_step(c));
     assert(c->status.stage==SsrStChannel && c->status.release==SSR_RELEASE_NONE);
     free(c);
+
+    /* Status delta cache: publish on force or change, skip unchanged values, handle edge bounds safely. */
+    char cached[8];
+    assert(snt_cache_str(cached, sizeof cached, "ready", 1) == 1);
+    assert(strcmp(cached, "ready") == 0);
+    assert(snt_cache_str(cached, sizeof cached, "ready", 0) == 0);
+    assert(snt_cache_str(cached, sizeof cached, "ready2", 0) == 1);
+    assert(strcmp(cached, "ready2") == 0);
+    assert(snt_cache_str(cached, sizeof cached, "ready2", 0) == 0);
+    assert(snt_cache_str(cached, sizeof cached, "ready", 0) == 1);
+    assert(snt_cache_str(cached, sizeof cached, "1234567", 0) == 1);
+    assert(snt_cache_str(cached, sizeof cached, "1234567", 0) == 0);
+    assert(snt_cache_str(cached, sizeof cached, "12345678", 0) == 1);
+    assert(strcmp(cached, "1234567") == 0);
+    assert(snt_cache_str(cached, sizeof cached, NULL, 0) == 1);
+    assert(cached[0] == 0);
+    assert(snt_cache_str(cached, sizeof cached, "", 0) == 0);
+    char tiny[1] = {0};
+    assert(snt_cache_str(tiny, sizeof tiny, "", 0) == 0);
+    assert(snt_cache_str(tiny, sizeof tiny, "x", 0) == 1);
+    assert(tiny[0] == 0);
+
+    uint64_t u = 0;
+    assert(snt_cache_u64(&u, 0, 1) == 1 && u == 0);
+    assert(snt_cache_u64(&u, 0, 0) == 0);
+    assert(snt_cache_u64(&u, 42, 0) == 1 && u == 42);
+    assert(snt_cache_u64(&u, 42, 0) == 0);
 }
