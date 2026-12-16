@@ -117,8 +117,8 @@ IOReturn Sm8750SkywalkQueues::open(IOService *owner, IOWorkLoop *loop, SendFn se
   context_ = context;
 
   rxLock_ = IOLockAlloc();
-  // Allocate kRxDepth ring entries + 1 heap-resident scratch entry used by drain().
-  rx_ = static_cast<Frame *>(IOMallocZeroData(sizeof(Frame) * (kRxDepth + 1u)));
+  // Defer allocating the ~400.5 KiB RX staging ring (rx_) until enableQueues() brings awdl0 UP.
+  rx_ = nullptr;
   events_ = new Sm8750SkywalkEvents;
 
   const PoolOptions txOpts{kTxPoolCount, kTxPoolCount, kCapacity, 1u, kSegmentSize, 0u, 0u};
@@ -126,7 +126,7 @@ IOReturn Sm8750SkywalkQueues::open(IOService *owner, IOWorkLoop *loop, SendFn se
   txPool_ = skywalkMakePool("sm8750-awdl-tx", owner, 1u, &txOpts);
   rxPool_ = skywalkMakePool("sm8750-awdl-rx", owner, 1u, &rxOpts);
 
-  if (!rxLock_ || !rx_ || !events_ || !events_->init(owner, this) || !txPool_ || !rxPool_) {
+  if (!rxLock_ || !events_ || !events_->init(owner, this) || !txPool_ || !rxPool_) {
     releaseResources();
     return kIOReturnNoMemory;
   }
@@ -188,12 +188,52 @@ IOReturn Sm8750SkywalkQueues::close()
   return rc;
 }
 
-void Sm8750SkywalkQueues::enableQueues()
+bool Sm8750SkywalkQueues::ensureRxRing()
 {
+  if (!rxLock_) return false;
+  IOLockLock(rxLock_);
+  const bool already = (rx_ != nullptr);
+  IOLockUnlock(rxLock_);
+  if (already) return true;
+  auto *fresh = static_cast<sm8750_airlink::SkywalkRxRing *>(IOMallocZeroData(sizeof(sm8750_airlink::SkywalkRxRing)));
+  if (!fresh) {
+    IOLog("Sm8750SkywalkQueues: failed to allocate RX staging ring (%zu bytes)\n",
+          sizeof(sm8750_airlink::SkywalkRxRing));
+    return false;
+  }
+  IOLockLock(rxLock_);
+  if (!rx_) {
+    rx_ = fresh;
+    fresh = nullptr;
+  }
+  IOLockUnlock(rxLock_);
+  if (fresh) IOFreeData(fresh, sizeof(*fresh));
+  return true;
+}
+
+void Sm8750SkywalkQueues::releaseRxRing()
+{
+  sm8750_airlink::SkywalkRxRing *old = nullptr;
+  if (rxLock_) {
+    IOLockLock(rxLock_);
+    old = rx_;
+    rx_ = nullptr;
+    IOLockUnlock(rxLock_);
+  } else {
+    old = rx_;
+    rx_ = nullptr;
+  }
+  if (old) IOFreeData(old, sizeof(*old));
+}
+
+bool Sm8750SkywalkQueues::enableQueues()
+{
+  if (!ensureRxRing()) return false;
   // Enable RX & completion queues before TX submission queue (3 -> 2 -> 1 -> 0).
   for (uint32_t i = kQueues; i-- > 0u;) {
     if (queues_[i]) queues_[i]->enable();
   }
+  return true;
 }
 
 void Sm8750SkywalkQueues::disableQueues()
@@ -202,6 +242,7 @@ void Sm8750SkywalkQueues::disableQueues()
   for (uint32_t i = 0u; i < kQueues; ++i) {
     if (queues_[i]) queues_[i]->disable();
   }
+  releaseRxRing();
 }
 
 void Sm8750SkywalkQueues::pokeTransmit()
@@ -226,12 +267,9 @@ void Sm8750SkywalkQueues::releaseResources()
   txPool_ = nullptr;
   if (rxPool_) reinterpret_cast<OSObject *>(rxPool_)->release();
   rxPool_ = nullptr;
-  if (rx_) IOFreeData(rx_, sizeof(Frame) * (kRxDepth + 1u));
-  rx_ = nullptr;
+  releaseRxRing();
   if (rxLock_) IOLockFree(rxLock_);
   rxLock_ = nullptr;
-  rxHead_ = 0u;
-  rxCount_ = 0u;
   txDoneCount_ = 0u;
   __atomic_store_n(&txPending_, 0u, __ATOMIC_RELEASE);
   if (loop_) {
@@ -327,21 +365,11 @@ bool Sm8750SkywalkQueues::enqueueRxParts(const uint8_t dstMac[6], const uint8_t 
 {
   const uint32_t total = kEthHdrLen + payloadLen;
   if (!dstMac || !srcMac || (payloadLen > 0u && !payload) || total > kFrameMax ||
-      !__atomic_load_n(&open_, __ATOMIC_ACQUIRE)) {
+      !rxLock_ || !__atomic_load_n(&open_, __ATOMIC_ACQUIRE)) {
     return false;
   }
   IOLockLock(rxLock_);
-  const bool room = rxCount_ < kRxDepth;
-  if (room) {
-    Frame &next = rx_[(rxHead_ + rxCount_) % kRxDepth];
-    next.length = static_cast<uint16_t>(total);
-    memcpy(next.bytes + 0u, dstMac, 6u);
-    memcpy(next.bytes + 6u, srcMac, 6u);
-    next.bytes[12u] = static_cast<uint8_t>((etherTypeHost >> 8) & 0xffu);
-    next.bytes[13u] = static_cast<uint8_t>(etherTypeHost & 0xffu);
-    if (payloadLen > 0u) memcpy(next.bytes + kEthHdrLen, payload, payloadLen);
-    ++rxCount_;
-  }
+  const bool room = rx_ != nullptr && rx_->pushParts(dstMac, srcMac, etherTypeHost, payload, payloadLen);
   IOLockUnlock(rxLock_);
   if (room) {
     events_->wake();
@@ -377,22 +405,15 @@ bool Sm8750SkywalkQueues::completeReceive(const Frame &frame)
 
 bool Sm8750SkywalkQueues::drain()
 {
-  if (!__atomic_load_n(&open_, __ATOMIC_ACQUIRE)) return false;
+  if (!__atomic_load_n(&open_, __ATOMIC_ACQUIRE) || !rxLock_) return false;
   flushTransmit();
   bool more = false;
-  Frame &scratch = rx_[kRxDepth];
   for (uint32_t i = 0u; i < kDrainBatch; ++i) {
     IOLockLock(rxLock_);
-    if (rxCount_ == 0u) {
-      IOLockUnlock(rxLock_);
-      return false;
-    }
-    scratch.length = rx_[rxHead_].length;
-    memcpy(scratch.bytes, rx_[rxHead_].bytes, scratch.length);
-    rxHead_ = (rxHead_ + 1u) % kRxDepth;
-    more = --rxCount_ != 0u;
+    const bool got = rx_ != nullptr && rx_->pop(rxScratch_, more);
     IOLockUnlock(rxLock_);
-    if (completeReceive(scratch)) {
+    if (!got) return false;
+    if (completeReceive(rxScratch_)) {
       __atomic_add_fetch(&rxDelivered_, 1u, __ATOMIC_RELAXED);
     } else {
       __atomic_add_fetch(&rxDropped_, 1u, __ATOMIC_RELAXED);

@@ -192,10 +192,11 @@ IOReturn Sm8750AirLinkInterface::activate(IOService *controller, IOWorkLoop *loo
   loop_->retain();
 
   rxLock_ = IOLockAlloc();
-  rxRing_ = static_cast<sm8750_airlink::ActionRxRing *>(IOMallocZeroData(sizeof(sm8750_airlink::ActionRxRing)));
+  // Defer ActionRxRing (~66.4 KiB) until awdl0 queues or AWDL sync become active.
+  rxRing_ = nullptr;
   rxWake_ = IOInterruptEventSource::interruptEventSource(this, &Sm8750AirLinkInterface::onRxDrain);
   bsdPollTimer_ = IOTimerEventSource::timerEventSource(this, &Sm8750AirLinkInterface::onBsdPoll);
-  if (!rxLock_ || !rxRing_ || !rxWake_ || !bsdPollTimer_) {
+  if (!rxLock_ || !rxWake_ || !bsdPollTimer_) {
     return failActivate(9u, kIOReturnNoMemory);
   }
   if (loop_->addEventSource(rxWake_) != kIOReturnSuccess) return failActivate(9u, kIOReturnNoMemory);
@@ -223,12 +224,47 @@ IOReturn Sm8750AirLinkInterface::activate(IOService *controller, IOWorkLoop *loo
   return kIOReturnSuccess;
 }
 
-void Sm8750AirLinkInterface::releaseRxResources()
+bool Sm8750AirLinkInterface::ensureActionRxRing()
 {
-  if (rxRing_) {
-    IOFreeData(rxRing_, sizeof(*rxRing_));
+  if (!rxLock_) return false;
+  IOLockLock(rxLock_);
+  const bool already = (rxRing_ != nullptr);
+  IOLockUnlock(rxLock_);
+  if (already) return true;
+  auto *fresh = static_cast<sm8750_airlink::ActionRxRing *>(IOMallocZeroData(sizeof(sm8750_airlink::ActionRxRing)));
+  if (!fresh) {
+    erhai_log::logf("Sm8750AirLinkInterface: ", "failed to allocate ActionRxRing (%zu bytes)",
+                    sizeof(sm8750_airlink::ActionRxRing));
+    return false;
+  }
+  IOLockLock(rxLock_);
+  if (!rxRing_) {
+    rxRing_ = fresh;
+    fresh = nullptr;
+  }
+  IOLockUnlock(rxLock_);
+  if (fresh) IOFreeData(fresh, sizeof(*fresh));
+  return true;
+}
+
+void Sm8750AirLinkInterface::releaseActionRxRing()
+{
+  sm8750_airlink::ActionRxRing *old = nullptr;
+  if (rxLock_) {
+    IOLockLock(rxLock_);
+    old = rxRing_;
+    rxRing_ = nullptr;
+    IOLockUnlock(rxLock_);
+  } else {
+    old = rxRing_;
     rxRing_ = nullptr;
   }
+  if (old) IOFreeData(old, sizeof(*old));
+}
+
+void Sm8750AirLinkInterface::releaseRxResources()
+{
+  releaseActionRxRing();
   if (rxLock_) {
     IOLockFree(rxLock_);
     rxLock_ = nullptr;
@@ -338,12 +374,13 @@ void Sm8750AirLinkInterface::onActionRx(void *ctx, const sm8750_wifi_awdl_rx_act
 {
   auto *self = static_cast<Sm8750AirLinkInterface *>(ctx);
   if (!self || __atomic_load_n(&self->retiring_, __ATOMIC_ACQUIRE) ||
-      !meta || !frame || !self->rxLock_ || !self->rxRing_) {
+      !meta || !frame || !self->rxLock_) {
     return;
   }
   const uint64_t fwTsUs = meta->has_hw_tsf ? meta->rx_tsf : meta->host_ts_us;
   IOLockLock(self->rxLock_);
-  const bool pushed = self->rxRing_->push(frame, length, meta->channel, meta->rssi_dbm, fwTsUs, meta->host_ts_us);
+  const bool pushed =
+      self->rxRing_ != nullptr && self->rxRing_->push(frame, length, meta->channel, meta->rssi_dbm, fwTsUs, meta->host_ts_us);
   IOLockUnlock(self->rxLock_);
   if (pushed && self->rxWake_) self->rxWake_->interruptOccurred(nullptr, nullptr, 0);
 }
@@ -414,16 +451,16 @@ void Sm8750AirLinkInterface::onRxDrain(OSObject *owner, IOInterruptEventSource *
     self->publishDiagnostics();
   }
 
-  if (!self->rxLock_ || !self->rxRing_) return;
+  if (!self->rxLock_) return;
   bool drained = false;
   for (;;) {
     IOLockLock(self->rxLock_);
-    const bool got = self->rxRing_->pop(self->rxRing_->drainScratch);
+    const bool got = self->rxRing_ != nullptr && self->rxRing_->pop(self->actionRxScratch_);
     IOLockUnlock(self->rxLock_);
     if (!got) break;
     drained = true;
 
-    auto &slot = self->rxRing_->drainScratch;
+    auto &slot = self->actionRxScratch_;
     // Register newly discovered unicast AWDL peer (<= 8 cap) with Sm8750Wifi.
     const uint8_t *srcMac = slot.actHdr + 0x00u;
     if (self->radioAttached_ && sm8750_airlink::isValidUnicastMac(srcMac) &&
@@ -513,11 +550,15 @@ void Sm8750AirLinkInterface::syncQueuesAndLink()
   const bool radioOk = __atomic_load_n(&radioReady_, __ATOMIC_ACQUIRE);
 
   if (enabled && !queuesEnabled_) {
-    queues_.enableQueues();
-    queuesEnabled_ = true;
+    if (ensureActionRxRing() && queues_.enableQueues()) {
+      queuesEnabled_ = true;
+    } else if (!sm8750_airlink::shouldKeepActionRxRing(false, state_.syncEnabled)) {
+      releaseActionRxRing();
+    }
   } else if (!enabled && queuesEnabled_) {
     queues_.disableQueues();
     queuesEnabled_ = false;
+    if (!sm8750_airlink::shouldKeepActionRxRing(queuesEnabled_, state_.syncEnabled)) releaseActionRxRing();
     if (linkReportedUp_) {
       (void)appleReportLinkStatus(this, IFM_AVALID, sm8750_airlink::kMediaWifiAuto);
       linkReportedUp_ = false;
@@ -534,13 +575,13 @@ void Sm8750AirLinkInterface::syncQueuesAndLink()
     ifnet_release(foundIfp);
   }
 
-  if (enabled && radioOk && !linkReportedUp_) {
+  if (enabled && queuesEnabled_ && radioOk && !linkReportedUp_) {
     const uint32_t link = IFM_AVALID | IFM_ACTIVE;
     if (appleReportLinkStatus(this, link, sm8750_airlink::kMediaWifiAuto) == kIOReturnSuccess) {
       linkReportedUp_ = true;
       (void)appleReportLinkQuality(this, kLqmGood);
     }
-  } else if (!radioOk && linkReportedUp_) {
+  } else if ((!enabled || !queuesEnabled_ || !radioOk) && linkReportedUp_) {
     (void)appleReportLinkStatus(this, IFM_AVALID, sm8750_airlink::kMediaWifiAuto);
     linkReportedUp_ = false;
   }
@@ -709,8 +750,12 @@ IOReturn Sm8750AirLinkInterface::setAWDL_SYNC_PARAMS(apple80211_awdl_sync_params
 
 IOReturn Sm8750AirLinkInterface::setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *arg)
 {
-  if (!sm8750_airlink::handleSetSyncEnabled(state_, arg)) return kIOReturnBadArgument;
+  const auto res = sm8750_airlink::applySyncEnabledTransition(
+      state_, arg, queuesEnabled_, [this]() { return ensureActionRxRing(); });
+  if (res == sm8750_airlink::SyncTransitionResult::BadArg) return kIOReturnBadArgument;
+  if (res == sm8750_airlink::SyncTransitionResult::NoMemory) return kIOReturnNoMemory;
   pushRadioConfig(true);
+  if (!sm8750_airlink::shouldKeepActionRxRing(queuesEnabled_, state_.syncEnabled)) releaseActionRxRing();
   publishDiagnostics();
   return kIOReturnSuccess;
 }

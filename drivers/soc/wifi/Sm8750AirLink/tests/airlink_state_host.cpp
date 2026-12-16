@@ -655,6 +655,86 @@ void testEthernetAndActionRxHelpers()
   assert(rcfg.master_channel == 6u && rcfg.bw_mhz == 20u);
 }
 
+void testLazyRxRingLifecycleAndOomHandling()
+{
+  // ActionRxRing is kept only while awdl0 queues or AWDL sync are active; idle frees both rx_ and ActionRxRing.
+  assert(!shouldKeepActionRxRing(false, 0u));
+  assert(shouldKeepActionRxRing(true, 0u));
+  assert(shouldKeepActionRxRing(false, 1u));
+  assert(shouldKeepActionRxRing(true, 1u));
+
+  // Lazy ActionRxRing alloc -> push -> pop into object-lifetime scratch -> free ring -> read scratch after free (ASan UAF check).
+  ActionRxSlot externalActionScratch{};
+  for (unsigned cycle = 0u; cycle < 2u; ++cycle) {
+    auto *ring = new ActionRxRing{};
+    uint8_t frame[kMinAwdlActionBytes + 12u]{};
+    frame[0] = 0xd0u;
+    frame[4] = 0x02u;
+    frame[10] = 0x02u;
+    frame[15] = static_cast<uint8_t>(0x44u + cycle);
+    frame[kDot11MgmtHdrBytes] = 0x7fu;
+    frame[sizeof(frame) - 1u] = static_cast<uint8_t>(0xa0u + cycle);
+    assert(ring->push(frame, sizeof(frame), 44u, -45, 1000u + cycle, 2000u + cycle));
+    assert(ring->pop(externalActionScratch));
+    // Free ring before consuming externalActionScratch (mirrors concurrent releaseActionRxRing during onRxDrain).
+    delete ring;
+    ring = nullptr;
+    assert(externalActionScratch.bodyLen == sizeof(frame) - kDot11MgmtHdrBytes);
+    assert(externalActionScratch.body[0] == 0x7fu);
+    assert(externalActionScratch.body[externalActionScratch.bodyLen - 1u] == static_cast<uint8_t>(0xa0u + cycle));
+    assert(externalActionScratch.actHdr[5u] == static_cast<uint8_t>(0x44u + cycle));
+  }
+
+  // Lazy SkywalkRxRing alloc -> fill/wrap/overflow -> pop into external scratch -> free ring -> verify scratch intact (ASan UAF check).
+  SkywalkRxFrame externalDataScratch{};
+  const uint8_t dstMac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01};
+  const uint8_t srcMac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+  for (unsigned cycle = 0u; cycle < 2u; ++cycle) {
+    auto *dataRing = new SkywalkRxRing{};
+    uint8_t payload[32]{};
+    for (uint32_t i = 0u; i < SkywalkRxRing::kDepth; ++i) {
+      payload[0] = static_cast<uint8_t>(i & 0xffu);
+      payload[31] = static_cast<uint8_t>(cycle + 1u);
+      assert(dataRing->pushParts(dstMac, srcMac, 0x86ddu, payload, sizeof(payload)));
+    }
+    // Full ring rejects additional frame cleanly; oversize payload also rejected.
+    assert(!dataRing->pushParts(dstMac, srcMac, 0x86ddu, payload, sizeof(payload)));
+    assert(!dataRing->pushParts(dstMac, srcMac, 0x86ddu, payload, kSkywalkFrameMax));
+    bool more = false;
+    assert(dataRing->pop(externalDataScratch, more) && more);
+    // Free ring mid-drain while consumer still reads externalDataScratch (mirrors disableQueues during drain).
+    delete dataRing;
+    dataRing = nullptr;
+    assert(externalDataScratch.length == kEthHdrBytes + sizeof(payload));
+    assert(memcmp(externalDataScratch.bytes + 0u, dstMac, 6u) == 0);
+    assert(memcmp(externalDataScratch.bytes + 6u, srcMac, 6u) == 0);
+    assert(externalDataScratch.bytes[12u] == 0x86u && externalDataScratch.bytes[13u] == 0xddu);
+    assert(externalDataScratch.bytes[kEthHdrBytes] == 0u);
+    assert(externalDataScratch.bytes[kEthHdrBytes + 31u] == static_cast<uint8_t>(cycle + 1u));
+  }
+
+  // OOM propagation in applySyncEnabledTransition: enabling sync fails closed with NoMemory and preserves prior state.
+  State st{};
+  AwdlSyncEnabledWire enableReq{1u, 0u, 1u};
+  AwdlSyncEnabledWire disableReq{1u, 0u, 0u};
+  unsigned ensureCalls = 0u;
+  assert(applySyncEnabledTransition(st, nullptr, false, [&]() { ++ensureCalls; return true; }) ==
+         SyncTransitionResult::BadArg);
+  assert(ensureCalls == 0u && st.syncEnabled == 0u && st.nullArgs == 1u);
+
+  assert(applySyncEnabledTransition(st, &enableReq, false, [&]() { ++ensureCalls; return false; }) ==
+         SyncTransitionResult::NoMemory);
+  assert(ensureCalls == 1u && st.syncEnabled == 0u && st.senSet == 0u);
+
+  // Succeeds when lazy ring allocation succeeds; disabling sync requires no allocation.
+  assert(applySyncEnabledTransition(st, &enableReq, false, [&]() { ++ensureCalls; return true; }) ==
+         SyncTransitionResult::Ok);
+  assert(ensureCalls == 2u && st.syncEnabled == 1u && st.senSet == 1u);
+  assert(applySyncEnabledTransition(st, &disableReq, false, [&]() { ++ensureCalls; return false; }) ==
+         SyncTransitionResult::Ok);
+  assert(ensureCalls == 2u && st.syncEnabled == 0u && st.senSet == 2u);
+}
+
 }  // namespace
 
 int main()
@@ -664,6 +744,7 @@ int main()
   testAwdlControlIoctlsAndSyncTemplate();
   testPeerCacheCap();
   testEthernetAndActionRxHelpers();
+  testLazyRxRingLifecycleAndOomHandling();
   printf("airlink_state_host: PASS\n");
   return 0;
 }

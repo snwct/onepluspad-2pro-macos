@@ -61,6 +61,7 @@ constexpr uint32_t kEthHdrBytes = 14u;
 constexpr uint32_t kMaxPayloadBytes = 1500u;      // Forced awdl0 MTU 1500
 constexpr uint32_t kMaxEthFrameBytes = kEthHdrBytes + kMaxPayloadBytes;  // 1514 B
 constexpr uint32_t kSkywalkFrameMax = 1600u;
+constexpr uint32_t kSkywalkRxDepth = 256u;
 constexpr uint32_t kDot11MgmtHdrBytes = 24u;
 constexpr uint32_t kAwdlFixedActionBytes = 16u;   // 0x7f + OUI(3) + 0x08 + 0x10 + subtype + rsv + phyTx(4) + tgtTx(4)
 constexpr uint32_t kMinAwdlActionBytes = kDot11MgmtHdrBytes + kAwdlFixedActionBytes;  // 40 B
@@ -1307,7 +1308,55 @@ inline bool fillActFrmHdr(uint8_t out[kActFrmHdrBytes], const uint8_t *frame, ui
   return true;
 }
 
+// Heap-allocated ring buffer transferring AWDL Ethernet RX frames into Sm8750SkywalkQueues::drain().
+// Allocated lazily while awdl0 queues are enabled; callers pop into an object-lifetime scratch slot under rxLock_.
+struct SkywalkRxFrame {
+  uint16_t length = 0u;
+  uint8_t bytes[kSkywalkFrameMax]{};
+};
+
+struct SkywalkRxRing {
+  static constexpr uint32_t kDepth = kSkywalkRxDepth;
+  SkywalkRxFrame slots[kDepth]{};
+  uint32_t head = 0u, count = 0u;
+
+  bool pushParts(const uint8_t dstMac[6], const uint8_t srcMac[6], uint16_t etherTypeHost,
+                 const uint8_t *payload, uint32_t payloadLen)
+  {
+    const uint32_t total = kEthHdrBytes + payloadLen;
+    if (!dstMac || !srcMac || (payloadLen > 0u && !payload) || total > kSkywalkFrameMax || count >= kDepth) {
+      return false;
+    }
+    SkywalkRxFrame &next = slots[(head + count) % kDepth];
+    next.length = static_cast<uint16_t>(total);
+    memcpy(next.bytes + 0u, dstMac, 6u);
+    memcpy(next.bytes + 6u, srcMac, 6u);
+    next.bytes[12u] = static_cast<uint8_t>((etherTypeHost >> 8) & 0xffu);
+    next.bytes[13u] = static_cast<uint8_t>(etherTypeHost & 0xffu);
+    if (payloadLen > 0u) memcpy(next.bytes + kEthHdrBytes, payload, payloadLen);
+    ++count;
+    return true;
+  }
+
+  bool pop(SkywalkRxFrame &out, bool &more)
+  {
+    if (count == 0u) {
+      more = false;
+      return false;
+    }
+    const SkywalkRxFrame &src = slots[head];
+    out.length = src.length;
+    if (out.length > 0u && out.length <= kSkywalkFrameMax) {
+      memcpy(out.bytes, src.bytes, out.length);
+    }
+    head = (head + 1u) % kDepth;
+    more = (--count != 0u);
+    return true;
+  }
+};
+
 // Heap-allocated ring buffer transferring AWDL Action bodies from Sm8750Wifi ladder -> Sm8750AirLink workLoop.
+// Callers pop into an object-lifetime scratch slot under rxLock_ so freeing the ring can never alias active drain state.
 struct ActionRxSlot {
   uint8_t actHdr[kActFrmHdrBytes]{};
   uint8_t body[kMaxActionBodyBytes]{};
@@ -1317,7 +1366,6 @@ struct ActionRxSlot {
 struct ActionRxRing {
   static constexpr uint32_t kSlots = 32u;
   ActionRxSlot slots[kSlots]{};
-  ActionRxSlot drainScratch{};  // Heap-resident scratch to avoid 2 KiB kernel stack frames.
   uint32_t head = 0, tail = 0, count = 0;
   uint32_t enqueued = 0, dropped = 0, dropLen = 0, dropFull = 0;
 
@@ -1362,6 +1410,31 @@ struct ActionRxRing {
     return true;
   }
 };
+
+// ActionRxRing is allocated lazily only while awdl0 queues or AWDL sync are active, and freed when both go idle.
+inline bool shouldKeepActionRxRing(bool queuesEnabled, uint32_t syncEnabled)
+{
+  return queuesEnabled || syncEnabled != 0u;
+}
+
+enum class SyncTransitionResult : uint8_t { Ok, BadArg, NoMemory };
+
+// Applies IOC 117 AWDL_SYNC_ENABLED and ensures the lazy ActionRxRing is allocated before committing sync enable.
+// Rolls back state_.syncEnabled and state_.senSet on allocation failure so the interface fails closed cleanly.
+template <class EnsureRingFn>
+inline SyncTransitionResult applySyncEnabledTransition(State &s, const void *arg, bool queuesEnabled,
+                                                       EnsureRingFn ensureRing)
+{
+  const uint32_t prevSync = s.syncEnabled;
+  const uint32_t prevSenSet = s.senSet;
+  if (!handleSetSyncEnabled(s, arg)) return SyncTransitionResult::BadArg;
+  if (shouldKeepActionRxRing(queuesEnabled, s.syncEnabled) && !ensureRing()) {
+    s.syncEnabled = prevSync;
+    s.senSet = prevSenSet;
+    return SyncTransitionResult::NoMemory;
+  }
+  return SyncTransitionResult::Ok;
+}
 
 // Sanitized state summary string (never emits raw MAC or BSSID bytes).
 inline size_t formatSummary(const State &s, char *out, size_t cap)

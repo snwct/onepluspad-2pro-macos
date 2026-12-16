@@ -3,6 +3,8 @@
 // Pinned to macOS 27.3 (26C5035r) IOSkywalkFamily exported symbols.
 #pragma once
 
+#include "Sm8750AirLinkState.h"
+
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <stdint.h>
@@ -21,7 +23,7 @@ public:
   using SendFn = int (*)(void *context, const uint8_t *frame, uint32_t length);
 
   static constexpr uint32_t kQueues = 4u;
-  static constexpr uint32_t kFrameMax = 1600u;
+  static constexpr uint32_t kFrameMax = sm8750_airlink::kSkywalkFrameMax;
 
   struct Statistics {
     uint32_t rxDelivered;
@@ -36,7 +38,8 @@ public:
   IOReturn close();
 
   // Reverse-order enable (3 -> 2 -> 1 -> 0) and forward disable (0 -> 1 -> 2 -> 3); call on loop_.
-  void enableQueues();
+  // Returns false (without enabling queues) if lazy RX staging ring allocation fails.
+  bool enableQueues();
   void disableQueues();
   // Poll/re-arm stranded TX completions if kTxComplete experienced transient backpressure; call on loop_.
   bool hasPendingTransmit() const { return __atomic_load_n(&txPending_, __ATOMIC_ACQUIRE) != 0u; }
@@ -57,17 +60,14 @@ private:
   // Queue/pool sizes sized to match IOSkywalkEthernetInterface AWDL bursts (MTU 1500 <= 2048 B buffer,
   // 4 KiB page segments, 128-entry ring depth matching WifiAwdlBridge::kAwdlDataQueueCap, 64-frame drain batch).
   static constexpr uint32_t kDepth = 128u;
-  static constexpr uint32_t kRxDepth = 256u;
+  static constexpr uint32_t kRxDepth = sm8750_airlink::kSkywalkRxDepth;
   static constexpr uint32_t kCapacity = 2048u;
   static constexpr uint32_t kTxPoolCount = 1024u;
   static constexpr uint32_t kRxPoolCount = 256u;
   static constexpr uint32_t kSegmentSize = 4096u;
   static constexpr uint32_t kDrainBatch = 64u;
 
-  struct Frame {
-    uint16_t length;
-    uint8_t bytes[kFrameMax];
-  };
+  using Frame = sm8750_airlink::SkywalkRxFrame;
 
   static uint32_t submit(OSObject *target, IOSkywalkTxSubmissionQueue *queue,
                          IOSkywalkPacket *const *packets, uint32_t count, void *context);
@@ -77,6 +77,8 @@ private:
   bool flushTransmit();
   bool drain();
   bool completeReceive(const Frame &frame);
+  bool ensureRxRing();
+  void releaseRxRing();
   void releaseResources();
 
   IOWorkLoop *loop_ = nullptr;
@@ -91,9 +93,8 @@ private:
   void *context_ = nullptr;
 
   IOLock *rxLock_ = nullptr;
-  Frame *rx_ = nullptr;  // kRxDepth ring slots + 1 heap-resident drain scratch slot
-  uint32_t rxHead_ = 0u;
-  uint32_t rxCount_ = 0u;
+  sm8750_airlink::SkywalkRxRing *rx_ = nullptr;  // Lazily allocated while queues are enabled (~400.5 KiB)
+  Frame rxScratch_{};                            // Object-lifetime drain scratch (safe across releaseRxRing)
 
   IOSkywalkPacket *txDone_[kDepth]{};
   uint32_t txDoneCount_ = 0u;

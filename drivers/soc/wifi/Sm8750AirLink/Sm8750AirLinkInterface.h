@@ -117,6 +117,8 @@ private:
   void pushSyncFrame();
   void pushMifFrame();
   void publishDiagnostics();
+  bool ensureActionRxRing();
+  void releaseActionRxRing();
   void releaseRxResources();
   IOReturn failActivate(uint32_t stage, IOReturn status);
 
@@ -129,6 +131,7 @@ private:
 
   IOLock *rxLock_ = nullptr;
   sm8750_airlink::ActionRxRing *rxRing_ = nullptr;
+  sm8750_airlink::ActionRxSlot actionRxScratch_{};  // Object-lifetime drain scratch (safe across releaseActionRxRing)
   IOInterruptEventSource *rxWake_ = nullptr;
   IOTimerEventSource *bsdPollTimer_ = nullptr;
 
