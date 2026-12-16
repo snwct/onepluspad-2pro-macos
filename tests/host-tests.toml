@@ -1367,6 +1367,35 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "metal-async-barrier-retain-frontend"
+paths = [
+  "userland/metal/NativeMetal/OwnResourceCache.h",
+  "userland/metal/NativeMetal/RenderStateCache.h",
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs",
+  "tests/metal/test_pipeline_async_barrier_retain.py",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_pipeline_async_barrier_retain.py --verify-frontend "$OUT"
+'''
+
+[[test]]
+name = "metal-async-barrier-retain"
+paths = [
+  "userland/metal/NativeMetal/OwnResourceCache.h",
+  "userland/metal/NativeMetal/RenderStateCache.h",
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs",
+  "tests/metal/test_pipeline_async_barrier_retain.py",
+]
+needs = ["METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_pipeline_async_barrier_retain.py "$OUT" "$METAL_SDK"
+'''
+
+[[test]]
 name = "metal-failed-cb-contract"
 paths = [
   "userland/metal/patches/metal-failed-cb-runtime.patch",

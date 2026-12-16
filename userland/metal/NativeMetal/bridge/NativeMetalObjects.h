@@ -489,6 +489,8 @@ bool nmb_blit_copy_icb(NmbEncoder *, const NmbIndirectCommandBuffer *source, uin
 bool nmb_blit_reset_icb(NmbEncoder *, const NmbIndirectCommandBuffer *, uint64_t start, uint64_t count, bool optimize);
 /* memoryBarrierWithScope:afterStages:beforeStages: */
 bool nmb_render_memory_barrier(NmbEncoder *, uint64_t scope, uint64_t after, uint64_t before);
+/* compute encoder memoryBarrierWithScope: */
+bool nmb_compute_memory_barrier(NmbEncoder *, uint64_t scope);
 
 NmbEncoder *nmb_compute_encoder_new(NmbCommandBuffer *);
 NmbEncoder *nmb_blit_encoder_new(NmbCommandBuffer *);
@@ -557,6 +559,7 @@ bool nmb_render_set_stencil_reference(NmbEncoder *, uint32_t front, uint32_t bac
 bool nmb_render_set_blend_color(NmbEncoder *, const float color[4]);
 bool nmb_render_set_depth_bias(NmbEncoder *, float bias, float slope_scale, float clamp);
 bool nmb_render_set_line_width(NmbEncoder *, float width);
+bool nmb_render_set_depth_clip_mode(NmbEncoder *, uint64_t mode);
 bool nmb_render_set_visibility_mode(NmbEncoder *, uint64_t mode, uint64_t offset);
 bool nmb_render_draw(NmbEncoder *, uint64_t primitive, uint32_t start, uint32_t count, uint32_t instances, uint32_t base_instance);
 /* NULL indices: drawPrimitives:indirectBuffer:; otherwise the indexed indirect draw. */

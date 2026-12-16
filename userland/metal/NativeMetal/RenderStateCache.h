@@ -8,10 +8,12 @@
 
 struct RenderStateCache {
     // Metal defaults for a fresh MTLRenderCommandEncoder:
-    // MTLCullModeNone (0), MTLWindingClockwise (0), MTLTriangleFillModeFill (0).
+    // MTLCullModeNone (0), MTLWindingClockwise (0), MTLTriangleFillModeFill (0),
+    // MTLDepthClipModeClip (0).
     uint64_t cullMode = 0;
     uint64_t frontFacingWinding = 0;
     uint64_t triangleFillMode = 0;
+    uint64_t depthClipMode = 0;
     uint64_t lastViewport[6] = {};
     uint64_t lastScissor[4] = {};
     uint32_t lastBlendColor[4] = {};
@@ -96,6 +98,15 @@ struct RenderStateCache {
         if (triangleFillMode == fillMode)
             return false;
         triangleFillMode = fillMode;
+        return true;
+    }
+
+    bool updateDepthClipMode(uint64_t mode) {
+        if (mode > 1u)
+            return true;
+        if (depthClipMode == mode)
+            return false;
+        depthClipMode = mode;
         return true;
     }
 

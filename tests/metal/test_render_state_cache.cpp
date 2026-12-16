@@ -8,10 +8,11 @@
 static void testRasterDefaultsAndValidation(void)
 {
     RenderStateCache cache;
-    // Fresh encoder matches Metal defaults (None=0, CW=0, Fill=0), so setting defaults is a no-op.
+    // Fresh encoder matches Metal defaults (None=0, CW=0, Fill=0, Clip=0), so setting defaults is a no-op.
     assert(!cache.updateCullMode(0));
     assert(!cache.updateWinding(0));
     assert(!cache.updateFillMode(0));
+    assert(!cache.updateDepthClipMode(0));
 
     // Valid transitions forward once and dedup repeats.
     assert(cache.updateCullMode(2));
@@ -26,6 +27,13 @@ static void testRasterDefaultsAndValidation(void)
     assert(!cache.updateFillMode(1));
     assert(cache.triangleFillMode == 1);
 
+    assert(cache.updateDepthClipMode(1));
+    assert(!cache.updateDepthClipMode(1));
+    assert(cache.depthClipMode == 1);
+    assert(cache.updateDepthClipMode(0));
+    assert(!cache.updateDepthClipMode(0));
+    assert(cache.depthClipMode == 0);
+
     // Out-of-range enum values always forward and never corrupt valid cached state.
     assert(cache.updateCullMode(3));
     assert(cache.cullMode == 2);
@@ -33,6 +41,9 @@ static void testRasterDefaultsAndValidation(void)
     assert(cache.frontFacingWinding == 1);
     assert(cache.updateFillMode(2));
     assert(cache.triangleFillMode == 1);
+    assert(cache.updateDepthClipMode(2));
+    assert(cache.depthClipMode == 0);
+    assert(!cache.updateDepthClipMode(0));
 }
 
 static void testViewportAndScissorDedupAndInvalidation(void)
