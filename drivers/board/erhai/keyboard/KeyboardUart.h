@@ -2,9 +2,20 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "CoverAttach.h"
 class IOService;
 namespace erhaiuart {
 bool setupPins();
+bool pollGpioIrqAttach(IOService *owner, bool currentlyPowered);
+bool gpioIrqsLive();
+bool detectIrqLive();
+bool hallIrqLive();
+void setGpioPowered(bool powered);
+void suspendGpioIrqs();
+bool resumeGpioIrqs();
+erhaiwire::GpioIrqState::Events serviceGpioIrqs();
+uint64_t detectIrqCount();
+uint64_t hallIrqCount();
 bool detected();
 int hallOpen();
 bool start(IOService *owner);

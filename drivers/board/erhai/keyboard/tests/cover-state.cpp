@@ -4,6 +4,7 @@
 // pogo_keyboard_mod_data_process and pogo_keyboard_set_touch_status.
 #include "../PogoProtocol.h"
 #include "../CoverAttach.h"
+#include <Sm8750TlmmIrq.h>
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -118,6 +119,207 @@ int main() {
     // A powered cover that went silent is sensed again at the recheck rate.
     sense.poweredOff();
     assert(sense.periodMs() == 50 && feedSense(true, 11) == Sense::none && sense.sample(true) == Sense::attach);
+
+    // IRQ-driven detached steady-state watchdog vs active debounce vs polling fallback.
+    Sense irqSense;
+    assert(!irqSense.steadyIdle() && irqSense.waitMs(true) == 20u && irqSense.waitMs(false) == 20u);
+    assert(irqSense.sample(false) == Sense::none && !irqSense.steadyIdle() && irqSense.waitMs(true) == 20u);
+    assert(irqSense.sample(false) == Sense::none && !irqSense.steadyIdle() && irqSense.waitMs(true) == 20u);
+    // 3rd consecutive high sample confirms detached steady-state -> 60 s watchdog when IRQ live, 20 ms fallback.
+    assert(irqSense.sample(false) == Sense::detach && irqSense.steadyIdle());
+    assert(irqSense.waitMs(true) == erhaiwire::kIdleWatchdogMs);
+    assert(irqSense.waitMs(false) == 20u);
+    // First low sample exits steady-state and restores 20 ms debounce for all 6 attach samples.
+    assert(irqSense.sample(true) == Sense::none && !irqSense.steadyIdle() && irqSense.waitMs(true) == 20u);
+    for (unsigned i = 0; i < 4; ++i) assert(irqSense.sample(true) == Sense::none && irqSense.waitMs(true) == 20u);
+    assert(irqSense.sample(true) == Sense::attach);
+    // After power-off recheck: stays at 50 ms until 20 high samples confirm detach -> 60 s watchdog.
+    irqSense.poweredOff();
+    assert(!irqSense.steadyIdle() && irqSense.waitMs(true) == 50u);
+    for (unsigned i = 0; i < 19; ++i) assert(irqSense.sample(false) == Sense::none && irqSense.waitMs(true) == 50u);
+    assert(irqSense.sample(false) == Sense::detach && irqSense.steadyIdle());
+    assert(irqSense.waitMs(true) == erhaiwire::kIdleWatchdogMs);
+    // Blocked failed-attach settles to 60 s watchdog after 12 low samples; hall evidence() exits immediately.
+    irqSense.failed();
+    assert(!irqSense.steadyIdle() && irqSense.waitMs(true) == 50u);
+    for (unsigned i = 0; i < 11; ++i) assert(irqSense.sample(true) == Sense::none && !irqSense.steadyIdle());
+    assert(irqSense.sample(true) == Sense::none && irqSense.steadyIdle());
+    assert(irqSense.waitMs(true) == erhaiwire::kIdleWatchdogMs && irqSense.waitMs(false) == 50u);
+    irqSense.evidence();
+    assert(!irqSense.steadyIdle() && irqSense.waitMs(true) == 50u);
+    assert(irqSense.sample(true) == Sense::attach);
+
+    // Attached wait: sleeps until silence deadline (lastRx + 500 ms) when IRQ live, caps at 50 ms without IRQ.
+    assert(erhaiwire::attachedWaitMs(10000, 5000, 10000, false, 0, true) == 500u);
+    assert(erhaiwire::attachedWaitMs(10000, 5000, 10000, false, 0, false) == 50u);
+    assert(erhaiwire::attachedWaitMs(10470, 5000, 10000, false, 0, true) == 30u);
+    assert(erhaiwire::attachedWaitMs(10470, 5000, 10000, false, 0, false) == 30u);
+    // During initial 2 s power grace, silence deadline waits until poweredAt + 2000 ms (or 50 ms fallback).
+    assert(erhaiwire::attachedWaitMs(5100, 5000, 5100, false, 0, true) == 1900u);
+    assert(erhaiwire::attachedWaitMs(5100, 5000, 5100, false, 0, false) == 50u);
+    // Pending Caps Lock retry clamps wait to lastLed + 1000 ms.
+    assert(erhaiwire::attachedWaitMs(10000, 5000, 10000, true, 9200, true) == 200u);
+    assert(erhaiwire::attachedWaitMs(10000, 5000, 10000, true, 9000, true) == 1u);
+
+    // GpioIrqState: attach, powered detect masking (1-wire UART safety), gen()-ordered IRQ servicing
+    // (preventing SMP mask-after-rearm races), per-pin detectLive()/hallLive(), late powered attach,
+    // s2idle suspend/resume, and stop()-failure polling fallback.
+    struct MockGpioOps {
+        bool detectArm = false, hallArm = false;
+        bool detectLatch = false, hallLatch = false;
+        uint32_t dGen = 0, hGen = 0;
+        bool detectLiveFlag = true, hallLiveFlag = true;
+        unsigned detectMasks = 0, detectArms = 0, detectClears = 0;
+        unsigned hallMasks = 0, hallArms = 0, hallClears = 0;
+        void maskDetect() { detectArm = false; ++detectMasks; }
+        void clearDetect() { detectLatch = false; ++detectClears; }
+        void armDetect() { detectArm = true; ++detectArms; }
+        uint32_t detectGen() const { return dGen; }
+        void maskHall() { hallArm = false; ++hallMasks; }
+        void clearHall() { hallLatch = false; ++hallClears; }
+        void armHall() { hallArm = true; ++hallArms; }
+        uint32_t hallGen() const { return hGen; }
+        bool detectLive() const { return detectLiveFlag; }
+        bool hallLive() const { return hallLiveFlag; }
+        bool isLive() const { return detectLiveFlag && hallLiveFlag; }
+        // Simulate summaryHandler() firing on a pin: masks INTR_CFG, sets latch, bumps gen().
+        void fireDetect() { detectArm = false; detectLatch = true; ++dGen; }
+        void fireHall() { hallArm = false; hallLatch = true; ++hGen; }
+    };
+    MockGpioOps ops;
+    erhaiwire::GpioIrqState irq;
+    irq.attach(ops, true);
+    assert(irq.live(ops) && irq.detectLive(ops) && irq.hallLive(ops));
+    assert(ops.detectArm && ops.hallArm && ops.detectClears == 1 && ops.hallClears == 1);
+
+    // Unrelated wakeups (private wakeGen from UART ISR, hall relay, setPowerState) while a raw latch
+    // is pending must NEVER touch detectIrq.gen or clear/rearm the pin (no Shared ABI aliasing / SMP race).
+    ops.detectLatch = true;
+    ops.hallLatch = true;
+    const unsigned dClears0 = ops.detectClears, hClears0 = ops.hallClears;
+    auto ev = irq.service(ops);
+    assert(!ev.detect && !ev.hall && ops.detectClears == dClears0 && ops.hallClears == hClears0);
+
+    // Hall-only IRQ wakes worker via private wakeGen without bumping detectGen or servicing detect_pin.
+    ops.fireHall();
+    ev = irq.service(ops);
+    assert(!ev.detect && ev.hall && ops.detectClears == dClears0 && ops.hallClears == hClears0 + 1);
+    assert(ops.dGen == 0 && ops.hGen == 1);
+
+    // Once summaryHandler() masks + bumps detectGen, service() clears and re-arms detect_pin.
+    ops.fireDetect();
+    ev = irq.service(ops);
+    assert(ev.detect && !ev.hall && !ops.detectLatch && ops.detectArm);
+    // Repeated service() without a new gen() bump is a no-op.
+    ev = irq.service(ops);
+    assert(!ev.detect && !ev.hall);
+
+    // Powering cover on masks detect_pin (shared with 1-wire UART) while keeping hall_gpio armed.
+    // detectLive() drops to false (so unpowered sense falls back to polling if stop() fails and leaves
+    // detect_pin masked), while hallLive() stays true for powered silence-deadline sleeping.
+    irq.setPowered(ops, true);
+    assert(!ops.detectArm && ops.hallArm && !irq.detectArmed && irq.hallArmed);
+    assert(!irq.detectLive(ops) && irq.hallLive(ops));
+    // Regression: failed erhaiuart::stop() leaves detect_pin masked while sense enters steadyIdle ->
+    // sense.waitMs(irq.detectLive(ops)) MUST stay on 50 ms polling instead of 60 s blind sleep!
+    Sense stopFailSense;
+    stopFailSense.failed();
+    for (unsigned i = 0; i < 12; ++i) stopFailSense.sample(true);
+    assert(stopFailSense.steadyIdle());
+    assert(stopFailSense.waitMs(irq.detectLive(ops)) == 50u);
+    assert(erhaiwire::attachedWaitMs(10000, 5000, 10000, false, 0, irq.hallLive(ops)) == 500u);
+
+    ops.fireDetect();  // spurious/stale gen while powered must not re-arm detect_pin
+    ops.fireHall();
+    ev = irq.service(ops);
+    assert(!ev.detect && ev.hall && !ops.detectArm && ops.hallArm);
+
+    // Suspend + resume while powered stays true (e.g. erhaiuart::stop() failed before or during sleep,
+    // so setGpioPowered(false) was withheld across all sleepWant iterations) MUST keep detect_pin masked
+    // and detectLive() false on resume while re-arming hall_gpio.
+    irq.suspend(ops);
+    assert(!irq.live(ops) && !irq.detectLive(ops) && !irq.hallLive(ops));
+    assert(!ops.detectArm && !ops.hallArm && !ops.detectLatch && !ops.hallLatch);
+    assert(irq.resume(ops));
+    assert(irq.live(ops) && !irq.detectLive(ops) && irq.hallLive(ops));
+    assert(!ops.detectArm && ops.hallArm && !irq.detectArmed && irq.hallArmed);
+    assert(stopFailSense.waitMs(irq.detectLive(ops)) == 50u);
+
+    // Late TLMM attach after pre-attach setPowered(true) + stop() failure must preserve
+    // powered=true and keep detect_pin masked even when currentlyPowered is false.
+    {
+        MockGpioOps preOps{};
+        erhaiwire::GpioIrqState preIrq{};
+        preIrq.setPowered(preOps, true);
+        preIrq.attach(preOps, true, false);
+        assert(preIrq.live(preOps) && !preIrq.detectLive(preOps) && preIrq.hallLive(preOps));
+        assert(!preOps.detectArm && preOps.hallArm && preIrq.powered && !preIrq.detectArmed && preIrq.hallArmed);
+        assert(stopFailSense.waitMs(preIrq.detectLive(preOps)) == 50u);
+    }
+
+    // Suspend masks and clears both detect_pin and hall_gpio before s2idle arms PDC wake.
+    irq.suspend(ops);
+    assert(!irq.live(ops) && !irq.detectLive(ops) && !irq.hallLive(ops));
+    assert(!ops.detectArm && !ops.hallArm && !ops.detectLatch && !ops.hallLatch);
+    // Clearing powered while suspended must not re-arm detect_pin before s2idle.
+    irq.setPowered(ops, false);
+    assert(!ops.detectArm && !ops.hallArm);
+    ops.fireHall();
+    ev = irq.service(ops);
+    assert(!ev.detect && !ev.hall && !ops.detectArm && !ops.hallArm);
+
+    // Resume reprograms and re-arms both hall_gpio and detect_pin (since !powered), snapshotting gen().
+    assert(irq.resume(ops));
+    assert(irq.live(ops) && irq.detectLive(ops) && irq.hallLive(ops));
+    assert(ops.detectArm && ops.hallArm && !ops.hallLatch);
+    assert(!irq.resume(ops));  // idempotent when already awake
+    ev = irq.service(ops);
+    assert(!ev.detect && !ev.hall);
+
+    // Late attach while cover is already powered keeps detect_pin masked and arms only hall_gpio.
+    MockGpioOps lateOps;
+    erhaiwire::GpioIrqState lateIrq;
+    lateIrq.attach(lateOps, true, true);
+    assert(lateIrq.live(lateOps) && !lateIrq.detectLive(lateOps) && lateIrq.hallLive(lateOps));
+    assert(!lateOps.detectArm && lateOps.hallArm && !lateIrq.detectArmed && lateIrq.hallArmed);
+    lateIrq.setPowered(lateOps, false);
+    assert(lateOps.detectArm && lateIrq.detectArmed && lateIrq.detectLive(lateOps));
+
+    // Runtime SPI 208 storm / relay exit disables affected pin independently -> polling fallback.
+    ops.detectLiveFlag = false;
+    assert(!irq.detectLive(ops) && irq.hallLive(ops) && !irq.live(ops));
+    ops.detectLiveFlag = true;
+    ops.hallLiveFlag = false;
+    assert(irq.detectLive(ops) && !irq.hallLive(ops) && !irq.live(ops));
+    ops.hallLiveFlag = true;
+    assert(irq.live(ops) && irq.detectLive(ops) && irq.hallLive(ops));
+
+    // Attach failure keeps both pins masked and live() false.
+    MockGpioOps failOps;
+    erhaiwire::GpioIrqState failIrq;
+    failIrq.attach(failOps, false);
+    assert(!failIrq.live(failOps) && !failIrq.detectLive(failOps) && !failIrq.hallLive(failOps));
+    assert(!failOps.detectArm && !failOps.hallArm);
+    failIrq.setPowered(failOps, true);
+    failIrq.setPowered(failOps, false);
+    failIrq.suspend(failOps);
+    assert(failIrq.resume(failOps) && !failIrq.live(failOps) && !failOps.detectArm && !failOps.hallArm);
+
+    // Verify TLMM INTR_CFG encoding for GPIO 96 (detect_pin) and GPIO 97 (hall_gpio):
+    // both non-reserved, dual-edge, raw status latched, target KPSS, wakeup_enable clear while awake.
+    assert(!sm8750tlmm::isReservedGpio(96) && !sm8750tlmm::isReservedGpio(97));
+    const uint32_t armedCfg = sm8750tlmm::intrCfg(sm8750irq::tlmm::kCfgWakeupPresent,
+                                                  sm8750irq::tlmm::Trigger::both, true, false);
+    const uint32_t maskedCfg = sm8750tlmm::intrCfg(sm8750irq::tlmm::kCfgWakeupPresent,
+                                                   sm8750irq::tlmm::Trigger::both, false, false);
+    assert((armedCfg & sm8750irq::tlmm::kCfgEnable) != 0);
+    assert((maskedCfg & sm8750irq::tlmm::kCfgEnable) == 0);
+    assert((armedCfg & sm8750irq::tlmm::kCfgWakeupEnable) == 0);
+    assert((maskedCfg & sm8750irq::tlmm::kCfgWakeupEnable) == 0);
+    assert((armedCfg & sm8750irq::tlmm::kCfgRawStatus) != 0);
+    assert((maskedCfg & sm8750irq::tlmm::kCfgRawStatus) != 0);
+    assert(((armedCfg & sm8750irq::tlmm::kCfgDetectMask) >> sm8750irq::tlmm::kCfgDetectShift) == 3u);
+    assert(sm8750irq::tlmm::targetsKpss(armedCfg));
 
     puts("cover state PASS");
 }

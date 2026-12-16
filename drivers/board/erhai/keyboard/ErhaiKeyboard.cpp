@@ -505,6 +505,8 @@ void counts() {
     count("TouchpadReports",session.touchPackets);count("DeliveredHIDReports",session.reports);
     count("CapsLedEchoes",session.ledEchoes);count("CapsLedFailures",session.ledFailures);
     count("FailedHIDReports",session.failedReports);count("UARTInterrupts",erhaiuart::irqCount());
+    session.owner->setProperty("CoverGpioIrqLive",erhaiuart::gpioIrqsLive()?kOSBooleanTrue:kOSBooleanFalse);
+    count("DetectGPIOInterrupts",erhaiuart::detectIrqCount());count("HallGPIOInterrupts",erhaiuart::hallIrqCount());
     const uint64_t request=capsRequest();
     count("CapsRequestGeneration",request>>1);count("CapsRequested",request&1);
     char caps[144];
@@ -1081,6 +1083,7 @@ void worker(void *,wait_result_t) {
     session.touchpadState=session.touchpadAtSync=-1;
     if(!erhaiuart::setupPins()){phase("connector registers unavailable");return;}
     __atomic_store_n(&bleLock,IOLockAlloc(),__ATOMIC_RELEASE);
+    session.owner->setProperty("CoverGpioIrqAttached",kOSBooleanFalse);
     setCoverAttached(false);
     session.owner->setProperty("ChargerReady",kOSBooleanFalse);
     bool watching=erhaicharger::subscribe();
@@ -1098,21 +1101,32 @@ void worker(void *,wait_result_t) {
         unsigned seen=erhaiuart::generation();uint64_t now=erhaiuart::milliseconds();
         if(__atomic_load_n(&sleepWant,__ATOMIC_ACQUIRE)){
             serviceBle(false);
+            const bool wasPowered=powered;
+            bool stopOk=true;
             if(powered){
                 releaseInput();
                 erhaiuart::power(false);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanFalse);
-                if(!erhaiuart::stop())phase("DMA quiescence unconfirmed; reset at the next attach");
+                stopOk=erhaiuart::stop();
+                if(!stopOk)phase("DMA quiescence unconfirmed; reset at the next attach");
                 powered=false;senseKnown=false;sense.reset();
             }
+            erhaiuart::suspendGpioIrqs();
+            if(wasPowered && stopOk)erhaiuart::setGpioPowered(false);
             __atomic_store_n(&sleepDone,1u,__ATOMIC_RELEASE);
             erhaiuart::wait(seen,200);continue;
         }
+        if (erhaiuart::pollGpioIrqAttach(session.owner, powered)) continue;
+        const bool resumed = erhaiuart::resumeGpioIrqs();
+        const auto gpioEv = erhaiuart::serviceGpioIrqs();
+        if (resumed || ((gpioEv.detect || gpioEv.hall) && sense.steadyIdle())) nextSample = 0;
         syncAttachSim();
         drainInject();
         int hall=erhaiuart::hallOpen();
         if(hall>=0 && hall!=lastHall){
             lastHall=hall;
+            const bool wasSteady = sense.steadyIdle();
             sense.evidence();
+            if (wasSteady) nextSample = 0;
             session.hallClosed = !hall;
             if (!hall) releaseInput();
             count("erhai-keyboard-hall",unsigned(hall));
@@ -1128,14 +1142,16 @@ void worker(void *,wait_result_t) {
         }
         serviceBle(!powered && !session.online && !session.attach.hardware && !session.hallClosed);
         if(!powered){
+            const unsigned maxWait = sense.waitMs(erhaiuart::detectIrqLive());
+            if(nextSample>now+maxWait) nextSample=now+maxWait;
             if(now<nextSample){erhaiuart::wait(seen,unsigned(nextSample-now));continue;}
             const bool low=erhaiuart::detected();
             if(!senseKnown || low!=lastSense) {
                 session.owner->setProperty("UnpoweredDetectLow",low?kOSBooleanTrue:kOSBooleanFalse);
                 lastSense=low;senseKnown=true;
             }
-            nextSample=now+sense.periodMs();
             const auto event=sense.sample(low);
+            nextSample=now+sense.waitMs(erhaiuart::detectIrqLive());
             if(event==erhaiwire::AttachSense::detach && session.online){
                 removeHids();
                 setCoverAttached(false);
@@ -1145,8 +1161,11 @@ void worker(void *,wait_result_t) {
             if(event==erhaiwire::AttachSense::attach){
                 serviceBle(false);
                 ++session.powerCycles;phase("configuring SE0");
+                erhaiuart::setGpioPowered(true);
                 if(!erhaiuart::start(session.owner)){
-                    erhaiuart::stop();sense.failed();
+                    if(erhaiuart::stop()) erhaiuart::setGpioPowered(false);
+                    sense.failed();
+                    nextSample=now+sense.waitMs(erhaiuart::detectIrqLive());
                     phase("UART setup failed; tried again when the cover is reattached or the hall sensor changes");
                     counts();continue;
                 }
@@ -1186,20 +1205,25 @@ void worker(void *,wait_result_t) {
         }
         now=erhaiuart::milliseconds();
         // POGO_KB_GRACE_MS and POGO_KB_SILENCE_MS of the Linux driver (oneplus-pogo-keyboard.c, after the vendor's pogo_keyboard).
-        if(now-poweredAt>=2000 && now-session.lastRx>=500){
+        if(now-poweredAt>=erhaiwire::kPowerGraceMs && now-session.lastRx>=erhaiwire::kSilenceTimeoutMs){
             if(session.online)removeHids();
             setCoverAttached(false);session.touchpadPolicy.onDisconnect();clearControls("disconnected");
             erhaiuart::power(false);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanFalse);
             powered=false;senseKnown=false;
             if(!erhaiuart::stop()){
-                sense.failed();phase("DMA quiescence unconfirmed; reset at the next attach");counts();continue;
+                // Keep detect_pin masked while DMA quiescence is unconfirmed (shared 1-wire line).
+                sense.failed();nextSample=0;phase("DMA quiescence unconfirmed; reset at the next attach");counts();continue;
             }
-            sense.poweredOff();
+            erhaiuart::setGpioPowered(false);
+            sense.poweredOff();nextSample=0;
             count("RXBytesLastPowerCycle",session.rxBytes-rxBefore);counts();
             phase("waiting for unpowered attach sense");continue;
         }
         if(now-lastStats>=1000){counts();lastStats=now;}
-        erhaiuart::wait(seen,50);
+        const bool ledRetryPending = session.online && session.charger.ready && !session.restarted &&
+                                     session.heartbeat && (session.capsSeen != bool(capsRequest() & 1u));
+        erhaiuart::wait(seen, erhaiwire::attachedWaitMs(now, poweredAt, session.lastRx,
+                                                        ledRetryPending, lastLed, erhaiuart::hallIrqLive()));
     }
 }
 }

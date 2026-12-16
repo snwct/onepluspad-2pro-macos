@@ -25,8 +25,8 @@ run = "python3 -m unittest discover -s tests/collection"
 
 [[test]]
 name = "keyboard-cover-state"
-paths = ["drivers/board/erhai/keyboard/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/board/erhai/keyboard/tests/cover-state.cpp -o $OUT/t && $OUT/t"
+paths = ["drivers/board/erhai/keyboard/", "drivers/common/tlmm/", "drivers/common/irq/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/tlmm -Idrivers/common/irq drivers/board/erhai/keyboard/tests/cover-state.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "keyboard-gestures"

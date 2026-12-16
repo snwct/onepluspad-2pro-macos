@@ -769,6 +769,23 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         p.write_text(p.read_text() + '\n# touch test\n')
         self.assertNotEqual(build_mod['touch_version'](), t0)
 
+    def test_keyboard_key_tracks_tlmm_irq_headers(self):
+        repo = cloned_repo(self.root, ['tools', 'drivers', 'pins'])
+        build_mod = runpy.run_path(str(repo / 'tools/build'))
+        k0 = build_mod['keyboard_version']()
+        for rel in (
+            'drivers/common/tlmm/Sm8750TlmmIrq.h',
+            'drivers/common/irq/Sm8750Irq.h',
+        ):
+            p = repo / rel
+            orig = p.read_text()
+            p.write_text(orig + '\n')
+            self.assertNotEqual(build_mod['keyboard_version'](), k0, f'{rel} did not invalidate keyboard_version()')
+            p.write_text(orig)
+        test_file = repo / 'drivers/board/erhai/keyboard/tests/cover-state.cpp'
+        test_file.write_text(test_file.read_text() + '\n')
+        self.assertEqual(build_mod['keyboard_version'](), k0)
+
     def test_sensors_key_tracks_sources(self):
         repo = cloned_repo(self.root, ['tools', 'drivers'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))

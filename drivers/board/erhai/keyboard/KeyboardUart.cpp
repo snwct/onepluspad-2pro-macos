@@ -16,7 +16,7 @@
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <kern/clock.h>
-extern "C" IOReturn armcpu_spi_attach(uint32_t,bool,void (*)(void *),void *,uint32_t *,uint64_t *);
+#include <Sm8750TlmmIrq.h>
 extern "C" volatile uint32_t sm8750_gcc_vote_owner;
 namespace erhaiuart {
 using namespace geni;
@@ -64,6 +64,13 @@ struct Pin {
 Pin txPin,rxPin,direction,supply,detect,hall;
 unsigned savedClkSel,savedMClk,savedSClk,rcg[4],rxDepth,votesAdded,serialInterrupts;
 volatile uint32_t wakeGen;
+sm8750tlmm::Pin detectIrq{}, hallIrq{};
+erhaiwire::GpioIrqState gpioIrqs{};
+bool gpioIrqsResolved;
+volatile uint32_t detectRelayRunning, hallRelayRunning;
+volatile uint32_t relayStop;
+uint32_t detectRelayInitSeen, hallRelayInitSeen;
+uint64_t detectIrqCounter, hallIrqCounter;
 bool clocked,originalClockSaved,programmedRcg,irqAttached,receiver,transmitting;
 IOSimpleLock *irqLock;
 RxIrqObservation observedRxIrqs;
@@ -160,18 +167,75 @@ bool cancel(unsigned active,unsigned ctl,unsigned status,unsigned clear) {
     se.set(clear,se.get(status));
     return !(se.get(kGeniStatus)&active);
 }
+struct TlmmOps {
+    void maskDetect() { if (detectIrq.ok) detectIrq.mask(); }
+    void clearDetect() { if (detectIrq.ok) detectIrq.clear(); }
+    void armDetect() { if (detectIrq.ok) detectIrq.arm(); }
+    uint32_t detectGen() const { return detectIrq.gen(); }
+    void maskHall() { if (hallIrq.ok) hallIrq.mask(); }
+    void clearHall() { if (hallIrq.ok) hallIrq.clear(); }
+    void armHall() { if (hallIrq.ok) hallIrq.arm(); }
+    uint32_t hallGen() const { return hallIrq.gen(); }
+    bool detectLive() const {
+        return detectIrq.live() && __atomic_load_n(&detectRelayRunning, __ATOMIC_ACQUIRE) != 0;
+    }
+    bool hallLive() const {
+        return hallIrq.live() && __atomic_load_n(&hallRelayRunning, __ATOMIC_ACQUIRE) != 0;
+    }
+    bool isLive() const { return detectLive() && hallLive(); }
+};
+void detectIrqRelay(void *, wait_result_t) {
+    uint32_t seen = __atomic_load_n(&detectRelayInitSeen, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (!detectIrq.live() || __atomic_load_n(&relayStop, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&detectRelayRunning, 0u, __ATOMIC_RELEASE);
+            notify();
+            return;
+        }
+        // Bounded 60 s wait matching Sm8750Irq.h wakeLogMs (no untimed assert_wait).
+        detectIrq.wait(seen, erhaiwire::kIdleWatchdogMs);
+        const uint32_t nowGen = detectIrq.gen();
+        if (nowGen != seen) {
+            seen = nowGen;
+            notify();
+        }
+        if (!detectIrq.live() || __atomic_load_n(&relayStop, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&detectRelayRunning, 0u, __ATOMIC_RELEASE);
+            notify();
+            return;
+        }
+    }
+}
+void hallIrqRelay(void *, wait_result_t) {
+    uint32_t seen = __atomic_load_n(&hallRelayInitSeen, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (!hallIrq.live() || __atomic_load_n(&relayStop, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&hallRelayRunning, 0u, __ATOMIC_RELEASE);
+            notify();
+            return;
+        }
+        // Bounded 60 s wait matching Sm8750Irq.h wakeLogMs (no untimed assert_wait).
+        hallIrq.wait(seen, erhaiwire::kIdleWatchdogMs);
+        const uint32_t nowGen = hallIrq.gen();
+        if (nowGen != seen) {
+            seen = nowGen;
+            notify();
+        }
+        if (!hallIrq.live() || __atomic_load_n(&relayStop, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&hallRelayRunning, 0u, __ATOMIC_RELEASE);
+            notify();
+            return;
+        }
+    }
+}
 }
 uint64_t milliseconds(){return micros()/1000;}
-unsigned generation(){return __atomic_load_n(&wakeGen,__ATOMIC_ACQUIRE);}
-void notify(){__atomic_add_fetch(&wakeGen,1,__ATOMIC_RELEASE);thread_wakeup_prim((event_t)&wakeGen,FALSE,THREAD_AWAKENED);}
+unsigned generation(){return sm8750irq::generation(&wakeGen);}
+void notify(){sm8750irq::kick(&wakeGen);}
 unsigned irqCount(){return __atomic_load_n(&serialInterrupts,__ATOMIC_RELAXED);}
 RxIrqObservation rxIrqs(){return observedRxIrqs;}
 void wait(unsigned observed,unsigned timeoutMs) {
-    if(generation()!=observed)return;
-    uint64_t deadline;clock_interval_to_deadline(timeoutMs,kMillisecondScale,&deadline);
-    assert_wait_deadline((event_t)&wakeGen,THREAD_UNINT,deadline);
-    if(generation()==observed) thread_block(THREAD_CONTINUE_NULL);
-    else clear_wait(current_thread(),THREAD_AWAKENED);
+    sm8750irq::waitFor(&wakeGen,observed,timeoutMs);
 }
 bool setupPins() {
     irqLock=IOSimpleLockAlloc();
@@ -184,6 +248,104 @@ bool setupPins() {
     txPin.config(0,3,0,false);rxPin.config(1,0,0,false);
     return true;
 }
+bool pollGpioIrqAttach(IOService *owner, bool currentlyPowered) {
+    if (gpioIrqsResolved) return false;
+    // Wait until ErhaiTouch has cleared UEFI's touch GPIO 162 and published Sm8750TlmmIrq in IOResources;
+    // calling sm8750tlmm::shared() from early IOPlatformExpertDevice boot would scan GPIO 162 as foreign
+    // and publish kStateRefused, poisoning SPI 208 for ErhaiTouch, ErhaiPenCharger, and ErhaiPump.
+    IOService *resources = IOService::getResourceService();
+    OSData *res = resources ? OSDynamicCast(OSData, resources->getProperty(sm8750irq::tlmm::kResource)) : nullptr;
+    if (!res) return false;
+    gpioIrqsResolved = true;
+
+    TlmmOps ops{};
+    const bool maskDetect = currentlyPowered || halted || gpioIrqs.powered;
+    char why[160] = {};
+    const auto *sharedTbl = res->getLength() == sizeof(sm8750irq::tlmm::Shared)
+                                ? static_cast<const sm8750irq::tlmm::Shared *>(res->getBytesNoCopy())
+                                : nullptr;
+    if (!sharedTbl || sharedTbl->magic != sm8750irq::tlmm::kMagic ||
+        sharedTbl->version != sm8750irq::tlmm::kVersion) {
+        snprintf(why, sizeof why, "%s layout mismatch", sm8750irq::tlmm::kResource);
+    } else if (sharedTbl->state != sm8750irq::tlmm::kStateUp) {
+        snprintf(why, sizeof why, "%s state=%u", sm8750irq::tlmm::kResource, sharedTbl->state);
+    } else if (!hall.open(erhaiboard::hall_gpio)) {
+        snprintf(why, sizeof why, "hall gpio%u TLMM page unavailable", erhaiboard::hall_gpio);
+    } else {
+        const bool detectOk = detectIrq.open("ErhaiKeyboard", erhaiboard::detect_pin, detect.region.va,
+                                             sm8750irq::tlmm::Trigger::both, why, sizeof why, false);
+        const bool hallOk = detectOk && hallIrq.open("ErhaiKeyboard", erhaiboard::hall_gpio, hall.region.va,
+                                                     sm8750irq::tlmm::Trigger::both, why, sizeof why, false);
+        if (detectOk && hallOk) {
+            __atomic_store_n(&relayStop, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&detectRelayInitSeen, detectIrq.gen(), __ATOMIC_RELEASE);
+            __atomic_store_n(&hallRelayInitSeen, hallIrq.gen(), __ATOMIC_RELEASE);
+            __atomic_store_n(&detectRelayRunning, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&hallRelayRunning, 1u, __ATOMIC_RELEASE);
+            thread_t td = THREAD_NULL, th = THREAD_NULL;
+            const bool detectStarted = kernel_thread_start(detectIrqRelay, nullptr, &td) == KERN_SUCCESS;
+            if (detectStarted) thread_deallocate(td);
+            const bool hallStarted = detectStarted && kernel_thread_start(hallIrqRelay, nullptr, &th) == KERN_SUCCESS;
+            if (hallStarted) thread_deallocate(th);
+            if (detectStarted && hallStarted) {
+                gpioIrqs.attach(ops, true, maskDetect);
+                if (owner) owner->setProperty("CoverGpioIrqAttached", kOSBooleanTrue);
+                IOLog("ErhaiKeyboard: TLMM SPI 208 IRQs attached (detect gpio%u, hall gpio%u, powered=%u)\n",
+                      erhaiboard::detect_pin, erhaiboard::hall_gpio, unsigned(maskDetect));
+                return true;
+            }
+            __atomic_store_n(&relayStop, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&detectRelayRunning, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&hallRelayRunning, 0u, __ATOMIC_RELEASE);
+            if (detectStarted && detectIrq.ok && detectIrq.s) {
+                // Wake the partially-started detect relay immediately without mutating Shared::gen[slot].
+                thread_wakeup_prim(reinterpret_cast<event_t>(uintptr_t(&detectIrq.s->gen[detectIrq.slot])),
+                                   FALSE, THREAD_AWAKENED);
+            }
+            snprintf(why, sizeof why, "%s IRQ relay thread failed to start", detectStarted ? "hall" : "detect");
+        }
+    }
+    gpioIrqs.attach(ops, false, maskDetect);
+    if (owner) {
+        owner->setProperty("CoverGpioIrqAttached", kOSBooleanFalse);
+        if (why[0]) owner->setProperty("CoverGpioIrqReason", why);
+    }
+    IOLog("ErhaiKeyboard: TLMM SPI 208 IRQ fallback to polling (%s)\n", why[0] ? why : "unavailable");
+    return false;
+}
+bool gpioIrqsLive() {
+    TlmmOps ops{};
+    return gpioIrqs.live(ops);
+}
+bool detectIrqLive() {
+    TlmmOps ops{};
+    return gpioIrqs.detectLive(ops);
+}
+bool hallIrqLive() {
+    TlmmOps ops{};
+    return gpioIrqs.hallLive(ops);
+}
+void setGpioPowered(bool powered) {
+    TlmmOps ops{};
+    gpioIrqs.setPowered(ops, powered);
+}
+void suspendGpioIrqs() {
+    TlmmOps ops{};
+    gpioIrqs.suspend(ops);
+}
+bool resumeGpioIrqs() {
+    TlmmOps ops{};
+    return gpioIrqs.resume(ops);
+}
+erhaiwire::GpioIrqState::Events serviceGpioIrqs() {
+    TlmmOps ops{};
+    const auto ev = gpioIrqs.service(ops);
+    if (ev.detect) ++detectIrqCounter;
+    if (ev.hall) ++hallIrqCounter;
+    return ev;
+}
+uint64_t detectIrqCount() { return detectIrqCounter; }
+uint64_t hallIrqCount() { return hallIrqCounter; }
 int hallOpen(){
     // Read only: preserve the firmware's sensor mux, bias and supply.
     if(!hall.open(erhaiboard::hall_gpio))return -1;

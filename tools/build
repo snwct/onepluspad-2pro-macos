@@ -318,7 +318,13 @@ def keyboard_version():
     state.update(audio_tools()['compiler_inputs']('keyboard'))
     directory = REPO / 'drivers/board/erhai/keyboard'
     files = sorted(p for p in directory.iterdir() if p.is_file() and p.suffix in ('.cpp', '.h', '.py', '.json'))
-    for path in [REPO / 'pins/keyboard.lock.toml', REPO / 'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h', *files]:
+    for path in [
+        REPO / 'pins/keyboard.lock.toml',
+        REPO / 'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h',
+        REPO / 'drivers/common/tlmm/Sm8750TlmmIrq.h',
+        REPO / 'drivers/common/irq/Sm8750Irq.h',
+        *files,
+    ]:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
 
