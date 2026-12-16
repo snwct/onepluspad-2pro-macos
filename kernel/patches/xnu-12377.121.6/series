@@ -161,3 +161,4 @@ local/arm64-print-what-a-CPU-that-stops-taking-interrupts-was-doin.patch
 local/arm64-el0-timebase-fasttrap.patch
 local/arm64-enable-e0pd.patch
 local/sched-amp-oryon-immediate-spill.patch
+local/arm64-bcopy-phys-default-wimg-fastpath.patch

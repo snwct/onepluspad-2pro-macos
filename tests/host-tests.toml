@@ -2257,6 +2257,49 @@ cc -std=c11 -O1 -Wall -Wextra -Wshadow -Werror -fsanitize=address,undefined -fno
 '''
 
 [[test]]
+name = "kernel-bcopy-phys-fastpath"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/arm64-bcopy-phys-default-wimg-fastpath.patch",
+  "tests/kernel/test_bcopy_phys_fastpath.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/arm64_bcopy_phys_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-bcopy-phys-default-wimg-fastpath.patch"
+grep -q 'const volatile uint16_t \*attr_table' "$OUT/xnu/osfmk/arm64/arm64_bcopy_phys_policy.h"
+grep -q 'pmap_default_wimg_run' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-bcopy-phys-default-wimg-fastpath.patch"
+cat > "$OUT/volatile_check.c" <<'EOF'
+#include <stdbool.h>
+#include <stdint.h>
+extern uint64_t page_size, page_mask, vm_first_phys, physmap_base, physmap_end;
+extern volatile uint16_t *pp_attr_table;
+#include "arm64_bcopy_phys_policy.h"
+uint64_t check_volatile_pp_attr(uint64_t pa, uint64_t len);
+uint64_t
+check_volatile_pp_attr(uint64_t pa, uint64_t len)
+{
+	if (!arm64_bcopy_phys_dst_in_rw_physmap(pa, len, physmap_base, physmap_end, false)) {
+		return 0ULL;
+	}
+	return arm64_bcopy_phys_default_wimg_run(pa, len, page_size, vm_first_phys,
+	    vm_first_phys + (page_size << 8), pp_attr_table, 0x003fu, 0x00ffu, 0x0002u);
+}
+EOF
+cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Wshadow -Werror -Wcast-qual -Wconversion \
+  -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Wundef -Wredundant-decls \
+  -I"$OUT/xnu/osfmk/arm64" -c "$OUT/volatile_check.c" -o "$OUT/volatile_check.o"
+if command -v clang >/dev/null 2>&1; then
+  clang -target arm64-apple-darwin -ffreestanding -std=c11 -O2 -Wall -Wextra -Wpedantic -Wshadow -Werror \
+    -Wincompatible-pointer-types-discards-qualifiers -Wcast-qual -Wconversion -Wsign-conversion \
+    -Wshorten-64-to-32 -Wstrict-prototypes -Wmissing-prototypes -Wundef -Wredundant-decls \
+    -I"$OUT/xnu/osfmk/arm64" -c "$OUT/volatile_check.c" -o "$OUT/volatile_check_clang.o"
+fi
+cc -std=c11 -O1 -Wall -Wextra -Wshadow -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_bcopy_phys_fastpath.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "metal-submit-frontend"
 paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/submit_frontend.py", "tests/metal/test_submit_frontend.cpp"]
 run = '''

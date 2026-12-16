@@ -1,0 +1,333 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snwct <108687061+snwct@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 12:24:27 +0800
+Subject: [PATCH] arm64: fast-path contiguous VM_WIMG_DEFAULT runs in
+ bcopy_phys
+
+On !__ARM_COHERENT_IO__ && !__ARM_PTE_PHYSMAP__ kernels (BCM2837),
+bcopy_phys_internal() previously capped every loop iteration to one
+4 KiB page, invoking pmap_cache_attributes() twice, phystokv_range()
+twice, and mmu_kvtop_wpreflight() (DAIF disable + AT S1E1W + ISB + DAIF
+restore) on every single page of a multi-page DRAM copy.
+
+Add pmap_default_wimg_run() (backed by arm64_bcopy_phys_default_wimg_run()
+taking const volatile uint16_t * matching volatile pp_attr_t *pp_attr_table)
+to coalesce consecutive VM_WIMG_DEFAULT pages up to the next non-default
+WIMG page or excluded hole in a single sequential pp_attr_table[] scan.
+Skip per-page mmu_kvtop_wpreflight() when the coalesced destination run
+lies entirely inside the writable slid physical aperture
+[physmap_base, physmap_end) on !XNU_MONITOR && !__ARM_PTE_PHYSMAP__,
+while preserving exact per-page write preflight and copy-window fallback
+for static kernel text/rodata, outside-span DRAM, non-default WIMG pages,
+and unmanaged/MMIO addresses.
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index edee2ce..6d4dbe4 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -83,6 +83,7 @@
+ #include <arm/trap_internal.h>
+ 
+ #include <arm64/proc_reg.h>
++#include <arm64/arm64_bcopy_phys_policy.h>
+ #include <pexpert/arm64/boot.h>
+ #if XNU_MONITOR
+ #include <arm64/ppl/sart.h>
+@@ -10841,6 +10842,45 @@ pmap_cache_attributes(
+ 	return result;
+ }
+ 
++vm_size_t
++pmap_default_wimg_run(
++	pmap_paddr_t pa,
++	vm_size_t max_len)
++{
++	if (max_len == 0 || !pa_valid(pa)) {
++		return 0;
++	}
++
++	/*
++	 * Outside-span DRAM is mapped page-by-page (phystokv_range caps it to
++	 * one page), so validate only the current page there.
++	 */
++	if (__improbable(pa < vm_first_phys)) {
++		unsigned int pai = pa_index(pa);
++		if (!arm64_pp_attr_is_default_wimg(pp_attr_table[pai], PP_ATTR_WIMG_MASK,
++		    VM_WIMG_MASK, VM_WIMG_DEFAULT)) {
++			return 0;
++		}
++		vm_size_t page_rem = PAGE_SIZE - (pa & PAGE_MASK);
++		return (max_len < page_rem) ? max_len : page_rem;
++	}
++
++	pmap_paddr_t limit = vm_last_phys;
++	pmap_paddr_t hole, hole_end;
++	if (arm_vm_excluded_range(pa, &hole, &hole_end)) {
++		if (hole <= pa) {
++			return 0;
++		}
++		if (hole < limit) {
++			limit = hole;
++		}
++	}
++
++	return (vm_size_t)arm64_bcopy_phys_default_wimg_run((uint64_t)pa, (uint64_t)max_len,
++	    (uint64_t)PAGE_SIZE, (uint64_t)vm_first_phys, (uint64_t)limit,
++	    pp_attr_table, PP_ATTR_WIMG_MASK, VM_WIMG_MASK, VM_WIMG_DEFAULT);
++}
++
+ MARK_AS_PMAP_TEXT static void
+ pmap_sync_wimg(ppnum_t pn, unsigned int wimg_bits_prev, unsigned int wimg_bits_new)
+ {
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index 67d6767..86a6a4e 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -623,6 +623,7 @@ extern boolean_t pmap_bootloader_page(ppnum_t pn);
+ extern bool arm_vm_excluded_range(pmap_paddr_t pa, pmap_paddr_t *base, pmap_paddr_t *end);
+ extern uint64_t arm_vm_excluded_bytes(pmap_paddr_t start, pmap_paddr_t end);
+ extern bool pmap_page_is_excluded(ppnum_t pn);
++extern vm_size_t pmap_default_wimg_run(pmap_paddr_t pa, vm_size_t max_len);
+ 
+ extern boolean_t pmap_is_empty(pmap_t pmap, vm_map_offset_t start, vm_map_offset_t end);
+ 
+diff --git a/osfmk/arm64/arm64_bcopy_phys_policy.h b/osfmk/arm64/arm64_bcopy_phys_policy.h
+new file mode 100644
+index 0000000..5a4b942
+--- /dev/null
++++ b/osfmk/arm64/arm64_bcopy_phys_policy.h
+@@ -0,0 +1,103 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * Contiguous VM_WIMG_DEFAULT managed-DRAM run coalescing and writable
++ * physmap bounds helpers for bcopy_phys_internal().
++ */
++#ifndef _ARM64_ARM64_BCOPY_PHYS_POLICY_H_
++#define _ARM64_ARM64_BCOPY_PHYS_POLICY_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++static inline bool
++arm64_pp_attr_is_default_wimg(uint16_t pp_attr, uint16_t pp_attr_wimg_mask,
++    unsigned int vm_wimg_mask, unsigned int vm_wimg_default)
++{
++	unsigned int raw = (unsigned int)(pp_attr & pp_attr_wimg_mask);
++	unsigned int wimg = (raw != 0u) ? raw : vm_wimg_default;
++	return (wimg & vm_wimg_mask) == vm_wimg_default;
++}
++
++/*
++ * Return the maximal contiguous byte length starting at `pa` (up to `max_len`)
++ * whose pages lie in [first_phys, limit_phys) and all carry VM_WIMG_DEFAULT
++ * in `attr_table`. Returns 0 if max_len == 0, pa is out of range, or the
++ * first page has non-default WIMG attributes.
++ *
++ * Caller must ensure limit_phys <= vm_last_phys and no excluded hole lies in
++ * [pa, limit_phys).
++ */
++static inline uint64_t
++arm64_bcopy_phys_default_wimg_run(uint64_t pa, uint64_t max_len,
++    uint64_t pg_size, uint64_t first_phys, uint64_t limit_phys,
++    const volatile uint16_t *attr_table, uint16_t pp_attr_wimg_mask,
++    unsigned int vm_wimg_mask, unsigned int vm_wimg_default)
++{
++	uint64_t cap;
++	uint64_t pg_mask;
++	size_t pai;
++	uint64_t run;
++
++	if (max_len == 0ULL || pg_size == 0ULL || (pg_size & (pg_size - 1ULL)) != 0ULL) {
++		return 0ULL;
++	}
++	if (pa < first_phys || pa >= limit_phys) {
++		return 0ULL;
++	}
++
++	cap = limit_phys - pa;
++	if (cap > max_len) {
++		cap = max_len;
++	}
++
++	pg_mask = pg_size - 1ULL;
++	pai = (size_t)((pa - first_phys) / pg_size);
++	if (!arm64_pp_attr_is_default_wimg(attr_table[pai], pp_attr_wimg_mask,
++	    vm_wimg_mask, vm_wimg_default)) {
++		return 0ULL;
++	}
++
++	run = pg_size - (pa & pg_mask);
++	if (run >= cap) {
++		return cap;
++	}
++
++	pai++;
++	while (run < cap) {
++		uint64_t rem;
++		if (!arm64_pp_attr_is_default_wimg(attr_table[pai], pp_attr_wimg_mask,
++		    vm_wimg_mask, vm_wimg_default)) {
++			break;
++		}
++		rem = cap - run;
++		run += (rem > pg_size) ? pg_size : rem;
++		pai++;
++	}
++	return run;
++}
++
++/*
++ * Return true iff [dst_va, dst_va + len) lies entirely inside the slid
++ * physical aperture [aperture_base, aperture_end) on a non-PPL, non-PTE-physmap
++ * kernel where arm_vm_physmap_init() maps the aperture AP_RWNA.
++ * Any static kernel mapping (dst_va < aperture_base) or outside aperture returns
++ * false so the caller retains per-page mmu_kvtop_wpreflight().
++ */
++static inline bool
++arm64_bcopy_phys_dst_in_rw_physmap(uint64_t dst_va, uint64_t len,
++    uint64_t aperture_base, uint64_t aperture_end, bool has_monitor_or_pte_physmap)
++{
++	if (has_monitor_or_pte_physmap || len == 0ULL) {
++		return false;
++	}
++	if (aperture_base == 0ULL || aperture_base >= aperture_end) {
++		return false;
++	}
++	if (dst_va < aperture_base || dst_va >= aperture_end) {
++		return false;
++	}
++	return len <= (aperture_end - dst_va);
++}
++
++#endif /* _ARM64_ARM64_BCOPY_PHYS_POLICY_H_ */
+diff --git a/osfmk/arm64/loose_ends.c b/osfmk/arm64/loose_ends.c
+index 2f5845f..d63fd79 100644
+--- a/osfmk/arm64/loose_ends.c
++++ b/osfmk/arm64/loose_ends.c
+@@ -49,6 +49,7 @@
+ #include <vm/vm_kern.h>
+ #include <vm/vm_map.h>
+ #include <vm/pmap.h>
++#include <arm64/arm64_bcopy_phys_policy.h>
+ 
+ #include <arm/misc_protos.h>
+ 
+@@ -69,6 +70,11 @@
+ #define BCOPY_PHYS_SRC_IS_USER(flags) (((flags) & (cppvPsrc | cppvKmap)) == 0)
+ #define BCOPY_PHYS_DST_IS_USER(flags) (((flags) & (cppvPsnk | cppvKmap)) == 0)
+ 
++#if !defined(__ARM_COHERENT_IO__) && !__ARM_PTE_PHYSMAP__ && !CONFIG_SPTM
++extern const vm_map_address_t physmap_base;
++extern const vm_map_address_t physmap_end;
++#endif
++
+ static kern_return_t
+ bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
+ {
+@@ -76,7 +82,7 @@ bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
+ 	unsigned int    dst_index;
+ 	vm_offset_t     src_offset;
+ 	vm_offset_t     dst_offset;
+-	unsigned int    wimg_bits_src, wimg_bits_dst;
++	unsigned int    wimg_bits_src = VM_WIMG_DEFAULT, wimg_bits_dst = VM_WIMG_DEFAULT;
+ 	unsigned int    cpu_num = 0;
+ 	ppnum_t         pn_src;
+ 	ppnum_t         pn_dst;
+@@ -95,18 +101,30 @@ bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
+ 		dst_offset = dst & PAGE_MASK;
+ 		boolean_t use_copy_window_src = FALSE;
+ 		boolean_t use_copy_window_dst = FALSE;
++		char *tmp_dst_pre = NULL;
+ 		vm_size_t count = bytes;
+ 		vm_size_t count2 = bytes;
+ 		if (BCOPY_PHYS_SRC_IS_PHYS(flags)) {
+-			use_copy_window_src = !pmap_valid_address(src);
+ 			pn_src = (ppnum_t)(src >> PAGE_SHIFT);
+-#if !defined(__ARM_COHERENT_IO__) && !__ARM_PTE_PHYSMAP__
++#if !defined(__ARM_COHERENT_IO__) && !__ARM_PTE_PHYSMAP__ && !CONFIG_SPTM
++			vm_size_t src_run = pmap_default_wimg_run((pmap_paddr_t)src, bytes);
++			if (__probable(src_run > 0)) {
++				use_copy_window_src = FALSE;
++				count = src_run;
++			} else {
++				use_copy_window_src = TRUE;
++				wimg_bits_src = pmap_cache_attributes(pn_src);
++				count = PAGE_SIZE - src_offset;
++			}
++#elif !defined(__ARM_COHERENT_IO__) && !__ARM_PTE_PHYSMAP__
++			use_copy_window_src = !pmap_valid_address(src);
+ 			count = PAGE_SIZE - src_offset;
+ 			wimg_bits_src = pmap_cache_attributes(pn_src);
+ 			if ((wimg_bits_src & VM_WIMG_MASK) != VM_WIMG_DEFAULT) {
+ 				use_copy_window_src = TRUE;
+ 			}
+ #else
++			use_copy_window_src = !pmap_valid_address(src);
+ 			if (use_copy_window_src) {
+ 				wimg_bits_src = pmap_cache_attributes(pn_src);
+ 				count = PAGE_SIZE - src_offset;
+@@ -114,16 +132,53 @@ bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
+ #endif
+ 		}
+ 		if (BCOPY_PHYS_DST_IS_PHYS(flags)) {
++			pn_dst = (ppnum_t)(dst >> PAGE_SHIFT);
++#if !defined(__ARM_COHERENT_IO__) && !__ARM_PTE_PHYSMAP__ && !CONFIG_SPTM
++			vm_size_t dst_cap = (count < bytes) ? count : bytes;
++			vm_size_t dst_run = pmap_default_wimg_run((pmap_paddr_t)dst, dst_cap);
++			if (__probable(dst_run > 0)) {
++				vm_size_t mapped_len = dst_run;
++				vm_map_address_t dst_va = phystokv_range((pmap_paddr_t)dst, &mapped_len);
++				const bool has_mon_or_pte =
++#if XNU_MONITOR || __ARM_PTE_PHYSMAP__
++				    true;
++#else
++				    false;
++#endif
++				if (__probable(arm64_bcopy_phys_dst_in_rw_physmap((uint64_t)dst_va,
++				    (uint64_t)mapped_len, (uint64_t)physmap_base,
++				    (uint64_t)physmap_end, has_mon_or_pte))) {
++					use_copy_window_dst = FALSE;
++					tmp_dst_pre = (char *)dst_va;
++					count2 = mapped_len;
++				} else {
++					/* Static kernel image or outside aperture: preserve per-page write preflight. */
++					vm_size_t page_rem = PAGE_SIZE - dst_offset;
++					count2 = (mapped_len < page_rem) ? mapped_len : page_rem;
++					if (!mmu_kvtop_wpreflight(dst_va)) {
++						use_copy_window_dst = TRUE;
++						wimg_bits_dst = VM_WIMG_DEFAULT;
++					} else {
++						use_copy_window_dst = FALSE;
++						tmp_dst_pre = (char *)dst_va;
++					}
++				}
++			} else {
++				use_copy_window_dst = TRUE;
++				wimg_bits_dst = pmap_cache_attributes(pn_dst);
++				count2 = PAGE_SIZE - dst_offset;
++			}
++#elif !defined(__ARM_COHERENT_IO__) && !__ARM_PTE_PHYSMAP__
+ 			// write preflighting needed for things like dtrace which may write static read-only mappings
+ 			use_copy_window_dst = (!pmap_valid_address(dst) || !mmu_kvtop_wpreflight(phystokv((pmap_paddr_t)dst)));
+-			pn_dst = (ppnum_t)(dst >> PAGE_SHIFT);
+-#if !defined(__ARM_COHERENT_IO__) && !__ARM_PTE_PHYSMAP__
+ 			count2 = PAGE_SIZE - dst_offset;
+ 			wimg_bits_dst = pmap_cache_attributes(pn_dst);
+ 			if ((wimg_bits_dst & VM_WIMG_MASK) != VM_WIMG_DEFAULT) {
+ 				use_copy_window_dst = TRUE;
+ 			}
+ #else
++			// write preflighting needed for things like dtrace which may write static read-only mappings
++			use_copy_window_dst = (!pmap_valid_address(dst) || !mmu_kvtop_wpreflight(phystokv((pmap_paddr_t)dst)));
+ 			if (use_copy_window_dst) {
+ 				wimg_bits_dst = pmap_cache_attributes(pn_dst);
+ 				count2 = PAGE_SIZE - dst_offset;
+@@ -161,7 +216,7 @@ bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
+ 			dst_index = pmap_map_cpu_windows_copy(pn_dst, VM_PROT_READ | VM_PROT_WRITE, wimg_bits_dst);
+ 			tmp_dst = (char*)(pmap_cpu_windows_copy_addr(cpu_num, dst_index) + dst_offset);
+ 		} else if (BCOPY_PHYS_DST_IS_PHYS(flags)) {
+-			tmp_dst = (char*)phystokv_range((pmap_paddr_t)dst, &count2);
++			tmp_dst = tmp_dst_pre ? tmp_dst_pre : (char*)phystokv_range((pmap_paddr_t)dst, &count2);
+ #if HAS_MTE
+ 			if (flags & cppvFixupPhysmapTag) {
+ 				/*
