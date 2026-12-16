@@ -1945,7 +1945,7 @@ bool attachCoreInterrupt()
   gHal.note("irq: SPI %u (INTID %u, level) %s (%#x): readback %#x (group 1 %u, enabled %u, edge %u, priority %#x), router %#llx; %s",
             sm8750irq::kSpiDwc3, id, r == kIOReturnSuccess ? "attached" : "NOT attached", r, rb, rb & 1, (rb >> 1) & 1, (rb >> 2) & 1,
             (rb >> 8) & 0xff, (unsigned long long)gIrqLine.router,
-            r == kIOReturnSuccess ? "events wake the USB thread (periods: busy 10 ms, port open 20 ms, configured 200 ms, no host 1 s)"
+            r == kIOReturnSuccess ? "events wake the USB thread (periods: busy 10 ms, port open 50 ms, attached 200 ms, idle 1 s)"
                                   : "polled instead");
   return r == kIOReturnSuccess;
 }
@@ -2341,7 +2341,7 @@ void usbThread(void *prepared, wait_result_t)
   gIrqMode = gArgs.irq && attachCoreInterrupt();
   if (!gArgs.idle) gHal.note("wait: 1 ms after every quiet pass (sm8750-usb-idle=0, the old loop)");
   else if (!gIrqMode)
-    gHal.note("wait: polled, adaptive (busy %u ms, port open %u ms, configured %u ms, no host %u ms)%s", kPolledPeriods.busy, kPolledPeriods.open,
+    gHal.note("wait: polled, adaptive (busy %u ms, port open %u ms, attached %u ms, idle %u ms)%s", kPolledPeriods.busy, kPolledPeriods.open,
               kPolledPeriods.attached, kPolledPeriods.idle, gArgs.irq ? "" : "; sm8750-usb-irq=1 for the core's interrupt");
   uint64_t lastReport = nowNs();
   const uint64_t begin = lastReport / 1000000;
@@ -2467,9 +2467,10 @@ void usbThread(void *prepared, wait_result_t)
     a.linkState = dwc3::dstsLinkState(gHal.rd(dwc3::DSTS));
     a.sinceActivityMs = now - lastActivity;
     a.sinceEventMs = now - lastEvent;
-    gTier = usbTier(a);
+    const bool irqActive = gIrqMode && !kept;
+    gTier = usbTier(a, irqActive);
     ++passes[unsigned(gTier)];
-    const uint32_t period = periodMs(gTier, gIrqMode && !kept ? kIrqPeriods : kPolledPeriods);
+    const uint32_t period = periodMs(gTier, irqActive ? kIrqPeriods : kPolledPeriods);
     if (gIrqMode && !kept) {   // unmask: events already pending raise the line at once
       gHal.wr(dwc3::GEVNTSIZ, Layout::kEventBytes);
       gHal.barrier();
@@ -2489,7 +2490,7 @@ void usbThread(void *prepared, wait_result_t)
     }
     sm8750irq::WakeStats::Window w;
     if (wakes.due(nowNs() / 1000000, &w)) {
-      gHal.note("idle: %u wakeups in %u s, irq %u (kick %u, timer %u; passes busy %u open %u configured %u no-host %u; %s; link state %u, "
+      gHal.note("idle: %u wakeups in %u s, irq %u (kick %u, timer %u; passes busy %u open %u attached %u idle %u; %s; link state %u, "
                 "configuration %u; SPI 133 count %llu)", w.wakeups, w.seconds, w.irqs, w.kicks, w.timeouts, passes[0], passes[1], passes[2],
                 passes[3], gIrqMode ? "interrupt" : "polled", a.linkState, gGadget.stats.configuration, (unsigned long long)gIrqLine.count());
       for (uint32_t &n : passes) n = 0;
