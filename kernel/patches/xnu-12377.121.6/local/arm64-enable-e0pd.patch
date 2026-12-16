@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snwct <108687061+snwct@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 12:44:48 +0800
+Subject: [PATCH] arm64: enable runtime-gated HAS_E0PD in BCM2837.h
+
+Enable ARMv8.5-A FEAT_E0PD (HAS_E0PD) on BCM2837 for EL0/EL1
+address-space isolation and speculative side-channel hardening: setting
+TCR_EL1.E0PD1 ensures EL0 accesses to TTBR1 kernel addresses fault in
+constant time without leaking TLB/cache timing.
+
+Because the unified BCM2837 kernel image boots both bare-metal SM8750
+(Oryon, which implements ID_AA64MMFR2_EL1.E0PD != 0) and hypervisor VMs
+that may not advertise FEAT_E0PD, runtime-gate TCR_EL1.E0PD1 in start.s
+(common_start) and machine_routines_asm.s (set_tcr) by clearing
+TCR_E0PD1_BIT whenever ID_AA64MMFR2_EL1.E0PD is zero.
+
+diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
+index 96650a0..345e9ba 100644
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -367,6 +367,13 @@ LEXT(set_tcr)
+ 	cbnz	x1, L_set_tcr_panic
+ #endif /* DEBUG || DEVELOPMENT */
+ #endif /* defined(APPLE_ARM64_ARCH_FAMILY) */
++#if defined(HAS_E0PD) && defined(ARM64_BOARD_CONFIG_BCM2837)
++	mrs		x1, ID_AA64MMFR2_EL1
++	tst		x1, #ID_AA64MMFR2_EL1_E0PD_MASK
++	b.ne	1f
++	bic		x0, x0, #TCR_E0PD1_BIT
++1:
++#endif
+ #if defined(KERNEL_INTEGRITY_KTRR)
+ 	mov		x1, lr
+ 	bl		EXT(pinst_set_tcr)
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 2572bc2..f9af86e 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -3250,6 +3250,10 @@ typedef enum {
+  * +------+-------+-------+-------+--------+-------+-------+------+------+------+-------+---------+------+-------+-------+-------+
+  */
+ 
++#define ID_AA64MMFR2_EL1_E0PD_OFFSET    60
++#define ID_AA64MMFR2_EL1_E0PD_MASK      (0xfull << ID_AA64MMFR2_EL1_E0PD_OFFSET)
++#define ID_AA64MMFR2_EL1_E0PD_EN        (1ull << ID_AA64MMFR2_EL1_E0PD_OFFSET)
++
+ #define ID_AA64MMFR2_EL1_AT_OFFSET      32
+ #define ID_AA64MMFR2_EL1_AT_MASK        (0xfull << ID_AA64MMFR2_EL1_AT_OFFSET)
+ #define ID_AA64MMFR2_EL1_AT_LSE2_EN     (1ull << ID_AA64MMFR2_EL1_AT_OFFSET)
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index e099690..e8c0843 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -676,6 +676,13 @@ common_start:
+ 
+ 	// Set the translation control register.
+ 	MOV64	x1, TCR_EL1_BOOT
++#if defined(HAS_E0PD) && defined(ARM64_BOARD_CONFIG_BCM2837)
++	mrs		x0, ID_AA64MMFR2_EL1
++	tst		x0, #ID_AA64MMFR2_EL1_E0PD_MASK
++	b.ne	1f
++	bic		x1, x1, #TCR_E0PD1_BIT
++1:
++#endif
+ 	MSR_TCR_EL1_X1
+ 
+ 
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 342d285..8ca43b4 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -46,6 +46,15 @@
+ #define __ARM_PAN_AVAILABLE__      1
+ #endif
+ 
++/*
++ * ARMv8.5-A FEAT_E0PD (ID_AA64MMFR2_EL1.E0PD != 0 on Oryon / SM8750):
++ * TCR_EL1.E0PD1 faults EL0 speculative translations against TTBR1 in constant
++ * time for EL0/EL1 address-space isolation. Runtime-gated on
++ * ID_AA64MMFR2_EL1.E0PD in start.s and set_tcr() so VMs without FEAT_E0PD keep
++ * bit 56 RES0.
++ */
++#define HAS_E0PD                   1
++
+ #ifndef ASSEMBLER
+ 
+ 

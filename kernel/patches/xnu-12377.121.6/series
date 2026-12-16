@@ -159,3 +159,4 @@ local/persona-serve-pidinfo-by-audit-token.patch
 local/sched-keep-the-compositor-s-thread-groups-critical-and-fix-c.patch
 local/arm64-print-what-a-CPU-that-stops-taking-interrupts-was-doin.patch
 local/arm64-el0-timebase-fasttrap.patch
+local/arm64-enable-e0pd.patch

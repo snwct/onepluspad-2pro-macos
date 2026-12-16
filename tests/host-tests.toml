@@ -2221,6 +2221,17 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "kernel-e0pd"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/arm64-enable-e0pd.patch",
+  "tests/kernel/test_e0pd.py",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/kernel/test_e0pd.py \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-enable-e0pd.patch" "$OUT"
+'''
+
+[[test]]
 name = "metal-submit-frontend"
 paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/submit_frontend.py", "tests/metal/test_submit_frontend.cpp"]
 run = '''
