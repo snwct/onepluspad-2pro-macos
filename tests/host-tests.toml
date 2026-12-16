@@ -2232,6 +2232,31 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/kernel/test_e0pd.py \
 '''
 
 [[test]]
+name = "kernel-sched-amp-spill"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/sched-amp-oryon-immediate-spill.patch",
+  "tests/kernel/test_sched_amp_spill.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/kern/sched_amp_spill_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/sched-amp-oryon-immediate-spill.patch"
+! grep -qE '^\+int sched_amp_(spill_count|idle_steal|spill_steal|spill_deferred_ipi)' "$PWD/kernel/patches/xnu-12377.121.6/local/sched-amp-oryon-immediate-spill.patch" || exit 1
+grep -q 'os_atomic_load(&nset->recommended_bitmask, relaxed)' "$PWD/kernel/patches/xnu-12377.121.6/local/sched-amp-oryon-immediate-spill.patch"
+grep -q 'os_atomic_load(&nset->pset_runq.count, relaxed)' "$PWD/kernel/patches/xnu-12377.121.6/local/sched-amp-oryon-immediate-spill.patch"
+grep -q 'sched_amp_calc_spill_threshold' "$PWD/kernel/patches/xnu-12377.121.6/local/sched-amp-oryon-immediate-spill.patch"
+grep -q 'sched_amp_calc_steal_threshold' "$PWD/kernel/patches/xnu-12377.121.6/local/sched-amp-oryon-immediate-spill.patch"
+grep -q 'sched_amp_can_steal_locked' "$PWD/kernel/patches/xnu-12377.121.6/local/sched-amp-oryon-immediate-spill.patch"
+grep -q 'sched_amp_use_deferred_spill_ipi' "$PWD/kernel/patches/xnu-12377.121.6/local/sched-amp-oryon-immediate-spill.patch"
+cc -std=c11 -O1 -Wall -Wextra -Wshadow -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -DARM64_BOARD_CONFIG_BCM2837=1 -I"$OUT/xnu/osfmk/kern" tests/kernel/test_sched_amp_spill.c -o "$OUT/t_bcm"
+"$OUT/t_bcm"
+cc -std=c11 -O1 -Wall -Wextra -Wshadow -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/kern" tests/kernel/test_sched_amp_spill.c -o "$OUT/t_stock"
+"$OUT/t_stock"
+'''
+
+[[test]]
 name = "metal-submit-frontend"
 paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/submit_frontend.py", "tests/metal/test_submit_frontend.cpp"]
 run = '''

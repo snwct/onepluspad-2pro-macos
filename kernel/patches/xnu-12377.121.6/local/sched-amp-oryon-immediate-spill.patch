@@ -1,0 +1,265 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snwct <108687061+snwct@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 12:46:32 +0800
+Subject: [PATCH] sched: spill saturated sched_amp P-cluster waiters to Oryon
+ Perf cores
+
+SM8750 exposes 2 Prime cores (4.32 GHz, P-cluster) and 6 Perf cores
+(3.53 GHz, E-cluster) under sched_amp. When a 3-8 thread burst arrives
+from cold idle, the P-cluster EWMA load average lags below the stock
+35/16 (2.1875) spill threshold on the third thread, stalling extra
+threads behind the 2 Prime cores while 6 Perf cores remain idle.
+
+Keep stock EWMA thresholds intact (sched_amp_spill_count=3,
+sched_amp_idle_steal=1, sched_amp_spill_steal=1, and
+sched_amp_spill_deferred_ipi=1) so steady-state 2T workloads at
+load_avg=32 (2.00) never trigger spurious spill IPIs or Perf-core
+pset_lock bounces. On BCM2837, allow immediate spill, immediate spill
+IPI, and steal only when pcore_set has zero idle recommended CPUs and
+at least one extra runnable waiter beyond CPUs in PROCESSOR_DISPATCHING
+(using relaxed atomic loads for all unlocked cross-CPU reads). Preserves
+1T/2T Prime placement, RT/P-bound non-spill guarantees, and rebalance
+back to idle Prime cores. On-device 2T/3T/8T performance and Cluster 0
+cl5 residency A/B testing pending Wave 3.
+
+diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
+index d5aa40e..3881344 100644
+--- a/osfmk/kern/sched_amp.c
++++ b/osfmk/kern/sched_amp.c
+@@ -47,6 +47,7 @@
+ #include <kern/thread.h>
+ #include <kern/thread_group.h>
+ #include <kern/sched_amp_common.h>
++#include <kern/sched_amp_spill_policy.h>
+ 
+ #include <sys/kdebug.h>
+ 
+@@ -495,17 +496,34 @@ sched_amp_steal_thread(processor_set_t pset)
+ 
+ 	assert(nset != pset);
+ 
+-	if (sched_amp_get_pset_load_average(nset, 0) >= sched_amp_steal_threshold(nset, spill_pending)) {
++	uint64_t nset_idle_mask = os_atomic_load(&nset->recommended_bitmask, relaxed) &
++	    os_atomic_load(&nset->cpu_state_map[PROCESSOR_IDLE], relaxed);
++	int nset_runq_count = os_atomic_load(&nset->pset_runq.count, relaxed);
++	int nset_disp_count = bit_count(os_atomic_load(&nset->cpu_state_map[PROCESSOR_DISPATCHING], relaxed));
++	if (sched_amp_should_try_steal(
++	        sched_amp_get_pset_load_average(nset, 0),
++	        sched_amp_steal_threshold(nset, spill_pending),
++	        nset_idle_mask,
++	        nset_runq_count,
++	        nset_disp_count,
++	        SCHED_AMP_IMMEDIATE_SATURATED_SPILL)) {
+ 		pset_unlock(pset);
+ 
+ 		pset = nset;
+ 
+ 		pset_lock(pset);
+ 
+-		/* Allow steal if load average still OK, no idle cores, and more threads on runq than active cores DISPATCHING */
+-		if ((sched_amp_get_pset_load_average(pset, 0) >= sched_amp_steal_threshold(pset, spill_pending)) &&
+-		    (pset->pset_runq.count > bit_count(pset->cpu_state_map[PROCESSOR_DISPATCHING])) &&
+-		    (bit_count(pset->recommended_bitmask & pset->cpu_state_map[PROCESSOR_IDLE]) == 0)) {
++		uint64_t recommended_idle_mask = pset->recommended_bitmask & pset->cpu_state_map[PROCESSOR_IDLE];
++		int dispatching_count = bit_count(pset->cpu_state_map[PROCESSOR_DISPATCHING]);
++
++		/* Allow steal if no idle cores, more threads on runq than DISPATCHING, and load OK (or saturated-waiter fastpath) */
++		if (sched_amp_can_steal_locked(
++		        sched_amp_get_pset_load_average(pset, 0),
++		        sched_amp_steal_threshold(pset, spill_pending),
++		        recommended_idle_mask,
++		        pset->pset_runq.count,
++		        dispatching_count,
++		        SCHED_AMP_IMMEDIATE_SATURATED_SPILL)) {
+ 			thread = run_queue_dequeue(&pset->pset_runq, SCHED_HEADQ);
+ 			KDBG(MACHDBG_CODE(DBG_MACH_SCHED, MACH_AMP_STEAL) | DBG_FUNC_NONE, spill_pending, 0, 0, 0);
+ 			SCHED(update_pset_load_average)(pset, 0);
+diff --git a/osfmk/kern/sched_amp_common.c b/osfmk/kern/sched_amp_common.c
+index ba68df4..455cfcf 100644
+--- a/osfmk/kern/sched_amp_common.c
++++ b/osfmk/kern/sched_amp_common.c
+@@ -45,6 +45,7 @@
+ #include <machine/atomic.h>
+ #include <sys/kdebug.h>
+ #include <kern/sched_amp_common.h>
++#include <kern/sched_amp_spill_policy.h>
+ #include <stdatomic.h>
+ 
+ #if __AMP__
+@@ -128,7 +129,7 @@ sched_amp_spill_threshold(processor_set_t pset)
+ {
+ 	int recommended_processor_count = bit_count(pset->recommended_bitmask & pset->cpu_bitmask);
+ 
+-	return (recommended_processor_count << PSET_LOAD_FRACTIONAL_SHIFT) + sched_amp_spill_count;
++	return sched_amp_calc_spill_threshold(recommended_processor_count, PSET_LOAD_FRACTIONAL_SHIFT, sched_amp_spill_count);
+ }
+ 
+ /*
+@@ -266,12 +267,22 @@ should_spill_to_ecores(processor_set_t nset, thread_t thread)
+ 		return false;
+ 	}
+ 
+-	if ((nset->recommended_bitmask & nset->cpu_state_map[PROCESSOR_IDLE]) != 0) {
++	uint64_t recommended_idle_mask = os_atomic_load(&nset->recommended_bitmask, relaxed) &
++	    os_atomic_load(&nset->cpu_state_map[PROCESSOR_IDLE], relaxed);
++	if (recommended_idle_mask != 0) {
+ 		/* Don't spill if idle cores */
+ 		return false;
+ 	}
+ 
+-	if ((sched_amp_get_pset_load_average(nset, 0) >= sched_amp_spill_threshold(nset)) &&  /* There is already a load on P cores */
++	int runq_count = os_atomic_load(&nset->pset_runq.count, relaxed);
++	int dispatching_count = bit_count(os_atomic_load(&nset->cpu_state_map[PROCESSOR_DISPATCHING], relaxed));
++	if (sched_amp_should_spill_load(
++	        sched_amp_get_pset_load_average(nset, 0),
++	        sched_amp_spill_threshold(nset),
++	        recommended_idle_mask,
++	        runq_count,
++	        dispatching_count,
++	        SCHED_AMP_IMMEDIATE_SATURATED_SPILL) &&
+ 	    pset_should_accept_spilled_thread(ecore_set, thread->sched_pri)) { /* There are lower priority E cores */
+ 		return true;
+ 	}
+@@ -310,7 +321,7 @@ sched_amp_steal_threshold(processor_set_t pset, bool spill_pending)
+ {
+ 	int recommended_processor_count = bit_count(pset->recommended_bitmask & pset->cpu_bitmask);
+ 
+-	return (recommended_processor_count << PSET_LOAD_FRACTIONAL_SHIFT) + (spill_pending ? sched_amp_spill_steal : sched_amp_idle_steal);
++	return sched_amp_calc_steal_threshold(recommended_processor_count, PSET_LOAD_FRACTIONAL_SHIFT, spill_pending, sched_amp_spill_steal, sched_amp_idle_steal);
+ }
+ 
+ /*
+@@ -436,12 +447,26 @@ sched_amp_ipi_policy(processor_t dst, thread_t thread, boolean_t dst_idle, sched
+ #endif /* CONFIG_SCHED_DEFERRED_AST */
+ 
+ 	switch (event) {
+-	case SCHED_IPI_EVENT_SPILL:
+-		/* For Spill event, use deferred IPIs if sched_amp_spill_deferred_ipi set */
+-		if (deferred_ipi_supported && sched_amp_spill_deferred_ipi) {
++	case SCHED_IPI_EVENT_SPILL: {
++		/*
++		 * Use deferred IPIs for normal load-average spills, but wake a
++		 * Perf core immediately when the P-cluster has a saturated waiter.
++		 */
++		bool pcore_saturated = false;
++		if (SCHED_AMP_IMMEDIATE_SATURATED_SPILL && pcore_set != NULL) {
++			uint64_t p_idle = os_atomic_load(&pcore_set->recommended_bitmask, relaxed) &
++			    os_atomic_load(&pcore_set->cpu_state_map[PROCESSOR_IDLE], relaxed);
++			int p_runq = os_atomic_load(&pcore_set->pset_runq.count, relaxed);
++			int p_disp = bit_count(os_atomic_load(&pcore_set->cpu_state_map[PROCESSOR_DISPATCHING], relaxed));
++			pcore_saturated = sched_amp_pcore_has_saturated_waiter(p_idle, p_runq, p_disp);
++		}
++		if (sched_amp_use_deferred_spill_ipi(deferred_ipi_supported,
++		        sched_amp_spill_deferred_ipi, pcore_saturated,
++		        SCHED_AMP_IMMEDIATE_SATURATED_SPILL)) {
+ 			return sched_ipi_deferred_policy(pset, dst, thread, event);
+ 		}
+ 		break;
++	}
+ 	case SCHED_IPI_EVENT_PREEMPT:
+ 		/* For preemption, the default policy is to use deferred IPIs
+ 		 * for Non-RT P-core preemption. Override that behavior if
+diff --git a/osfmk/kern/sched_amp_spill_policy.h b/osfmk/kern/sched_amp_spill_policy.h
+new file mode 100644
+index 0000000..38b5c3a
+--- /dev/null
++++ b/osfmk/kern/sched_amp_spill_policy.h
+@@ -0,0 +1,98 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * sched_amp saturated-waiter spill/steal policy for 6P+2Prime Oryon (SM8750).
++ *
++ * Keeps stock EWMA spill/steal margins (spill_count=3, idle_steal=1,
++ * spill_steal=1, spill_deferred_ipi=1) intact so steady-state 2T workloads
++ * (load_avg == 32) never trigger spurious spill IPIs or Perf-core lock
++ * bounces, while immediately spilling and stealing when all recommended
++ * Prime cores are busy and at least one extra runnable thread is waiting
++ * beyond CPUs currently in PROCESSOR_DISPATCHING.
++ */
++#ifndef _KERN_SCHED_AMP_SPILL_POLICY_H_
++#define _KERN_SCHED_AMP_SPILL_POLICY_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#define SCHED_AMP_IMMEDIATE_SATURATED_SPILL   true
++#else
++#define SCHED_AMP_IMMEDIATE_SATURATED_SPILL   false
++#endif
++
++static inline int
++sched_amp_calc_spill_threshold(int rec_cpu_count, int frac_shift, int spill_cnt)
++{
++	return (rec_cpu_count << frac_shift) + spill_cnt;
++}
++
++static inline int
++sched_amp_calc_steal_threshold(int rec_cpu_count, int frac_shift,
++    bool spill_pend, int spill_st, int idle_st)
++{
++	return (rec_cpu_count << frac_shift) + (spill_pend ? spill_st : idle_st);
++}
++
++static inline bool
++sched_amp_pcore_has_saturated_waiter(uint64_t rec_idle_mask,
++    int runq_cnt, int disp_cnt)
++{
++	return (rec_idle_mask == 0ULL) && (runq_cnt > disp_cnt);
++}
++
++static inline bool
++sched_amp_should_spill_load(int load_avg, int spill_thresh,
++    uint64_t rec_idle_mask, int runq_cnt, int disp_cnt,
++    bool imm_sat_spill)
++{
++	if (rec_idle_mask != 0ULL) {
++		return false;
++	}
++	if (load_avg >= spill_thresh) {
++		return true;
++	}
++	return imm_sat_spill &&
++	       sched_amp_pcore_has_saturated_waiter(rec_idle_mask, runq_cnt, disp_cnt);
++}
++
++static inline bool
++sched_amp_use_deferred_spill_ipi(bool def_ipi_sup, int def_ipi_en,
++    bool pcore_sat, bool imm_sat_spill)
++{
++	if (!def_ipi_sup || def_ipi_en == 0) {
++		return false;
++	}
++	if (imm_sat_spill && pcore_sat) {
++		return false;
++	}
++	return true;
++}
++
++static inline bool
++sched_amp_should_try_steal(int load_avg, int steal_thresh,
++    uint64_t rec_idle_mask, int runq_cnt, int disp_cnt,
++    bool imm_sat_steal)
++{
++	if (load_avg >= steal_thresh) {
++		return true;
++	}
++	return imm_sat_steal &&
++	       sched_amp_pcore_has_saturated_waiter(rec_idle_mask, runq_cnt, disp_cnt);
++}
++
++static inline bool
++sched_amp_can_steal_locked(int load_avg, int steal_thresh,
++    uint64_t rec_idle_mask, int runq_cnt, int disp_cnt,
++    bool imm_sat_steal)
++{
++	if (!sched_amp_pcore_has_saturated_waiter(rec_idle_mask, runq_cnt, disp_cnt)) {
++		return false;
++	}
++	if (imm_sat_steal) {
++		return true;
++	}
++	return load_avg >= steal_thresh;
++}
++
++#endif /* _KERN_SCHED_AMP_SPILL_POLICY_H_ */
