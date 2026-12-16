@@ -1439,7 +1439,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         {&action,0,sizeof(NativeAdrenoAbiBoAlloc),0,sizeof(NativeAdrenoAbiBoAllocReply)},
         {&action,0,sizeof(NativeAdrenoAbiBoMap),0,sizeof(NativeAdrenoAbiBoMapReply)},
         {&action,0,sizeof(NativeAdrenoAbiBoFree),0,0},
-        {&action,0,sizeof(NativeAdrenoAbiSubmit),0,sizeof(NativeAdrenoAbiSubmitReply)},
+        {&action,0,kIOUCVariableStructureSize,0,sizeof(NativeAdrenoAbiSubmitReply)},
         {&action,0,sizeof(NativeAdrenoAbiWaitFence),0,0},
         {&action,0,0,0,sizeof(NativeAdrenoAbiTimestamp)},
         {&action,0,0,0,sizeof(NativeAdrenoAbiStatus)},

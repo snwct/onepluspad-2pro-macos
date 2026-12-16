@@ -866,7 +866,10 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
     const size_t expected_in=inputSize(method),expected_out=outputSize(method);
     if(expected_in==SIZE_MAX || expected_out==SIZE_MAX)return kIOReturnUnsupported;
     IOReturn status=kIOReturnSuccess;
-    if(input_size!=expected_in || output_size!=expected_out)status=kIOReturnBadArgument;
+    const bool valid_in=method==NativeAdrenoMethodSubmit
+        ?(input_size>=NativeAdrenoAbiSubmitHeaderBytes() && input_size<=sizeof(NativeAdrenoAbiSubmit))
+        :(input_size==expected_in);
+    if(!valid_in || output_size!=expected_out)status=kIOReturnBadArgument;
     else if((expected_in && !input) || (expected_out && !output))status=kIOReturnBadArgument;
     else switch(method) {
     case NativeAdrenoMethodQuery: {
@@ -908,7 +911,26 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
     }
     case NativeAdrenoMethodSubmit: {
         NativeAdrenoAbiSubmit &request=submit_request_;
-        memcpy(&request,input,sizeof(request));
+        const size_t header_bytes=NativeAdrenoAbiSubmitHeaderBytes();
+        memcpy(&request,input,header_bytes);
+        if(request.buffer_count>NativeAdrenoAbiMaxBuffers) {
+#ifdef ADRENO830_MACOS
+            submit_refusal_.count=request.buffer_count;
+#endif
+            status=SUBMIT_REFUSE(Count,kIOReturnBadArgument,input_size);
+            break;
+        }
+        const size_t needed=NativeAdrenoAbiSubmitBytes(request.buffer_count);
+        if(input_size<needed) {
+#ifdef ADRENO830_MACOS
+            submit_refusal_.count=request.buffer_count;
+#endif
+            status=SUBMIT_REFUSE(Count,kIOReturnBadArgument,input_size);
+            break;
+        }
+        if(request.buffer_count)
+            memcpy(request.buffers,static_cast<const uint8_t *>(input)+header_bytes,
+                size_t(request.buffer_count)*sizeof(NativeAdrenoAbiSubmitBuffer));
         NativeAdrenoAbiSubmitReply reply{};
         status=submit(&request,&reply,clock);
         if(!status)memcpy(output,&reply,sizeof(reply));

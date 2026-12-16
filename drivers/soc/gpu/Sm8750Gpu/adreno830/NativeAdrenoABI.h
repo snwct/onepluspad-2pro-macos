@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef NATIVE_ADRENO_ABI_H
 #define NATIVE_ADRENO_ABI_H
+#include <stddef.h>
 #include <stdint.h>
 
 /* Versioned kernel/user-client wire ABI for the native Adreno driver. This is
@@ -85,8 +86,18 @@ struct NativeAdrenoAbiSubmit {
     uint64_t queue;               /* open queue; 0 is created by open() */
     uint64_t wait_fence;          /* zero or an earlier fence of this client */
     uint64_t wait_timeout_ns;     /* used only when wait_fence is nonzero */
-    NativeAdrenoAbiSubmitBuffer buffers[NativeAdrenoAbiMaxBuffers];
+    struct NativeAdrenoAbiSubmitBuffer buffers[NativeAdrenoAbiMaxBuffers];
 };
+/* Variable-length submit wire sizes: header (32 B) + buffer_count * 24 B.
+ * Both compact (NativeAdrenoAbiSubmitBytes(buffer_count)) and legacy full-size
+ * (sizeof(NativeAdrenoAbiSubmit)) payloads are accepted by NativeAdrenoMethodSubmit. */
+static inline size_t NativeAdrenoAbiSubmitHeaderBytes(void) {
+    return offsetof(struct NativeAdrenoAbiSubmit, buffers);
+}
+static inline size_t NativeAdrenoAbiSubmitBytes(uint32_t buffer_count) {
+    return offsetof(struct NativeAdrenoAbiSubmit, buffers) +
+           (size_t)buffer_count * sizeof(struct NativeAdrenoAbiSubmitBuffer);
+}
 struct NativeAdrenoAbiMetadata {
     uint64_t handle;              /* object identity */
     uint32_t bytes;               /* set: length; get: requested capacity */
@@ -181,6 +192,7 @@ static_assert(sizeof(NativeAdrenoAbiBoAlloc) == 16, "ABI alloc layout");
 static_assert(sizeof(NativeAdrenoAbiBoMap) == 32, "ABI map layout");
 static_assert(sizeof(NativeAdrenoAbiBoImport) == 16, "ABI import layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitBuffer) == 24, "ABI buffer layout");
+static_assert(offsetof(NativeAdrenoAbiSubmit, buffers) == 32, "ABI submit header layout");
 static_assert(sizeof(NativeAdrenoAbiSubmit) == 32 + 24 * NativeAdrenoAbiMaxBuffers, "ABI submit layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMap) == 8, "ABI cpu map layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMapReply) == 16, "ABI cpu map reply layout");

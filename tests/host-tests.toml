@@ -1086,6 +1086,114 @@ python3 -I userland/bench/snapdragon-hackintosh/tools/frame-pacing/report.py "$O
 '''
 
 [[test]]
+name = "gpu-compact-submit-abi"
+paths = [
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h",
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoUserClient.cpp",
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoPublish.cpp",
+  "drivers/soc/gpu/tests/compact-submit-abi.cpp",
+]
+run = '''
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+k=drivers/soc/gpu/Sm8750Gpu/kits
+grep -q 'kIOUCVariableStructureSize' "$a/NativeAdrenoPublish.cpp"
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
+cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -c "$k/AdrenoPM4/AdrenoPM4.c" -o "$OUT/obj/pm4.o"
+for f in "$k/ArmSmmu4K"/ArmSmmu4K*.c; do
+  case "$(basename "$f")" in ArmSmmu4KMmio.c) continue ;; esac
+  cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k/ArmSmmu4K" -c "$f" -o "$OUT/obj/$(basename "$f" .c).o"
+done
+c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/common/include -isystem drivers/common/scm -isystem "$a/platform/sm8750" \
+  -c drivers/soc/gpu/tests/compact-submit-abi.cpp -o "$OUT/obj/compact-submit-abi.o"
+for s in NativeAdrenoMemory NativeAdrenoSmmuMemory NativeAdrenoVm NativeAdrenoRing NativeAdrenoSubmit NativeAdrenoUserClient NativeAdrenoTimer; do
+  c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
+    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" \
+    -c "$a/$s.cpp" -o "$OUT/obj/$s.o"
+done
+c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
+ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
+'''
+
+[[test]]
+name = "turnip-compact-submit-and-barrier"
+paths = [
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h",
+  "userland/turnip/patches/0057-turnip-darwin-compact-submit-and-barrier.patch",
+  "tests/turnip/test_compact_submit_and_barrier.cpp",
+]
+run = '''
+git init -q "$OUT/mesa"
+for p in userland/turnip/patches/00*.patch; do
+  if [ "$(basename "$p")" = "0057-turnip-darwin-compact-submit-and-barrier.patch" ]; then continue; fi
+  if grep -q 'src/freedreno/vulkan/tu_knl_darwin\.cc' "$p"; then
+    git -C "$OUT/mesa" apply --include=src/freedreno/vulkan/tu_knl_darwin.cc "$PWD/$p"
+  fi
+  if grep -q 'src/freedreno/vulkan/tu_knl_darwin_virtgpu\.cc' "$p"; then
+    git -C "$OUT/mesa" apply --include=src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc "$PWD/$p"
+  fi
+done
+python3 - "$PWD/userland/turnip/patches/0057-turnip-darwin-compact-submit-and-barrier.patch" "$OUT/mesa" "$OUT/darwin_0057.patch" "$OUT/darwin_submit_chunk.inc" "$OUT/virtgpu_submit_case.inc" << 'PY'
+import pathlib, subprocess, sys
+
+patch_path, mesa_dir, sub_patch, submit_inc, vg_inc = map(pathlib.Path, sys.argv[1:6])
+text = patch_path.read_text()
+
+# Verify tu_cmd_buffer.cc hunk narrows dsb sy -> dsb oshst at exact post-0056 line 5594 (preserving recording-core drain).
+cmd_hunk = text[:text.index("diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc")]
+assert "@@ -5594,12 +5594,12 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)" in cmd_hunk
+assert '-   __asm__ volatile("dsb sy" ::: "memory");' in cmd_hunk
+assert '+   __asm__ volatile("dsb oshst" ::: "memory");' in cmd_hunk
+assert ' #if defined(__APPLE__) && defined(__aarch64__)' in cmd_hunk
+
+# Apply tu_knl_darwin.cc and tu_knl_darwin_virtgpu.cc hunks with --fuzz=0 and verify zero offset/fuzz.
+idx = text.index("diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc")
+sub_patch.write_text(text[idx:])
+res = subprocess.run(
+    ["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-d", str(mesa_dir), "-i", str(sub_patch)],
+    capture_output=True, text=True, check=True,
+)
+assert "offset" not in res.stdout.lower() and "fuzz" not in res.stdout.lower(), res.stdout
+
+knl = (mesa_dir / "src/freedreno/vulkan/tu_knl_darwin.cc").read_text()
+assert 'dsb oshst' in knl
+assert 'dsb sy' not in knl
+
+# Extract darwin_submit_chunk
+lines = knl.splitlines(keepends=True)
+start = next(i for i, l in enumerate(lines) if l.startswith("darwin_submit_chunk(")) - 1
+depth = 0
+started = False
+out = []
+for l in lines[start:]:
+    out.append(l)
+    depth += l.count("{") - l.count("}")
+    if "{" in l:
+        started = True
+    if started and depth <= 0 and l.startswith("}"):
+        break
+submit_inc.write_text("".join(out))
+
+# Extract virtgpu NativeAdrenoMethodSubmit case
+vg = (mesa_dir / "src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc").read_text().splitlines(keepends=True)
+vstart = next(i for i, l in enumerate(vg) if "case NativeAdrenoMethodSubmit:" in l)
+vout = []
+for l in vg[vstart:]:
+    vout.append(l)
+    if l.strip() == "}":
+        break
+vg_inc.write_text("".join(vout))
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" -Idrivers/soc/gpu/Sm8750Gpu/adreno830 tests/turnip/test_compact_submit_and_barrier.cpp -lpthread -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "bench-frame-trace"
 paths = ["userland/bench/", "drivers/soc/frametrace/"]
 run = '''

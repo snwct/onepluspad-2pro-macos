@@ -1,0 +1,96 @@
+SPDX-License-Identifier: MIT
+Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
+
+turnip: compact variable-length Darwin submit payload and narrow dsb sy to dsb oshst
+
+- darwin_submit_chunk: populate only the 32-byte NativeAdrenoAbiSubmit header
+  and `count` buffer entries without zeroing all 128 slots, and pass the exact
+  compact byte length (`offsetof(NativeAdrenoAbiSubmit, buffers) + count * 24`,
+  56 B for 1-IB jobs instead of 3,104 B) to NativeAdrenoMethodSubmit. Accept
+  variable-length submit sizes in tu_knl_darwin_virtgpu.cc as well.
+- Narrow full-system `dsb sy` to `dsb oshst` in BOTH tu_EndCommandBuffer and
+  darwin_submit_chunk so outer-shareable stores to write-combined (Normal-NC)
+  BOs are drained on both the recording core (preserving cross-core command
+  buffer handoff) and the submitting core without stalling unrelated loads.
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -5594,12 +5594,12 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
+       }
+    }
+ 
+ #if defined(__APPLE__) && defined(__aarch64__)
+    /* Darwin's native kernel client maps BOs write-combined: the streams just written may still sit in this core's write buffer
+-    * while another thread, on another core, submits them. Drain it here (the OnePlus 13T's fix D1 on the same A830; the darwin
+-    * backend's submit drains the submitting core's). */
+-   __asm__ volatile("dsb sy" ::: "memory");
++    * while another thread, on another core, submits them. Drain outer-shareable stores here so cross-core command-buffer
++    * handoff publishes the recorded Normal-NC writes before the submitting core kicks the CP. */
++   __asm__ volatile("dsb oshst" ::: "memory");
+ #endif
+    return vk_command_buffer_end(&cmd_buffer->vk);
+ }
+ TU_GENX(tu_EndCommandBuffer);
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 5839e10..816973b 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -3041,21 +3041,24 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
+                     unsigned count, uint32_t *fence)
+ {
+    struct tu_device *dev = queue->device;
+-   NativeAdrenoAbiSubmit req = {};
++   if (!count || count > NativeAdrenoAbiMaxBuffers)
++      return vk_device_set_lost(&dev->vk, "submit chunk count out of range: %u", count);
++   NativeAdrenoAbiSubmit req;
++   memset(&req, 0, offsetof(NativeAdrenoAbiSubmit, buffers));
+    req.buffer_count = count;
+    req.queue = 0;
+    for (unsigned i = 0; i < count; i++)
+       req.buffers[i] = entries[i];
++   const size_t req_size = offsetof(NativeAdrenoAbiSubmit, buffers) +
++                           (size_t)count * sizeof(NativeAdrenoAbiSubmitBuffer);
+ 
+ #if defined(__aarch64__)
+-   /* The command streams are CPU writes into write-combined BO views (the native kernel's BOs are not IO-coherent), and the thread
+-    * that recorded them may have run on another core: drain this core's write buffer before the kernel kicks the CP (the OnePlus
+-    * 13T's fix D1 on the same A830; tu_EndCommandBuffer drains the recording core's). */
+-   __asm__ volatile("dsb sy" ::: "memory");
++   /* Drain outer-shareable stores to write-combined BO views right before kernel submit. */
++   __asm__ volatile("dsb oshst" ::: "memory");
+ #endif
+    for (;;) {
+       NativeAdrenoAbiSubmitReply reply = {};
+-      kern_return_t kr = dw_call(NativeAdrenoMethodSubmit, &req, sizeof(req), &reply, sizeof(reply));
++      kern_return_t kr = dw_call(NativeAdrenoMethodSubmit, &req, req_size, &reply, sizeof(reply));
+       if (kr == KERN_SUCCESS) {
+          if (!reply.fence || reply.fence > UINT32_MAX)
+             return vk_device_set_lost(&dev->vk, "submit returned an invalid fence");
+diff --git a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
+index d7e472c..68172b4 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
+@@ -676,11 +676,18 @@ dwv_call_locked(uint32_t method, const void *in, size_t in_size, void *out, size
+          *bo = (struct dwv_bo){};
+       break;
+    }
+-   case NativeAdrenoMethodSubmit:
+-      kr = in_size == sizeof(NativeAdrenoAbiSubmit) && out_size == sizeof(NativeAdrenoAbiSubmitReply)
+-              ? dwv_submit((const NativeAdrenoAbiSubmit *)in, (NativeAdrenoAbiSubmitReply *)out)
+-              : kIOReturnBadArgument;
++   case NativeAdrenoMethodSubmit: {
++      const NativeAdrenoAbiSubmit *req = (const NativeAdrenoAbiSubmit *)in;
++      const bool ok = in && out &&
++                      in_size >= offsetof(NativeAdrenoAbiSubmit, buffers) &&
++                      in_size <= sizeof(NativeAdrenoAbiSubmit) &&
++                      out_size == sizeof(NativeAdrenoAbiSubmitReply) &&
++                      req->buffer_count <= NativeAdrenoAbiMaxBuffers &&
++                      in_size >= offsetof(NativeAdrenoAbiSubmit, buffers) +
++                                    (size_t)req->buffer_count * sizeof(NativeAdrenoAbiSubmitBuffer);
++      kr = ok ? dwv_submit(req, (NativeAdrenoAbiSubmitReply *)out) : kIOReturnBadArgument;
+       break;
++   }
+    case NativeAdrenoMethodSetMetadata: {
+       const NativeAdrenoAbiMetadata *req = (const NativeAdrenoAbiMetadata *)in;
+       struct dwv_bo *bo = in_size == sizeof(*req) ? dwv_lookup(req->handle) : NULL;
