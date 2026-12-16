@@ -462,6 +462,59 @@ struct WifiAwdlBridge {
     return state != AwdlState::Off || desiredEnabled || rxFilterMask != 0u || actionCount > 0 || dataCount > 0 ||
            peerCmdCount > 0 || mgmtInFlight > 0 || dataWmiInFlight > 0 || hasRetryWaitSlot();
   }
+  bool hasNonZeroDesiredMac() const
+  {
+    uint8_t macOr = 0;
+    for (unsigned i = 0; i < 6u; ++i) macOr |= desiredSelfMac[i];
+    return macOr != 0u;
+  }
+  // Matches step()'s AwdlState::Off bringup preconditions exactly so waitForTx() never spins at 2 ms
+  // after bringupFailures reaches kAwdlMaxBringupFailures or while desiredSelfMac is all-zero.
+  bool canAttemptBringup() const
+  {
+    return state == AwdlState::Off && desiredEnabled && !shuttingDown && !vdevDeleteStuck &&
+           radioReady && dmaReady && bringupFailures < kAwdlMaxBringupFailures && hasNonZeroDesiredMac();
+  }
+  bool isBusy(uint64_t nowMs) const
+  {
+    if (state != AwdlState::Off && state != AwdlState::Running) return true;
+    if (shuttingDown) return true;
+    if (state == AwdlState::Running &&
+        (configDirty || rxFilterMask != kAwdlRxFilterAllRadios ||
+         actionCount > 0 || dataCount > 0 || peerCmdCount > 0)) {
+      return true;
+    }
+    if (state == AwdlState::Off && rxFilterMask != 0u) return true;
+    if (mgmtInFlight > 0 || dataWmiInFlight > 0) return true;
+    if (canAttemptBringup() && nowMs >= bringupBackoffUntilMs) return true;
+    return false;
+  }
+  // Remaining milliseconds until the earliest scheduled AWDL timer, or 0xffffffffu if none.
+  // Returns 0 when a timer is already due (<= nowMs).
+  uint32_t nextTimerWaitMs(uint64_t nowMs) const
+  {
+    uint32_t best = 0xffffffffu;
+    auto consider = [&](uint64_t targetMs) {
+      if (targetMs <= nowMs) {
+        best = 0u;
+        return;
+      }
+      const uint64_t diff = targetMs - nowMs;
+      const uint32_t wait = diff >= 0xfffffffeu ? 0xfffffffeu : uint32_t(diff);
+      if (wait < best) best = wait;
+    };
+    if (canAttemptBringup() && bringupBackoffUntilMs > 0) {
+      consider(bringupBackoffUntilMs);
+    }
+    if (state == AwdlState::Running) {
+      if (desiredSyncEnabled && mifTemplateLen >= 40) consider(nextMifTxMs);
+      if (desiredSyncEnabled && syncTemplateLen >= 40) consider(nextSyncTxMs);
+      for (uint32_t i = kAwdlActionSlotCount; i < kAwdlMgmtBufCount; ++i) {
+        if (mgmtSlots[i].busy && mgmtSlots[i].retryWait) consider(mgmtSlots[i].retryAtMs);
+      }
+    }
+    return best;
+  }
 
   AwdlRxFilter rxFilter() const
   {

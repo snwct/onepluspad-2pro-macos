@@ -96,6 +96,7 @@
 #include "WifiChannels.h"
 #include "WifiDp.h"
 #include "WifiFirmware.h"
+#include "WifiIdlePoll.h"
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSDictionary.h>
 IOReturn erhai_wifi_accept_firmware(OSData *&, OSDictionary *, uint64_t, bool *);
@@ -325,10 +326,10 @@ void readArgs()
   // +8 s and +20 s the services whose shutdown is not acknowledged yet and those with a power change in progress: macOS's own
   // "Halt/Restart Timed Out" (30 s, every reboot of the 27.3 line, with or without this driver) names nothing.
   gArgs.haltWatch = bootArg("sm8750-wifi-haltwatch", 0);
-  // For daily use on battery (boot 10q): sm8750-wifi-ps=1 turns the station's power save on once the port is open (it dozes
-  // between beacons after sm8750-wifi-psidle=MS without traffic, default 200); the root-only sysctl machdep.sm8750_wifi_ps
-  // turns it on (1) or off (0) at run time, each change logged.
-  gArgs.ps = bootArg("sm8750-wifi-ps", 0) ? 1 : 0;
+  // Station power save (ath12k/mac.c dynamic PS): enabled by default once the port is open (dozing between beacons after
+  // sm8750-wifi-psidle=MS without traffic, default 200 matching mac80211 dynamic_ps_timeout) and automatically suppressed
+  // while AWDL (vdev 1) is active; sm8750-wifi-ps=0 or machdep.sm8750_wifi_ps=0 disables it.
+  gArgs.ps = bootArg("sm8750-wifi-ps", 1) ? 1 : 0;
   gArgs.psIdleMs = bootArg("sm8750-wifi-psidle", 200);
   if (!gArgs.psIdleMs || gArgs.psIdleMs > 10000) gArgs.psIdleMs = 200;
   // sm8750-wifi-phy=N (boot 10r): the most wanted PHY of a join: 0 legacy (every level up to 10q: TCP about 24 Mbit/s, the 54 Mbit/s
@@ -3316,6 +3317,7 @@ bool gRadioStopped;
 bool gStopLeftToLadder;   // stopRadio found the ladder's thread still at work and left the power-down to it (review F4)
 
 void profileClear();
+void wakeLadderControl();
 
 void stopRadio(const char *why)
 {
@@ -3325,6 +3327,7 @@ void stopRadio(const char *why)
   gStopWhy = why;
   __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
   const uint64_t deadline = nowMs() + 2500;   // level 7's fast teardown (each answer 300 ms) fits in it
+  wakeLadderControl();
   while (gLinkRunning && nowMs() < deadline) IOSleep(10);
   note("%s: stopping the radio (the ladder's thread %s)", why, gLinkRunning ? "did not finish in 2.5 s" : "is done");
   if (gLinkRunning) {
@@ -3360,6 +3363,7 @@ void parkRadio()
   gStopWhy = "suspend";
   __atomic_store_n(&gStopRequested, 1u, __ATOMIC_SEQ_CST);
   const uint64_t started = nowMs(), deadline = started + 3500;
+  wakeLadderControl();
   while (__atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) < sleep && nowMs() < deadline) IOSleep(10);
   if (__atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) >= sleep) {
     IOLog("Sm8750Wifi: power: the radio is parked for system sleep %u (%llu ms after the sleep's stop)\n", sleep,
@@ -3450,6 +3454,7 @@ int sysctlJoin(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   gProfileFromMenu = false;   // the sysctl's profile is replaced by a file only when the file changes
   const uint32_t generation = ++gProfileGeneration;
   IOLockUnlock(gProfileLock);
+  wakeLadderControl();
   // (review of ee9980a, #2) a file already read would otherwise not be looked at again until its stamp changes, and this
   // profile would stand against the supplicant's key from the file: the next look reads the file whatever its stamp
   gProfileStampValid = false;
@@ -3488,6 +3493,7 @@ int sysctlPs(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   if (err) return err;
   if (incoming != 0 && incoming != 1) return EINVAL;
   __atomic_store_n(&gPsWanted, uint32_t(incoming), __ATOMIC_RELEASE);
+  wakeLadderControl();
   IOLog("Sm8750Wifi: machdep.sm8750_wifi_ps=%d: power save %s at the ladder's next turn while the port is open\n", incoming,
         incoming ? "on" : "off");
   return 0;
@@ -3533,6 +3539,7 @@ int sysctlLinkDrop(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     if (!__atomic_compare_exchange_n(&gLinkDropRequested, &empty, uint32_t(incoming), false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return EBUSY;
   } else __atomic_store_n(&gLinkDropRequested, 0u, __ATOMIC_RELEASE);
+  wakeLadderControl();
   note("Sm8750WifiUsable2 link-loss probe %s%s", incoming ? "requested" : "cancelled",
        incoming == 2 ? " (Sm8750WifiLossSimV1: handled as an end not ours, the beacon-miss path)" : "");
   return 0;
@@ -3552,7 +3559,10 @@ int sysctlPhy(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   if (err) return err;
   if (incoming < 0 || incoming > int(kPhyHe)) return EINVAL;
   const uint32_t before = __atomic_exchange_n(&gPhyWanted, uint32_t(incoming), __ATOMIC_ACQ_REL);
-  if (before != uint32_t(incoming)) __atomic_store_n(&gPhyRejoinAsked, 1u, __ATOMIC_RELEASE);
+  if (before != uint32_t(incoming)) {
+    __atomic_store_n(&gPhyRejoinAsked, 1u, __ATOMIC_RELEASE);
+    wakeLadderControl();
+  }
   IOLog("Sm8750Wifi: machdep.sm8750_wifi_phy=%d (%s)%s\n", incoming, phyKindName(uint32_t(incoming)),
         before != uint32_t(incoming) ? ": the station joins again with it" : ": as it was");
   return 0;
@@ -3573,7 +3583,10 @@ int sysctlRxba(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   if (err) return err;
   if (incoming < 0 || incoming > int(kBaModeAcceptAmsdu)) return EINVAL;
   const uint32_t before = __atomic_exchange_n(&gRxbaWanted, uint32_t(incoming), __ATOMIC_ACQ_REL);
-  if (before != uint32_t(incoming)) __atomic_store_n(&gRxbaRejoinAsked, 1u, __ATOMIC_RELEASE);
+  if (before != uint32_t(incoming)) {
+    __atomic_store_n(&gRxbaRejoinAsked, 1u, __ATOMIC_RELEASE);
+    wakeLadderControl();
+  }
   IOLog("Sm8750Wifi: machdep.sm8750_wifi_rxba=%d (block-ack requests %s)%s\n", incoming, baModeName(uint32_t(incoming)),
         before != uint32_t(incoming) ? ": the station joins again with it" : ": as it was");
   return 0;
@@ -3625,6 +3638,7 @@ extern "C" int sm8750_wifi_net_menu_join_profile(const struct sm8750_wifi_profil
   note("Sm8750WifiMenuJoinProfile: menu join profile set (generation %u): a network name of %u byte(s), %s%s, the access point %s (none of it is logged)",
        generation, unsigned(incoming->ssid_len), sm8750_wifi_security_name(incoming->security),
        incoming->psk_len ? " with a passphrase" : "", (incoming->flags & Sm8750WifiProfileBssid) ? "given" : "not given");
+  wakeLadderControl();
   return 0;
 }
 
@@ -3652,6 +3666,7 @@ extern "C" int sm8750_wifi_user_control(uint32_t operation)
        operation == SM8750_WIFI_USER_LEAVE ? "leave" : operation == SM8750_WIFI_USER_ON ? "on" : "off",
        WifiUserControl::serial(w), WifiUserControl::power(w) ? 1u : 0u, (w & WifiUserControl::kJoin) ? 1u : 0u,
        (w & WifiUserControl::kCycle) ? 1u : 0u);
+  wakeLadderControl();
   if (operation == SM8750_WIFI_USER_OFF) {
     const uint64_t deadline = nowMs() + 4000;
     while (!gUserControl.radioOffConfirmed(w)) {
@@ -4256,11 +4271,22 @@ sm8750_wifi_net_client gNetClient;
 sm8750_wifi_queue_handler gQueueHandler;
 bool gTxWaiting;              // under gTxLock
 bool gAwdlWorkPending;        // under gTxLock
+bool gCtlWorkPending;         // under gTxLock
+WifiIdlePoll gIdlePoll;       // ladder-thread only
 uint32_t gTxBudget, gNoBuffer, gRingFull, gTxStalls, gTxResumes;
 bool gNetAttached, gNetToldAny;
 int gNetToldState = SM8750_WIFI_LINK_DOWN;
 NetQueue gTxQueue;       // frames of en0 and EAPOL frames of the port, for the ladder's thread to send
 uint32_t gNetSendDown, gNetSendFull, gNetSendSize, gNetSendOk;   // sm8750_wifi_net_send's answers (atomics)
+
+void wakeLadderControl()
+{
+  if (!gTxLock) return;
+  IOLockLock(gTxLock);
+  gCtlWorkPending = true;
+  if (gTxWaiting) IOLockWakeup(gTxLock, &gTxQueue, true);
+  IOLockUnlock(gTxLock);
+}
 
 uint32_t netQueueAction(sm8750_wifi_queue_action action)
 {
@@ -4530,6 +4556,7 @@ extern "C" int sm8750_wifi_set_country(const char *alpha2)
     if (!serial) serial = 1;
     next = serial << 16 | uint32_t(uint8_t(alpha2[0])) << 8 | uint8_t(alpha2[1]);
   } while (!__atomic_compare_exchange_n(&gCountryAsk, &old, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+  wakeLadderControl();
   const uint32_t serial = next >> 16;
   for (uint32_t waited = 0; waited < kCountryAskWaitMs; waited += 20) {
     IOSleep(20);
@@ -4553,6 +4580,7 @@ extern "C" int sm8750_wifi_scan(const uint8_t (*names)[32], const uint8_t *lengt
   IOLockLock(gProfileLock);
   *serial = liveAskAdd(gLive, names, lengths, count);
   IOLockUnlock(gProfileLock);
+  wakeLadderControl();
   return 0;
 }
 
@@ -4572,6 +4600,7 @@ extern "C" uint32_t sm8750_wifi_scan_done(int *result, uint32_t *published)
 volatile uint32_t gPsWanted;
 struct PsState {
   uint32_t applied = 0, generation = 0, step = 0, changes = 0;
+  bool active = false;  // true only after kWmiStaPsOn succeeded on firmware
 };
 PsState gPs;
 struct VdevCounters {
@@ -4638,6 +4667,7 @@ errno_t portConnect(kern_ctl_ref, struct sockaddr_ctl *sac, void **unitinfo)
     }
   }
   IOLockUnlock(gPortLock);
+  wakeLadderControl();
   if (unitinfo) *unitinfo = nullptr;
   return 0;
 }
@@ -4747,6 +4777,7 @@ errno_t portSend(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
   netWipeRequest(r);
   netdetail::wipe(buffer, sizeof buffer);   // a key's bytes do not stay in it
   IOLockUnlock(gPortLock);
+  if (!answerNow && r.kind != kNetReqEapol && r.kind != kNetReqAuth) wakeLadderControl();
   // EAPOL_TX is answered only when it was refused (a client sends four of them per handshake)
   if (answerNow && !(r.kind == kNetReqEapol && status == 0)) portResult(r.seq, r.type, status, 0, link.generation);
   return 0;
@@ -5644,7 +5675,7 @@ __attribute__((noinline)) void level8Rates(uint64_t now, const char *why)
          "save %s (%u change(s))",
          why, (unsigned long long)ms, kbps(st.rxBytes - gRates.rxBytes), st.rxFrames - gRates.rxFrames,
          kbps(st.txBytes - gRates.txBytes), st.txFrames - gRates.txFrames, st.txAcked - gRates.txAcked,
-         st.txNotAcked - gRates.txNotAcked, gPs.applied ? "on" : "off", gPs.changes);
+         st.txNotAcked - gRates.txNotAcked, gPs.active ? "on" : "off", gPs.changes);
   gRates.at = now;
   gRates.rxBytes = st.rxBytes;
   gRates.txBytes = st.txBytes;
@@ -5727,17 +5758,24 @@ bool level8Counters(uint32_t id, const uint8_t *payload, uint32_t length)
   return true;
 }
 
-// The station's power save (boot 10q): once the port is open, the firmware is told what is wanted (the boot argument, then the
-// sysctl), each change logged; level 7 turns it off at every join, so a new association starts from off. One command per turn.
+// The station's power save (ath12k/mac.c dynamic PS): once the port is open, the firmware is told what is wanted (the boot
+// argument, then the sysctl), automatically suppressed while concurrent AWDL (vdev 1) is active, each change logged; level 7
+// turns it off at every join, so a new association starts from off. One command per turn.
 __attribute__((noinline)) void psTurn()
 {
   if (gPs.generation != gNetLink.generation) {
     gPs.generation = gNetLink.generation;
     gPs.applied = 0;
     gPs.step = 0;
+    gPs.active = false;
   }
-  const uint32_t want = __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE) ? 1u : 0u;
-  if (want == gPs.applied && gPs.step == 0) return;
+  const bool awdlActive = awdlInUse();
+  const uint32_t want =
+      wifiEffectiveStaPs(__atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE) != 0, awdlActive) ? 1u : 0u;
+  if (want == gPs.applied) {
+    gPs.step = 0;
+    return;
+  }
   WmiWriter w;
   uint32_t n = 0;
   if (want && gPs.step == 0)
@@ -5747,9 +5785,9 @@ __attribute__((noinline)) void psTurn()
   const int rc = n ? linkSendWmi(gLink, gL8Out, n) : -1;
   if (rc == 0) return;   // the transport is busy: the next turn
   if (rc < 0) {
-    note("level 8: power save %s: the command could not be sent (it stays %s)", want ? "on" : "off", gPs.applied ? "on" : "off");
+    note("level 8: power save %s: the command could not be sent (it stays %s)", want ? "on" : "off", gPs.active ? "on" : "off");
     gPs.step = 0;
-    gPs.applied = want;   // not tried again until the next change
+    gPs.applied = want;   // not tried again until the next change; gPs.active reflects actual firmware state
     return;
   }
   if (want && gPs.step == 0) {
@@ -5758,9 +5796,11 @@ __attribute__((noinline)) void psTurn()
   }
   gPs.step = 0;
   gPs.applied = want;
+  gPs.active = (want != 0);
   ++gPs.changes;
-  note("level 8: power save %s (the station's mode %u%s), association generation %u, change %u (machdep.sm8750_wifi_ps)",
-       want ? "on" : "off", want, want ? ", dozing after the inactivity time" : "", gPs.generation, gPs.changes);
+  note("level 8: power save %s (the station's mode %u%s), association generation %u, change %u (machdep.sm8750_wifi_ps%s)",
+       want ? "on" : "off", want, want ? ", dozing after the inactivity time" : "", gPs.generation, gPs.changes,
+       awdlActive ? ", suppressed by AWDL" : "");
 }
 
 // The counters, in lines short enough for the console (boot 10e: the console and the kernel log cut a line at about 250
@@ -5836,6 +5876,7 @@ void level8Pointers(uint64_t now, const char *why)
 void level8Begin(uint64_t now)
 {
   renew(gL8);
+  gIdlePoll.reset(now);
   if (!gDpPlanned && gHttPlanned && (gArgs.l8 & kL8Rings)) level8Program("at level 7's start");
   gL8.on = gDpPlanned && gDp.programmed;
   gL8.lastStatus = now;
@@ -6480,11 +6521,41 @@ bool level8Transmit()
   return slice == TxSlice::blocked;
 }
 
-void waitForTx(bool blocked)
+inline uint64_t wifiActivitySeq()
 {
+  // Exclude periodic 5 s WMI vdev stats polls (level8AskCounters / level8StatsEvent)
+  // so RSSI polling does not reset the idle backoff timer.
+  const uint32_t nonStatsCmds = gLink.commands - gVdevCounters.asked;
+  const uint32_t nonStatsEvents = gLink.events - gVdevCounters.answers;
+  return uint64_t(gDp.st.rxEntries) + gDp.st.txFrames + gDp.st.txCompletions +
+         gDp.st.relEntries + gDp.st.excEntries + gDp.st.errDstEntries +
+         nonStatsCmds + nonStatsEvents + gLink.mgmtFrames + gLink.controlMessages + gLink.httMessages;
+}
+
+void waitForTx(bool blocked, uint64_t now, bool staBusy, uint32_t callerDeadlineMs = kWifiNoDeadlineMs)
+{
+  const uint32_t wantPs =
+      wifiEffectiveStaPs(__atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE) != 0, awdlInUse()) ? 1u : 0u;
+  const bool psPending = gL8.live && gSta.authorized && (gPs.step != 0 || wantPs != gPs.applied);
+  const bool scanBusy = gBgScan == kBgScanSent || nameScanActive(gNameScan) ||
+                        gCountryServing != 0 || gLink.countryState != kCountryIdle;
+  const bool awdlBusy = gAwdlBridge && gAwdlBridge->isBusy(now);
+  const bool activeWork = blocked || staBusy || psPending || scanBusy || awdlBusy || gKeys.inFlight ||
+                          (gL8.live && gL8.nextPointers != 0 && now < gL8.associatedAt + 1000u);
+  const bool hadActivity = gIdlePoll.observe(now, wifiActivitySeq(), activeWork);
+  uint32_t deadlineMs = callerDeadlineMs;
+  if (gAwdlBridge) {
+    const uint32_t awdlMs = gAwdlBridge->nextTimerWaitMs(now);
+    if (awdlMs < deadlineMs) deadlineMs = awdlMs;
+  }
+  const bool staPsActive = gL8.live && gSta.authorized && gPs.active && wantPs != 0 && gPs.step == 0;
+  const uint32_t sleepMs = gIdlePoll.sleepMs(now, activeWork || hadActivity, deadlineMs, staPsActive);
+
   IOLockLock(gTxLock);
-  if (gAwdlWorkPending) {
+  if (gAwdlWorkPending || gCtlWorkPending) {
     gAwdlWorkPending = false;
+    gCtlWorkPending = false;
+    gIdlePoll.noteActive(now);
     IOLockUnlock(gTxLock);
     return;
   }
@@ -6498,18 +6569,22 @@ void waitForTx(bool blocked)
       awdlReady = cr >= minCr;
     }
     if (dpTrafficPending(gDp) || __atomic_load_n(&gSaeAuthPending, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&gEntPmkPending, __ATOMIC_ACQUIRE) || awdlReady) {
+        __atomic_load_n(&gEntPmkPending, __ATOMIC_ACQUIRE) || awdlReady ||
+        __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {
+      gIdlePoll.noteActive(now);
       IOLockUnlock(gTxLock);
       return;
     }
     uint64_t deadline;
-    // WBM/RX still use the 2 ms hardware poll from Wi-Fi pin 3365412e Sm8750Wifi.cpp.
-    clock_interval_to_deadline(2, kMillisecondScale, &deadline);
+    clock_interval_to_deadline(sleepMs, kMillisecondScale, &deadline);
     gTxWaiting = !blocked;
     if (!__atomic_load_n(&gSaeAuthPending, __ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&gEntPmkPending, __ATOMIC_ACQUIRE))
+        !__atomic_load_n(&gEntPmkPending, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE))
       IOLockSleepDeadline(gTxLock, &gTxQueue, deadline, THREAD_UNINT);
     gTxWaiting = false;
+  } else {
+    gIdlePoll.noteActive(now);
   }
   IOLockUnlock(gTxLock);
 }
@@ -7165,6 +7240,7 @@ __attribute__((noinline)) void ladderReset()
   if (gAwdlBridge) gAwdlBridge->resetRadioPass();
   renew(gRates);
   renew(gVdevCounters);
+  gIdlePoll.reset();
   gSyncAfterLevel5 = 0;   // levels 4 and 5 hold their lines again (sm8750-wifi-defer=3), as at the boot
 }
 
@@ -7197,8 +7273,13 @@ __attribute__((noinline)) const char *rejoinWait(IOService *owner, uint32_t wait
       return "the chip died";
     }
     // Preserve the 20 ms between-join idle cadence from Wi-Fi pin 3365412e Sm8750Wifi.cpp.
-    if (gL8.on && awdlNeedsFastWake()) waitForTx(false);
-    else IOSleep(20);
+    if (gL8.on && awdlNeedsFastWake()) {
+      const uint64_t t = nowMs();
+      if (t < until) waitForTx(false, t, false, uint32_t(until - t));
+    } else {
+      // Pre-existing 20 ms between-join idle cadence (Wi-Fi pin 3365412e Sm8750Wifi.cpp).
+      IOSleep(20);
+    }
   }
   return nullptr;
 }
@@ -7443,7 +7524,7 @@ int level7(IOService *owner)
     liveScanTurn(owner, now, true);
     if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) { why = "the idle firmware stopped"; break; }
     // Preserve the 20 ms between-join idle cadence from Wi-Fi pin 3365412e Sm8750Wifi.cpp.
-    if (gL8.on && awdlNeedsFastWake()) waitForTx(false);
+    if (gL8.on && awdlNeedsFastWake()) waitForTx(false, nowMs(), false);
     else IOSleep(20);
   }
   if (stoppedOnRequest || why) break;
@@ -7630,9 +7711,16 @@ int level7(IOService *owner)
       why = "the chip died";
       break;
     }
-    // Preserve the level 7 association/profile cadence from Wi-Fi pin 3365412e Sm8750Wifi.cpp.
-    if (gL8.on && (gSta.step != kStaProfileWait || awdlNeedsFastWake())) waitForTx(txBlocked);
-    else IOSleep(gSta.step == kStaProfileWait ? 20 : 2);
+    // Adaptive WBM/RX poll backoff (WifiIdlePoll.h): 2 ms active, 20 ms quiet (!STA PS), 40 ms quiet (STA PS).
+    if (gL8.on && (gSta.step != kStaProfileWait || awdlNeedsFastWake())) {
+      const bool staBusy = gSta.step != kStaProfileWait &&
+                           (gSta.step != kStaAssociated || !gSta.authorized || gSta.disconnect != 0 ||
+                            gSta.outLength != 0 || stopping);
+      waitForTx(txBlocked, nowMs(), staBusy);
+    } else {
+      // Pre-existing profile-wait (20 ms) and non-L8 active (2 ms) cadences (Wi-Fi pin 3365412e Sm8750Wifi.cpp).
+      IOSleep(gSta.step == kStaProfileWait ? 20 : 2);
+    }
   }
   // the next pass may be a rejoin whose own scans need the radio, or the loop's end
   nameScanStop(ECANCELED, "the station's join ended");
