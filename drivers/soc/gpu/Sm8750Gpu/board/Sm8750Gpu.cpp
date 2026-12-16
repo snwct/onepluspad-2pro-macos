@@ -2045,8 +2045,12 @@ bool Sm8750Gpu::start(IOService *provider)
   const bool following = gDisplayFollow.start(displayChanged, nullptr);
   sm8750_a830_note("display power: %s; display off: the mailbox looked at every %u ms (sm8750-gpu-mailbox-dark-ms, 0: as lit)",
                   following ? "following NativeGopDisplay's messages" : "NOT followed (no notification)", mailboxPoll ? 0u : mailboxDarkMs);
-  sm8750_a830_note("mailbox: %s", mailboxPoll ? "polled as before (sm8750-gpu-mailbox-poll=1: 1 ms for a second after a request, else 16 ms)"
-                                             : "a look every 100 ms while its doorbell rings for the requests, else polled as before");
+  if (mailboxPoll) {
+    sm8750_a830_note("mailbox: polled as before (sm8750-gpu-mailbox-poll=1: 1 ms for a second after a request, else 16 ms)");
+  } else {
+    sm8750_a830_note("mailbox: a look every %u ms while its doorbell rings for the requests, else polled as before",
+                     sm8750gpu::kTrustedMs);
+  }
   // For the display's fence lookup, the thermal and power-profile ceilings and the LLCC island query (callPlatformFunction below).
   // At sm8750-gpu=1 too since 2026-11-11 (the island query): the fences answer NotReady and a ceiling waits for a DCVS that never starts.
   registerService();

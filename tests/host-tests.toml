@@ -597,6 +597,11 @@ ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
 '''
 
 [[test]]
+name = "gpu-idle"
+paths = ["drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuIdle.h", "drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_idle.cpp"]
+run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_idle.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "power-battmgr"
 paths = ["drivers/soc/power/protocol/"]
 run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/power/protocol/Test/battmgr.c drivers/soc/power/protocol/BatteryBattmgr.c -o $OUT/t && $OUT/t"

@@ -511,17 +511,25 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
         IOLockLock(g.lock);
         /* Nothing to serve: sleep until the render server's connection maps the page (or the doorbell rings). */
         while(!gMailboxOwner || !gMailboxMapped || !gMailboxWords)IOLockSleep(g.lock,&gMailboxDoorbell,THREAD_UNINT);
-        const uint64_t now=nowUs();
-        AbsoluteTime deadline=0;
 #ifdef ADRENO830_MACOS
-        /* 1 ms after a request and 16 ms otherwise was the pace before 2026-11-12 (sm8750-gpu-mailbox-poll=1 keeps it): now a look every
-         * 100 ms while the doorbell rings for the requests, and the display-off wait (board/Sm8750GpuIdle.h). */
-        (void)active_until;
-        clock_interval_to_deadline(gMailboxPace.waitMs(now,__atomic_load_n(&gMailboxDark,__ATOMIC_ACQUIRE)!=0),kMillisecondScale,&deadline);
+        const uint32_t rings_now=__atomic_load_n(&gMailboxRings,__ATOMIC_ACQUIRE);
+        const bool should_sleep=sm8750gpu::mailboxShouldSleep(rings_now,rings_seen,gMailboxWords[1],last,gMailboxWords[2]);
 #else
-        clock_interval_to_deadline(now<active_until?1:16,kMillisecondScale,&deadline);
+        const bool should_sleep=!(gMailboxWords[1]!=last && gMailboxWords[1]!=gMailboxWords[2]);
 #endif
-        IOLockSleepDeadline(g.lock,&gMailboxDoorbell,deadline,THREAD_UNINT);
+        if(should_sleep) {
+            const uint64_t now=nowUs();
+            AbsoluteTime deadline=0;
+#ifdef ADRENO830_MACOS
+            /* 1 ms after a request and 16 ms otherwise was the pace before 2026-11-12 (sm8750-gpu-mailbox-poll=1 keeps it): now a look every
+             * kTrustedMs (1000 ms) while the doorbell rings for the requests, and the display-off wait (board/Sm8750GpuIdle.h). */
+            (void)active_until;
+            clock_interval_to_deadline(gMailboxPace.waitMs(now,__atomic_load_n(&gMailboxDark,__ATOMIC_ACQUIRE)!=0),kMillisecondScale,&deadline);
+#else
+            clock_interval_to_deadline(now<active_until?1:16,kMillisecondScale,&deadline);
+#endif
+            IOLockSleepDeadline(g.lock,&gMailboxDoorbell,deadline,THREAD_UNINT);
+        }
         AGXDeviceUserClient *owner=gMailboxOwner;
         if(owner)owner->retain();
         IOLockUnlock(g.lock);
@@ -538,10 +546,13 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
 #ifdef ADRENO830_MACOS
             if(gMailboxPace.request(nowUs(),rang)) {
                 char line[200];
-                snprintf(line,sizeof line,"mailbox: %s (%u requests found after a ring, %u without)%s",
-                         gMailboxPace.trusted()?"the render server rings the doorbell: a look every 100 ms, no 1 ms polling"
-                                               :"requests without the doorbell: polled again (1 ms for a second after each, else 16 ms)",
-                         gMailboxPace.rung,gMailboxPace.unrung,gMailboxPace.trusted()?"":"; trusted again only while one in 64 at most is unrung");
+                if (gMailboxPace.trusted()) {
+                    snprintf(line,sizeof line,"mailbox: the render server rings the doorbell: a look every %u ms, no 1 ms polling (%u requests found after a ring, %u without)",
+                             sm8750gpu::kTrustedMs,gMailboxPace.rung,gMailboxPace.unrung);
+                } else {
+                    snprintf(line,sizeof line,"mailbox: requests without the doorbell: polled again (1 ms for a second after each, else 16 ms) (%u requests found after a ring, %u without); trusted again only while one in 64 at most is unrung",
+                             gMailboxPace.rung,gMailboxPace.unrung);
+                }
                 boot_progress_gpu_event(line);
             }
 #endif
@@ -1485,11 +1496,20 @@ static IOReturn noteMarker(uint32_t value)
         return kIOReturnUnsupported;
     }
     if(value==NativeAdrenoMarkerDoorbell) {
-        /* The mailbox doorbell: the server thread looks at the page now instead of at its next poll. */
+        /* The mailbox doorbell: increment gMailboxRings under g.lock before wakeup so
+         * nativeAdrenoMailboxPoller()'s pre-sleep check cannot lose a concurrent ring. */
+        if(g.lock) {
+            IOLockLock(g.lock);
 #ifdef ADRENO830_MACOS
-        __atomic_add_fetch(&gMailboxRings,1u,__ATOMIC_ACQ_REL);
+            __atomic_add_fetch(&gMailboxRings,1u,__ATOMIC_ACQ_REL);
 #endif
-        if(g.lock) {IOLockLock(g.lock);IOLockWakeup(g.lock,&gMailboxDoorbell,false);IOLockUnlock(g.lock);}
+            IOLockWakeup(g.lock,&gMailboxDoorbell,false);
+            IOLockUnlock(g.lock);
+        } else {
+#ifdef ADRENO830_MACOS
+            __atomic_add_fetch(&gMailboxRings,1u,__ATOMIC_ACQ_REL);
+#endif
+        }
         return kIOReturnUnsupported;
     }
     if(value>=0x7000 && value<0x8000) {
