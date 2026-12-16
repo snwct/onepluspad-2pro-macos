@@ -3,7 +3,18 @@
 namespace registered_callbacks {
 
 enum perfcontrol_event { CONTEXT_SWITCH, QUANTUM_EXPIRY, THREAD_GROUP_UPDATE, PERFCONTROL_ATTR_UPDATE };
-enum { PERFCONTROL_CLASS_IDLE = 1, PERFCONTROL_CLASS_NONUI = 6, SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5 };
+enum {
+    PERFCONTROL_CLASS_IDLE = 1,
+    PERFCONTROL_CLASS_KERNEL = 2,
+    PERFCONTROL_CLASS_REALTIME = 3,
+    PERFCONTROL_CLASS_BACKGROUND = 4,
+    PERFCONTROL_CLASS_UTILITY = 5,
+    PERFCONTROL_CLASS_NONUI = 6,
+    PERFCONTROL_CLASS_UI = 7,
+    PERFCONTROL_CLASS_ABOVEUI = 8,
+    PERFCONTROL_CLASS_USER_INITIATED = 9,
+    SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5
+};
 struct perfcontrol_thread_data { int perfctl_class; void *perfctl_state; };
 struct perfcontrol_cpu_counters {};
 struct sched_perfcontrol_callbacks {
@@ -422,6 +433,141 @@ void testIdleRampDownAndMicroIdleProtection()
     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idle, &tHeavy, nullptr, nullptr);
     CHECK(schedState.sched[0].nextLevel == 3u && hw.mmio == perf.levels[3].key);
     CHECK(schedState.sched[0].savedIdle[0] == idleAfterClampGap);
+}
+
+void testPerfcontrolClassesAndLowOppEscape()
+{
+    TestDomain hw;
+    const auto &perf = schedState.domains[0];
+    const uint32_t minKhz = perf.levels[0].khz;
+    const uint32_t maxKhz = perf.levels[perf.count - 1].khz;
+    const unsigned maxOpp = perf.count - 1;
+    const unsigned interactiveOpp = scmi::slowestAtLeast(perf, governor::kInteractiveFloorKhz);
+
+    clockNow = 1000000;
+    schedState.curKhz[0] = minKhz;
+    schedState.sched[0].nextLevel = 0;
+    schedState.sched[0].maxLevel = maxOpp;
+    schedState.sched[0].upRateLimitAbs = 500;
+    schedState.sched[0].downRateLimitAbs = 5000;
+    schedState.sched[0].lastUpdate = clockNow;
+
+    governor::ThreadLoad rtLoad{clockNow - 50000, governor::kUtilOne / 64, governor::kUtilOne / 64, 0, 0};
+    governor::ThreadLoad uiLoad{clockNow - 50000, governor::kUtilOne / 64, governor::kUtilOne / 64, 0, 0};
+    governor::ThreadLoad bgLoadA{clockNow - 50000, governor::kUtilOne / 64, governor::kUtilOne / 64, 0, 0};
+    governor::ThreadLoad bgLoadB{clockNow - 50000, governor::kUtilOne / 64, governor::kUtilOne / 64, 0, 0};
+    governor::ThreadLoad idleLoad{};
+    perfcontrol_thread_data tRt{PERFCONTROL_CLASS_REALTIME, &rtLoad};
+    perfcontrol_thread_data tUi{PERFCONTROL_CLASS_UI, &uiLoad};
+    perfcontrol_thread_data tAboveUi{PERFCONTROL_CLASS_ABOVEUI, &uiLoad};
+    perfcontrol_thread_data tBgA{PERFCONTROL_CLASS_BACKGROUND, &bgLoadA};
+    perfcontrol_thread_data tUtB{PERFCONTROL_CLASS_UTILITY, &bgLoadB};
+    perfcontrol_thread_data tIdle{PERFCONTROL_CLASS_IDLE, &idleLoad};
+
+    // 1. REALTIME thread (e.g. WindowServer ws_main_thread / native-metal-encode) wakes at 384 MHz ->
+    //    immediately jumps to maxOpp, stays clamped by thermal cap, and drops to OPP 0 when idle.
+    clockNow += 600;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tIdle, &tRt, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel == maxOpp && hw.mmio == perf.levels[maxOpp].key);
+
+    // Switching REALTIME off to idle drops cleanly to OPP 0 once downRateLimitAbs and PELT decay elapse.
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tRt, &tIdle, nullptr, nullptr);
+    clockNow += 20000;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tIdle, &tBgA, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel == 0u && hw.mmio == perf.levels[0].key);
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tBgA, &tIdle, nullptr, nullptr);
+
+    // Thermal cap still governs REALTIME threads strictly when rising from OPP 0.
+    schedState.sched[0].maxLevel = 4;
+    clockNow += 600;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tIdle, &tRt, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel == 4u && hw.mmio == perf.levels[4].key);
+    schedState.sched[0].maxLevel = maxOpp;
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tRt, &tIdle, nullptr, nullptr);
+
+    // 2. UI / ABOVEUI thread wakes at 384 MHz -> immediately gets interactiveOpp without needing 3 handoffs.
+    clockNow += 20000;
+    uiLoad = {clockNow - 50000, governor::kUtilOne / 64, governor::kUtilOne / 64, 0, 0};
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tIdle, &tUi, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel == interactiveOpp && hw.mmio == perf.levels[interactiveOpp].key);
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tUi, &tIdle, nullptr, nullptr);
+    clockNow += 20000;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tIdle, &tBgA, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel == 0u && hw.mmio == perf.levels[0].key);
+    clockNow += 600;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tBgA, &tAboveUi, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel == interactiveOpp && hw.mmio == perf.levels[interactiveOpp].key);
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tAboveUi, &tIdle, nullptr, nullptr);
+
+    // 3. BACKGROUND / UTILITY thread handoffs must NEVER trigger interactive burst floor.
+    clockNow += 30000;
+    bgLoadA = {clockNow - 50000, governor::kUtilOne / 64, governor::kUtilOne / 64, 0, 0};
+    bgLoadB = {clockNow - 50000, governor::kUtilOne / 64, governor::kUtilOne / 64, 0, 0};
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tIdle, &tBgA, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel == 0u);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tBgA, &tUtB, nullptr, nullptr);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tUtB, &tBgA, nullptr, nullptr);
+    clockNow += 600;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tBgA, &tUtB, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == 0u);
+    CHECK(schedState.sched[0].nextLevel == 0u && hw.mmio == perf.levels[0].key);
+
+    // 4. Mid-quantum promotion to REALTIME via QUANTUM_EXPIRY immediately ramps to maxOpp.
+    perfcontrol_thread_data tPromoted{PERFCONTROL_CLASS_REALTIME, &bgLoadB};
+    clockNow += 10000;
+    installed.state_update(QUANTUM_EXPIRY, 0, clockNow, 0, &tPromoted, nullptr);
+    CHECK(schedState.sched[0].nextLevel == maxOpp && hw.mmio == perf.levels[maxOpp].key);
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &tPromoted, &tIdle, nullptr, nullptr);
+
+    // 5. Low-OPP PELT trap escape (fiEst == 0 so ONLY wallKhz ramp can lift out of 384 MHz)
+    //    and fiEst preservation under frequency saturation at 384 MHz.
+    governor::Tracker tr{};
+    tr.halfLife = 32000;
+    tr.base = 1000;
+    uint64_t t = 100000;
+
+    // 5a. Default thread with fiEst == 0, wall = 86% (squarely in [85%, 90%) -> below kBoostPermille):
+    //     without the low-OPP ramp, 384 * 0.86 / 0.80 = 412 MHz; with it, jumps to >= maxKhz/2.
+    governor::ThreadLoad defSat{t, governor::kUtilOne * 86 / 100, governor::kUtilOne / 16, 0, 0};
+    tr.contextSwitch(0, t, nullptr, &defSat, minKhz, maxKhz, governor::SchedClass::Default);
+    const uint32_t defSlotWall = governor::slotUtil(tr.cores[0].slot);
+    CHECK(defSlotWall * 1000u >= 850u * governor::kSlotOne && defSlotWall * 1000u < 900u * governor::kSlotOne);
+    const uint32_t defEscaped = tr.liveKhz(0, t + 500, minKhz, maxKhz);
+    CHECK(defEscaped >= maxKhz / 2 && defEscaped < maxKhz);
+
+    // 5b. Interactive thread with fiEst == 0, wall = 82% (squarely in [80%, 85%)):
+    //     escapes 384 MHz immediately at kTargetPermille (80%) to >= maxKhz/2.
+    governor::ThreadLoad uiSat{t, governor::kUtilOne * 82 / 100, governor::kUtilOne / 16, 0, 0};
+    tr.contextSwitch(2, t, nullptr, &uiSat, minKhz, maxKhz, governor::SchedClass::Interactive);
+    const uint32_t uiSlotWall = governor::slotUtil(tr.cores[2].slot);
+    CHECK(uiSlotWall * 1000u >= 800u * governor::kSlotOne && uiSlotWall * 1000u < 850u * governor::kSlotOne);
+    const uint32_t uiEscaped = tr.liveKhz(2, t + 500, minKhz, maxKhz);
+    CHECK(uiEscaped >= maxKhz / 2 && uiEscaped < maxKhz);
+
+    // 5c. BACKGROUND thread with fiEst == 0, wall = 86% (squarely in [85%, 90%)):
+    //     must NOT trigger the low-OPP ramp jump (stays around 384 * 0.86 / 0.80 < maxKhz/2).
+    governor::ThreadLoad bgSat{t, governor::kUtilOne * 86 / 100, governor::kUtilOne / 16, 0, 0};
+    tr.contextSwitch(1, t, nullptr, &bgSat, minKhz, maxKhz, governor::SchedClass::Background);
+    const uint32_t bgSlotWall = governor::slotUtil(tr.cores[1].slot);
+    CHECK(bgSlotWall * 1000u >= 850u * governor::kSlotOne && bgSlotWall * 1000u < 900u * governor::kSlotOne);
+    CHECK(tr.liveKhz(1, t + 500, minKhz, maxKhz) < maxKhz / 2);
+
+    // 5d. Frequency-saturated thread with saved fiEst = 70% switching off after running at 384 MHz
+    //     must preserve fiEst instead of eroding it toward scale = 384/3532 (10.9%).
+    governor::ThreadLoad savedEst{t, governor::kUtilOne * 82 / 100, governor::kUtilOne / 10,
+                                  governor::kUtilOne * 7 / 10, 0};
+    tr.contextSwitch(3, t, nullptr, &savedEst, minKhz, maxKhz, governor::SchedClass::Default);
+    const uint32_t fiEstBefore = savedEst.fiEst;
+    tr.contextSwitch(3, t + 4000, &savedEst, nullptr, minKhz, maxKhz, governor::SchedClass::Idle);
+    CHECK(savedEst.fiEst >= fiEstBefore);
 }
 
 }  // namespace registered_callbacks

@@ -610,6 +610,7 @@ int main()
     registered_callbacks::testOldDispatchAfterRestart();
     registered_callbacks::testInputBoost();
     registered_callbacks::testIdleRampDownAndMicroIdleProtection();
+    registered_callbacks::testPerfcontrolClassesAndLowOppEscape();
     testDelayedSecondDomainWrite();
     testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
     return 0;

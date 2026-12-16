@@ -46,14 +46,29 @@ governor::ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread) {
     return thread && thread->perfctl_class != PERFCONTROL_CLASS_IDLE ?
         static_cast<governor::ThreadLoad *>(thread->perfctl_state) : nullptr;
 }
+governor::SchedClass schedClassOf(struct perfcontrol_thread_data *thread) {
+    if (!thread) return governor::SchedClass::Idle;
+    switch (thread->perfctl_class) {
+    case PERFCONTROL_CLASS_IDLE: return governor::SchedClass::Idle;
+    case PERFCONTROL_CLASS_REALTIME: return governor::SchedClass::Realtime;
+    case PERFCONTROL_CLASS_BACKGROUND:
+    case PERFCONTROL_CLASS_UTILITY: return governor::SchedClass::Background;
+    case PERFCONTROL_CLASS_UI:
+    case PERFCONTROL_CLASS_ABOVEUI:
+    case PERFCONTROL_CLASS_USER_INITIATED: return governor::SchedClass::Interactive;
+    default: return governor::SchedClass::Default;
+    }
+}
 void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
-                     governor::ThreadLoad *off, governor::ThreadLoad *on) {
+                     governor::ThreadLoad *off, governor::ThreadLoad *on,
+                     governor::SchedClass onClass) {
     const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
     const uint32_t curKhz = d >= 0 ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
     const uint32_t maxKhz = d >= 0 ? schedState.maxKhz[d] : 0;
     const bool quantum = event == QUANTUM_EXPIRY;
     // A quantum continues the same run. liveKhz() projects it from the last real switch.
-    if (!quantum) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz);
+    if (!quantum) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz, onClass);
+    else tracker.updateClass(cpu, onClass);
     if (d < 0 || !schedState.domains[d].count ||
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
@@ -107,14 +122,14 @@ void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, ui
                    struct perfcontrol_cpu_counters *, uint64_t *) {
     CallbackScope scope;
     if (!scope.accepts(timestamp)) return;
-    updateFrequency(event, cpu, timestamp, threadLoad(offcore), threadLoad(oncore));
+    updateFrequency(event, cpu, timestamp, threadLoad(offcore), threadLoad(oncore), schedClassOf(oncore));
 }
 void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint32_t,
                  struct perfcontrol_thread_data *thread, uint64_t *) {
     CallbackScope scope;
     if (!scope.accepts(timestamp)) return;
     if (event == QUANTUM_EXPIRY && threadLoad(thread))
-        updateFrequency(event, cpu, timestamp, nullptr, nullptr);
+        updateFrequency(event, cpu, timestamp, nullptr, nullptr, schedClassOf(thread));
 }
 void boostInputNow() {
     CallbackScope scope;

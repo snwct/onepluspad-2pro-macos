@@ -140,7 +140,19 @@ struct ThreadLoad {
   uint32_t pad;
 };
 
-// One core. slot/fiSlot = (stamp - base) << 12 | running << 11 | utilisation in kSlotOne units.
+// Per-thread scheduling class mapped from XNU perfcontrol_class_t (osfmk/kern/kern_types.h).
+// Packed into bits 12..14 of CoreLoad::slot so (stamp, running, class, util) is one atomic snapshot.
+enum class SchedClass : uint8_t {
+  Idle = 0,
+  Background = 1,   // BACKGROUND, UTILITY: energy-efficient PELT only, no interactive burst floor
+  Default = 2,      // KERNEL, NONUI: standard PELT + burst floor
+  Interactive = 3,  // UI, ABOVEUI, USER_INITIATED: immediate interactive floor while actively running
+  Realtime = 4,     // REALTIME (WindowServer compositor/encode, audio): maxKhz while active, matching Linux schedutil RT
+};
+
+// One core.
+// slot   = (stamp - base) << 15 | uint64_t(class) << 12 | running << 11 | utilisation (0..1024).
+// fiSlot = (stamp - base) << 12 | running << 11 | utilisation (0..1024).
 struct CoreLoad {
   uint64_t slot;
   uint64_t fiSlot;
@@ -153,6 +165,15 @@ struct CoreLoad {
   uint32_t idleCalls;      // incremented when entering idle (sugov_hold_freq)
   bool rqRunning;          // single-writer (core csw): whether a non-idle thread was running
 };
+
+constexpr uint64_t packSlot(uint64_t since, bool running, SchedClass cls, uint32_t util)
+{
+  return (since << 15) | (uint64_t(uint8_t(cls) & 7u) << 12) | (running ? (1ULL << 11) : 0ULL) | (util & 2047u);
+}
+constexpr uint64_t slotSince(uint64_t slot) { return slot >> 15; }
+constexpr bool slotRunning(uint64_t slot) { return ((slot >> 11) & 1u) != 0; }
+constexpr SchedClass slotClass(uint64_t slot) { return static_cast<SchedClass>((slot >> 12) & 7u); }
+constexpr uint32_t slotUtil(uint64_t slot) { return uint32_t(slot & 2047u); }
 
 constexpr unsigned kTargetPermille = 800, kBoostPermille = 900;
 
@@ -182,7 +203,7 @@ class Tracker {
 
   // A switch on core `cpu` at `now`; nullptr for the idle thread.
   void contextSwitch(unsigned cpu, uint64_t now, ThreadLoad *off, ThreadLoad *on,
-                     uint32_t curKhz = 0, uint32_t maxKhz = 0)
+                     uint32_t curKhz = 0, uint32_t maxKhz = 0, SchedClass onClass = SchedClass::Default)
   {
     if (cpu >= kCores) return;
     CoreLoad &core = cores[cpu];
@@ -215,9 +236,13 @@ class Tracker {
         off->fiUtil = moveToward(off->fiUtil, scale, f);
       }
       off->stamp = now;
+      // Preserve saved fiEst when the outgoing thread saturated a low OPP (curKhz < maxKhz);
+      // otherwise running CPU-bound at 384 MHz erodes fiEst toward 10.9% (Linux util_est_update).
+      const bool freqLimited = maxKhz && curKhz && curKhz < maxKhz &&
+                               (uint64_t(off->util) * 1000u >= uint64_t(kTargetPermille) * kUtilOne);
       if (off->fiUtil >= off->fiEst) {
         off->fiEst = off->fiUtil;
-      } else {
+      } else if (!freqLimited) {
         const uint32_t diff = off->fiEst - off->fiUtil;
         if (diff >= kUtilOne / 100) off->fiEst -= diff >> 2;
       }
@@ -230,6 +255,7 @@ class Tracker {
       }
     }
 
+    const SchedClass effClass = on ? (onClass == SchedClass::Idle ? SchedClass::Default : onClass) : SchedClass::Idle;
     const uint64_t since = now > base ? now - base : 0;
     const uint64_t prevBurstSlot = __atomic_load_n(&core.burstSlot, __ATOMIC_RELAXED);
     const uint64_t bStamp = base + (prevBurstSlot >> 12);
@@ -242,18 +268,20 @@ class Tracker {
     } else if (halfLife && now > bStamp) {
       burst = fade(burst, remains(now - bStamp, halfLife >> 2));
     }
-    if (off && on) {
-      burst += kHandoffBoost;
-    } else if (!off && on && halfLife && core.lastIdleStamp && now >= core.lastIdleStamp &&
-               (now - core.lastIdleStamp) < (halfLife >> 5)) {
-      burst += kRapidWakeBoost;
+    if (effClass != SchedClass::Background) {
+      if (off && on) {
+        burst += kHandoffBoost;
+      } else if (!off && on && halfLife && core.lastIdleStamp && now >= core.lastIdleStamp &&
+                 (now - core.lastIdleStamp) < (halfLife >> 5)) {
+        burst += kRapidWakeBoost;
+      }
     }
     if (burst > kInteractiveMax) burst = kInteractiveMax;
     __atomic_store_n(&core.burstSlot, (since << 12) | burst, __ATOMIC_RELAXED);
 
     const uint32_t idleWall = rqWallSlot > leftWall ? rqWallSlot : leftWall;
     const uint32_t idleFi = rqFiSlot > leftFi ? rqFiSlot : leftFi;
-    uint64_t slot = since << 12 | idleWall;
+    uint64_t slot = packSlot(since, false, SchedClass::Idle, idleWall);
     uint64_t fiSlot = since << 12 | idleFi;
     if (on) {
       core.lastIdleStamp = 0;
@@ -272,7 +300,7 @@ class Tracker {
       const uint32_t inFiSlot = activeFi >> 10;
       const uint32_t effWall = rqWallSlot > inWallSlot ? rqWallSlot : inWallSlot;
       const uint32_t effFi = rqFiSlot > inFiSlot ? rqFiSlot : inFiSlot;
-      slot = since << 12 | 1u << 11 | effWall;
+      slot = packSlot(since, true, effClass, effWall);
       fiSlot = since << 12 | 1u << 11 | effFi;
     } else {
       core.lastIdleStamp = now;
@@ -280,6 +308,18 @@ class Tracker {
     }
     __atomic_store_n(&core.slot, slot, __ATOMIC_RELAXED);
     __atomic_store_n(&core.fiSlot, fiSlot, __ATOMIC_RELAXED);
+  }
+
+  // Refresh the active class packed inside core.slot during QUANTUM_EXPIRY without disturbing PELT timestamps.
+  void updateClass(unsigned cpu, SchedClass cls)
+  {
+    if (cpu >= kCores || cls == SchedClass::Idle) return;
+    uint64_t cur = __atomic_load_n(&cores[cpu].slot, __ATOMIC_RELAXED);
+    while (slotRunning(cur)) {
+      const uint64_t next = (cur & ~(7ULL << 12)) | (uint64_t(uint8_t(cls) & 7u) << 12);
+      if (next == cur || __atomic_compare_exchange_n(&cores[cpu].slot, &cur, next, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    }
   }
 
   uint32_t idleCount(unsigned cpu) const
@@ -294,30 +334,47 @@ class Tracker {
     CoreLoad &core = cores[cpu];
     const uint64_t slot = __atomic_load_n(&core.slot, __ATOMIC_RELAXED);
     const uint32_t peak = __atomic_exchange_n(&core.peak, 0, __ATOMIC_RELAXED);
-    const uint64_t stamp = base + (slot >> 12);
-    const uint32_t util = uint32_t(slot & 2047);
+    const uint64_t stamp = base + slotSince(slot);
+    const uint32_t util = slotUtil(slot);
     const uint64_t f = now > stamp ? remains(now - stamp, halfLife) : kOneFrac;
-    const uint32_t current = (slot >> 11 & 1) ? grow(util, kSlotOne, f) : fade(util, f);
+    const uint32_t current = slotRunning(slot) ? grow(util, kSlotOne, f) : fade(util, f);
     return current > peak ? current : peak;
   }
 
   // Non-destructive per-core frequency request at `now` matching schedutil's max(util_avg, util_est)
-  // with 25% headroom (get_next_freq) and saturation jump.
+  // with 25% headroom (kernel/sched/cpufreq_schedutil.c get_next_freq / sugov_effective_cpu_perf),
+  // RT max-OPP boost, and low-OPP saturation ramp.
   uint32_t liveKhz(unsigned cpu, uint64_t now, uint32_t curKhz, uint32_t maxKhz) const
   {
     if (cpu >= kCores || !maxKhz) return 0;
     const CoreLoad &core = cores[cpu];
     const uint64_t slot = __atomic_load_n(&core.slot, __ATOMIC_RELAXED);
     const uint64_t fiSlot = __atomic_load_n(&core.fiSlot, __ATOMIC_RELAXED);
+    const bool running = slotRunning(slot);
+    const SchedClass cls = running ? slotClass(slot) : SchedClass::Idle;
+    if (cls == SchedClass::Realtime) return maxKhz;
 
-    const uint64_t wStamp = base + (slot >> 12);
-    const uint32_t wUtil0 = uint32_t(slot & 2047);
+    const uint64_t wStamp = base + slotSince(slot);
+    const uint32_t wUtil0 = slotUtil(slot);
     const uint64_t wf = now > wStamp ? remains(now - wStamp, halfLife) : kOneFrac;
-    const uint32_t wall = (slot >> 11 & 1) ? grow(wUtil0, kSlotOne, wf) : fade(wUtil0, wf);
+    const uint32_t wall = running ? grow(wUtil0, kSlotOne, wf) : fade(wUtil0, wf);
     if (wall * 1000u >= kBoostPermille * kSlotOne) return maxKhz;
 
     const uint32_t effCur = curKhz ? curKhz : maxKhz;
-    const uint32_t wallKhz = uint32_t(uint64_t(effCur) * wall * 1000u / (uint64_t(kTargetPermille) * kSlotOne));
+    uint32_t wallKhz = uint32_t(uint64_t(effCur) * wall * 1000u / (uint64_t(kTargetPermille) * kSlotOne));
+    if (running && effCur < maxKhz && (cls == SchedClass::Interactive || cls == SchedClass::Default)) {
+      // Escape the low-OPP PELT fixed point (384 MHz * 0.85 / 0.80 == 408 MHz): when an interactive
+      // thread saturates >= kTargetPermille (80%) or a default thread reaches the midpoint (85%)
+      // between kTargetPermille and kBoostPermille (90%), step at least halfway to maxKhz (modeled
+      // on kernel/sched/cpufreq_schedutil.c sugov_iowait_boost escalation from min toward max).
+      const unsigned rampPermille = cls == SchedClass::Interactive ? kTargetPermille : (kTargetPermille + kBoostPermille) / 2;
+      if (wall * 1000u >= rampPermille * kSlotOne) {
+        const uint32_t halfMax = maxKhz >> 1;
+        const uint32_t stepped = effCur + (effCur >> 1);
+        const uint32_t ramp = stepped > halfMax ? stepped : halfMax;
+        if (ramp > wallKhz) wallKhz = ramp;
+      }
+    }
 
     const uint64_t fStamp = base + (fiSlot >> 12);
     const uint32_t fUtil0 = uint32_t(fiSlot & 2047);
@@ -342,7 +399,10 @@ class Tracker {
     // Only actively running cores may request the interactive floor; entering idle releases the
     // domain immediately to 384 MHz / 1.018 GHz instead of holding 1.69 GHz across quiet gaps.
     const uint64_t slot = __atomic_load_n(&cores[cpu].slot, __ATOMIC_RELAXED);
-    if (!(slot >> 11 & 1)) return 0u;
+    if (!slotRunning(slot)) return 0u;
+    const SchedClass cls = slotClass(slot);
+    if (cls == SchedClass::Background || cls == SchedClass::Idle) return 0u;
+    if (cls == SchedClass::Interactive || cls == SchedClass::Realtime) return kInteractiveFloorKhz;
     const uint64_t bSlot = __atomic_load_n(&cores[cpu].burstSlot, __ATOMIC_RELAXED);
     uint32_t burst = uint32_t(bSlot & 2047u);
     if (!burst) return 0;
