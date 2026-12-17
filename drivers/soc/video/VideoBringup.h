@@ -53,6 +53,8 @@ struct Dma {
   uint64_t scratch = 0;
   uint64_t *tables = nullptr;
   uint64_t tablesPa = 0;
+  unsigned tablePages = 0; // static contiguous table pages at tables/tablesPa (0 = legacy default)
+  vsmmu::PageOps tableOps = {};
   void *owner = nullptr;   // the Hw's bookkeeping
   bool session = false;    // the table covers the session ranges, not only the UC region
 };
@@ -554,6 +556,9 @@ class Bringup {
               unsigned(pst.railsUp), unsigned(pst.busOn), unsigned(pst.ctrlGdsc), unsigned(pst.codecGdsc));
       if (!offRc && dmaHeld) {
         (void)unmapArena(ladder, false);   // the bank is detached and the core off
+        (void)vsmmu::detachSessionTables(tables);
+        vsmmu::commitDeferredFrees(tables);
+        tables = vsmmu::Tables{};
         hw.dmaFree(dma);
         dmaHeld = false;
         mem.uc = nullptr;
@@ -597,6 +602,7 @@ class Bringup {
   // The arena's IOVA, backing and leaf entries; the caller synchronizes the bank's TLB.
   bool mapArena(Lease &l)
   {
+    tables.lastAllocOom = false;
     const uint32_t span = l.layout.arenaBytes();
     if (!span || l.arena.cpu) return false;
     const uint32_t iova = arenaIova.take(span);
@@ -607,13 +613,15 @@ class Bringup {
     }
     l.layout.place(iova, l.arena.cpu);
     if (!session::buildArena(tables, l.layout, l.arena.pages, l.arena.bytes)) {
-      (void)unmapArena(l, false);   // never mapped for the firmware: no TLB entry to drop
+      const bool oom = tables.lastAllocOom;
+      (void)unmapArena(l, routed.bank && domainPowerReady());
+      tables.lastAllocOom = oom;
       return false;
     }
     unsigned mapped = 0;
     for (unsigned i = 0; i < span / 4096; ++i) mapped += l.layout.mapped(i);
-    hw.note("V4 mapping arena [%08x,%08x) reserved %u pages mapped %u guards-invalid %u tables %u full-walk PASS",
-            iova, iova + span, l.layout.bytes, mapped, span / 4096 - mapped, tables.usedPages);
+    hw.note("V4 mapping arena [%08x,%08x) reserved %u pages mapped %u guards-invalid %u tables %u+%u full-walk PASS",
+            iova, iova + span, l.layout.bytes, mapped, span / 4096 - mapped, tables.usedPages, tables.dynamicPages);
     return true;
   }
   int unmapArena(Lease &l, bool synchronize)
@@ -621,10 +629,11 @@ class Bringup {
     if (!l.arena.cpu) return kOk;
     session::clearArena(tables, l.layout, l.arena.bytes);
     hw.barrier();
-    if (synchronize && !vsmmu::tlbSync(ops, plan.cb())) {
+    if (synchronize && domainPowerReady() && !vsmmu::tlbSync(ops, plan.cb())) {
       quarantineReason = kErrSmmu;
       return kErrSmmu;
     }
+    if (!quarantineReason || !pst.on) vsmmu::commitDeferredFrees(tables);
     arenaIova.give(l.layout.iovaBase, l.arena.bytes);
     hw.dmaFreeArena(l.arena);
     l.arena = Arena{};
@@ -686,20 +695,23 @@ class Bringup {
     if (res.status == zerocopy::ReserveStatus::Invalid || res.slot < 0)
       return kErrArgument;
     if (res.status == zerocopy::ReserveStatus::Evict) {
-      // Unbind invariant: firmware no longer holds evicted slot -> unmap -> barrier -> bank tlbSync -> release.
+      // Unbind invariant: firmware no longer holds evicted slot -> unmap -> detach empty L3 -> barrier -> bank tlbSync -> free.
       vsmmu::unmap(tables, res.evictedIova, res.evictedPages);
+      (void)vsmmu::detachEmptyL3InRange(tables, res.evictedIova, res.evictedPages * 4096u);
       hw.barrier();
       if (!vsmmu::tlbSync(ops, plan.cb())) {
         ++extSlots.tlbFailures;
         quarantineReason = kErrSmmu;
         return kErrSmmu;
       }
+      vsmmu::commitDeferredFrees(tables);
       extSlots.clearSlot(unsigned(res.slot));
       ++extSlots.evictions;
       ++extSlots.restored;
       if (res.evictedHandle) releaseHandle(res.evictedHandle);
     }
     const uint32_t slotIova = extSlots.window.slotIova(unsigned(res.slot));
+    tables.lastAllocOom = false;
     bool mappedOk = true;
     unsigned mappedCount = 0;
     for (; mappedCount < pageCount; ++mappedCount) {
@@ -707,6 +719,20 @@ class Bringup {
         mappedOk = false;
         break;
       }
+    }
+    if (!mappedOk && tables.lastAllocOom) {
+      // Transient table-pool OOM before slotIova is committed or exposed to firmware: roll back
+      // partial PTEs and newly-empty L3 slabs cleanly without quarantining a healthy VPU.
+      if (mappedCount) vsmmu::unmap(tables, slotIova, mappedCount);
+      const unsigned detached = vsmmu::detachEmptyL3InRange(tables, slotIova, bytes);
+      hw.barrier();
+      if ((mappedCount || detached) && !vsmmu::tlbSync(ops, plan.cb())) {
+        ++extSlots.tlbFailures;
+        quarantineReason = kErrSmmu;
+        return kErrSmmu;
+      }
+      vsmmu::commitDeferredFrees(tables);
+      return kErrNoMemory;
     }
     if (!mappedOk && !mappedCount) return kErrNoMemory;
     bool walkOk = mappedOk;
@@ -738,12 +764,14 @@ class Bringup {
     if (slot < 0 || !extSlots.canUnbind(unsigned(slot))) return kErrArgument;
     const auto e = extSlots.entries[slot];
     vsmmu::unmap(tables, e.iova, e.pages);
+    (void)vsmmu::detachEmptyL3InRange(tables, e.iova, e.pages * 4096u);
     hw.barrier();
     if (domainPowerReady() && !vsmmu::tlbSync(ops, plan.cb())) {
       ++extSlots.tlbFailures;
       quarantineReason = kErrSmmu;
       return kErrSmmu;
     }
+    vsmmu::commitDeferredFrees(tables);
     extSlots.clearSlot(unsigned(slot));
     ++extSlots.restored;
     if (e.handle) releaseHandle(e.handle);
@@ -766,6 +794,7 @@ class Bringup {
       const auto &e = extSlots.entries[i];
       if (e.active) vsmmu::unmap(tables, e.iova, e.pages);
     }
+    (void)vsmmu::detachEmptyL3InRange(tables, extSlots.window.base, extSlots.window.size);
     hw.barrier();
     if (domainPowerReady() && !vsmmu::tlbSync(ops, plan.cb())) {
       ++extSlots.tlbFailures;
@@ -773,6 +802,7 @@ class Bringup {
       quarantineReason = kErrSmmu;
       return kErrSmmu;
     }
+    vsmmu::commitDeferredFrees(tables);
     for (unsigned i = 0; i < extSlots.window.count && i < zerocopy::kMaxSlots; ++i) {
       void *h = extSlots.entries[i].active ? extSlots.entries[i].handle : nullptr;
       if (extSlots.entries[i].active) extSlots.clearSlot(i);
@@ -818,8 +848,11 @@ class Bringup {
     if (watchdogSeen) return kErrWatchdog;
     if (const int rc = checkFault()) return rc;
     if (!l.layout.arenaBytes()) return kErrNoMemory;
-    // The arena's IOVA or backing not available now: the core's budget, not a fault.
-    if (!mapArena(l)) { hw.barrier(); return kErrBusy; }
+    // The arena's IOVA or backing not available now: the core's budget (or transient table OOM), not a fault.
+    if (!mapArena(l)) {
+      hw.barrier();
+      return quarantineReason ? quarantineReason : (tables.lastAllocOom ? kErrNoMemory : kErrBusy);
+    }
     hw.barrier();
     // Stage-1 arena PTE updates invalidate only this context bank (Linux arm_smmu_tlb_sync_context).
     if (!vsmmu::tlbSync(ops, plan.cb())) return kErrSmmu;
@@ -842,11 +875,23 @@ class Bringup {
         if (p == &l) p = nullptr;
       l.admitted = false;
     }
+    unsigned zcDetached = 0;
     if (l.extSlots.window.count) {
+      zcDetached = vsmmu::detachEmptyL3InRange(tables, l.extSlots.window.base, l.extSlots.window.size);
       zcIova.give(l.extSlots.window.base, l.extSlots.window.size);
       l.extSlots = zerocopy::Slots{};
     }
-    const int rc = unmapArena(l, true);
+    const bool hadArena = l.arena.cpu != nullptr;
+    int rc = unmapArena(l, true);
+    if (!rc && zcDetached && !hadArena) {
+      hw.barrier();
+      if (domainPowerReady() && !vsmmu::tlbSync(ops, plan.cb())) {
+        quarantineReason = kErrSmmu;
+        rc = kErrSmmu;
+      } else if (!quarantineReason || !pst.on) {
+        vsmmu::commitDeferredFrees(tables);
+      }
+    }
     (void)retune();
     return rc;
   }
@@ -861,7 +906,8 @@ class Bringup {
     }
     tables.cpu = dma.tables;
     tables.pa = dma.tablesPa;
-    tables.pageCount = dma.session ? vsmmu::kMaxSessionTablePages : vsmmu::kTablePages;
+    tables.pageCount = dma.tablePages ? dma.tablePages : (dma.session ? vsmmu::kMaxSessionTablePages : vsmmu::kTablePages);
+    tables.ops = dma.tableOps;
     if (!vsmmu::build(tables, dma.pages, vsmmu::kUcPages, dma.scratch)) {
       hw.note("smmu: a page of the UC region or the table is not a 4 KiB page of XNU's RAM");
       return smmuFail(kStepSmmuTables, kErrSmmu);

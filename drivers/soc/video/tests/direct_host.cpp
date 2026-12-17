@@ -448,11 +448,259 @@ static void smmuAndLifecycleTests()
   CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kOk && sPin.released);
 }
 
+struct HostSlabBacking {
+  struct SlabMem {
+    std::vector<uint64_t> words;
+    unsigned pages = 4;
+  };
+  uint64_t nextPa = 0x950000000ull;
+  unsigned maxSlabs = 320;
+  unsigned liveSlabs = 0;
+  unsigned allocs = 0;
+  unsigned frees = 0;
+  unsigned pagesPerSlab = 4;
+  uint64_t paStep = 4096ull;
+  bool injectDuplicatePa = false;
+
+  bool allocSlab(vsmmu::DemandSlab &out)
+  {
+    if (liveSlabs >= maxSlabs) return false;
+    auto *m = new SlabMem;
+    m->pages = pagesPerSlab;
+    m->words.assign(size_t(pagesPerSlab) * 512u, 0ull);
+    for (unsigned k = 0; k < pagesPerSlab; ++k) {
+      out.pa[k] = injectDuplicatePa ? nextPa : (nextPa + k * paStep);
+      out.cpu[k] = m->words.data() + size_t(k) * 512u;
+    }
+    nextPa += uint64_t(pagesPerSlab) * paStep;
+    out.handle = m;
+    out.count = uint8_t(pagesPerSlab);
+    ++liveSlabs;
+    ++allocs;
+    return true;
+  }
+  void freeSlab(void *handle)
+  {
+    auto *m = static_cast<SlabMem *>(handle);
+    if (!m) return;
+    delete m;
+    if (liveSlabs) --liveSlabs;
+    ++frees;
+  }
+};
+
+struct DemandArenaHw : MiniHw {
+  std::vector<uint8_t> backing;
+  std::vector<uint64_t> backingPages;
+  uint64_t nextArenaPa = 0x9a0000000ull;
+
+  bool dmaAllocArena(const Dma &, Arena &a, uint32_t bytes)
+  {
+    const unsigned n = bytes / 4096u;
+    auto *owner = new std::pair<std::vector<uint8_t>, std::vector<uint64_t>>;
+    owner->first.assign(bytes, 0);
+    owner->second.resize(n);
+    for (unsigned i = 0; i < n; ++i) owner->second[i] = nextArenaPa + 4096ull * i;
+    nextArenaPa += uint64_t(n) * 4096ull;
+    a.cpu = owner->first.data();
+    a.pages = owner->second.data();
+    a.bytes = bytes;
+    a.owner = owner;
+    return true;
+  }
+  void dmaFreeArena(Arena &a)
+  {
+    delete static_cast<std::pair<std::vector<uint8_t>, std::vector<uint64_t>> *>(a.owner);
+    a = Arena{};
+  }
+};
+
+static void demandSmmuTableTests()
+{
+  // 1. DemandPagePool: 4-page slab packing, defer/commit ordering, backward-shift hash delete, invalid slab rejection.
+  {
+    vsmmu::DemandPagePool<HostSlabBacking> pool;
+    // Stride 4096 * 4096 forces identical hashSlot() across pages to stress backward-shift deletion.
+    pool.backing.paStep = 4096ull * vsmmu::DemandPagePool<HostSlabBacking>::kHashCap;
+    std::vector<uint64_t> pas;
+    for (unsigned i = 0; i < 10; ++i) {
+      uint64_t pa = 0;
+      uint64_t *cpu = nullptr;
+      CHECK(pool.alloc(pa, cpu) && cpu != nullptr && pool.cpuForPa(pa) == cpu);
+      pas.push_back(pa);
+    }
+    CHECK(pool.activeSlabs == 3 && pool.activePages == 10 && pool.pendingPages == 0);
+    // freeUnused of sub-pages 8 & 9 releases slab 2 immediately.
+    pool.freeUnused(pas[8]);
+    pool.freeUnused(pas[9]);
+    CHECK(pool.activeSlabs == 2 && pool.activePages == 8 && pool.backing.liveSlabs == 2);
+    // Defer half the pages in non-FIFO order; deferred pages must not be reused before commitFree.
+    for (unsigned i = 0; i < 8; i += 2) pool.deferFree(pas[i]);
+    CHECK(pool.activePages == 4 && pool.pendingPages == 4 && pool.activeSlabs == 2);
+    for (unsigned i = 0; i < 8; i += 2) CHECK(pool.cpuForPa(pas[i]) == nullptr);
+    for (unsigned i = 1; i < 8; i += 2) CHECK(pool.cpuForPa(pas[i]) != nullptr);
+    uint64_t extraPa = 0;
+    uint64_t *extraCpu = nullptr;
+    CHECK(pool.alloc(extraPa, extraCpu));
+    for (unsigned i = 0; i < 8; i += 2) CHECK(extraPa != pas[i]);
+    pool.commitFree();
+    CHECK(pool.pendingPages == 0);
+    for (unsigned i = 1; i < 8; i += 2) CHECK(pool.cpuForPa(pas[i]) != nullptr);
+    CHECK(pool.cpuForPa(extraPa) == extraCpu);
+    // Duplicate-PA slab from backing must fail closed and free immediately.
+    pool.backing.injectDuplicatePa = true;
+    pool.freeAll();
+    CHECK(pool.activeSlabs == 0 && pool.activePages == 0 && pool.backing.liveSlabs == 0);
+    uint64_t badPa = 0;
+    uint64_t *badCpu = nullptr;
+    CHECK(!pool.alloc(badPa, badCpu) && pool.activeSlabs == 0 && pool.backing.liveSlabs == 0);
+  }
+
+  // 2. Concurrent two-lease arena + zero-copy demand L3 allocation, selective reclaim, and OOM rollback.
+  DemandArenaHw hw;
+  Bringup<DemandArenaHw> b(hw);
+  b.opt.level = 6;
+  b.firstHfi = true;
+  b.fst.loaded = true;
+  b.dmaHeld = true;
+  b.pst.on = b.pst.railsUp = b.pst.busOn = b.pst.axi0 = b.pst.axi1 = b.pst.rcg = true;
+  b.pst.ctrlGdsc = b.pst.ctrlFreerun = b.pst.ctrlClk = true;
+  b.pst.codecGdsc = b.pst.codecFreerun = b.pst.codecClk = true;
+  b.plan.pages = 128;
+  b.plan.bank = 80;
+  b.routed.bank = true;
+
+  vsmmu::DemandPagePool<HostSlabBacking> pool;
+  pool.backing.pagesPerSlab = 1; // 1 page/slab gives exact per-page OOM testing
+  std::vector<uint64_t> staticTableMem(vsmmu::kTablePages * 512u, 0);
+  b.tables.cpu = staticTableMem.data();
+  b.tables.pa = 0x8e1000000ull;
+  b.tables.pageCount = vsmmu::kTablePages;
+  b.tables.ops = pool.pageOps();
+  std::vector<uint64_t> ucPages(vsmmu::kUcPages);
+  for (unsigned i = 0; i < vsmmu::kUcPages; ++i) ucPages[i] = 0x900000000ull + uint64_t(i) * 4096ull;
+  CHECK(vsmmu::build(b.tables, ucPages.data(), vsmmu::kUcPages, 0x8e0000000ull));
+  CHECK(b.tables.usedPages == vsmmu::kTablePages && b.tables.dynamicPages == 0 && pool.activeSlabs == 0);
+
+  Lease leaseA, leaseB;
+  leaseA.demand.mbpf = 1;
+  leaseB.demand.mbpf = 1;
+  CHECK(leaseA.layout.init() && leaseB.layout.init());
+  CHECK(b.admit(leaseA) == kOk && b.admit(leaseB) == kOk);
+  CHECK(b.prepareResidentSession(leaseA) == kOk);
+  CHECK(b.prepareResidentSession(leaseB) == kOk);
+  CHECK(leaseA.layout.iovaBase != leaseB.layout.iovaBase);
+  CHECK(((leaseA.layout.iovaBase ^ leaseB.layout.iovaBase) & (vsmmu::kL2Span - 1u)) == 0);
+  const unsigned dynAfterArenas = b.tables.dynamicPages;
+  CHECK(dynAfterArenas > 0 && pool.activePages == dynAfterArenas && pool.pendingPages == 0);
+
+  // Configure zero-copy windows for both leases; 4.0 MiB frame spans 2 dedicated L3 pages per slot.
+  constexpr unsigned kBigPages = 1024; // 4.0 MiB
+  constexpr uint32_t kBigBytes = kBigPages * 4096u;
+  CHECK(b.configureExternalBuffers(leaseA, kBigBytes, 2));
+  CHECK(b.configureExternalBuffers(leaseB, kBigBytes, 2));
+  CHECK(leaseA.extSlots.window.base != leaseB.extSlots.window.base);
+  std::vector<uint64_t> extA(kBigPages), extB(kBigPages), extSmall(8);
+  for (unsigned i = 0; i < kBigPages; ++i) {
+    extA[i] = 0x9c0000000ull + 4096ull * i;
+    extB[i] = 0x9d0000000ull + 4096ull * i;
+  }
+  for (unsigned i = 0; i < 8; ++i) extSmall[i] = 0x9e0000000ull + 4096ull * i;
+
+  int mdA = 1, mdB = 2, mdC = 3;
+  PinHandle pinA, pinB, pinC;
+  auto relFn = [](void *h) { static_cast<PinHandle *>(h)->released = true; };
+  uint32_t ioA = 0, ioB = 0, ioC = 0;
+  int slA = -1, slB = -1, slC = -1;
+  bool owned = false;
+  CHECK(b.importExternalBuffer(leaseA, &mdA, 0, kBigBytes, extA.data(), kBigPages, &pinA, &ioA, &slA, relFn, &owned) == kOk);
+  CHECK(owned && b.tables.dynamicPages > dynAfterArenas);
+  CHECK(b.importExternalBuffer(leaseB, &mdB, 0, kBigBytes, extB.data(), kBigPages, &pinB, &ioB, &slB, relFn, &owned) == kOk);
+  CHECK(owned);
+  for (unsigned i = 0; i < kBigPages; ++i) {
+    CHECK(vsmmu::walk(b.tables, ioA + 4096u * i) == extA[i]);
+    CHECK(vsmmu::walk(b.tables, ioB + 4096u * i) == extB[i]);
+  }
+
+  // Mid-importExternalBuffer OOM: cap slabs so slot 1 of leaseA allocates 1st L3 (512 pages) and OOMs on 2nd L3.
+  const unsigned dynBeforeOom = b.tables.dynamicPages;
+  const unsigned syncsBeforeOom = hw.bankSyncs;
+  pool.backing.maxSlabs = pool.backing.liveSlabs + 1u;
+  CHECK(b.importExternalBuffer(leaseA, &mdC, 0, kBigBytes, extA.data(), kBigPages, &pinC, &ioC, &slC, relFn, &owned) == kErrNoMemory);
+  CHECK(!owned && !pinC.released && b.quarantineReason == 0);
+  CHECK(b.tables.dynamicPages == dynBeforeOom && pool.activePages == dynBeforeOom && pool.pendingPages == 0);
+  CHECK(hw.bankSyncs == syncsBeforeOom + 1u);
+  const uint32_t failedSlotIova = leaseA.extSlots.window.slotIova(1);
+  CHECK(vsmmu::walk(b.tables, failedSlotIova) == 0);
+  pool.backing.maxSlabs = 320;
+
+  // Release Lease A completely -> only Lease A's arena & ZC L3 pages are freed; Lease B & UC stay intact.
+  CHECK(b.unbindAllExternalBuffers(leaseA, relFn, true) == kOk && pinA.released);
+  CHECK(b.releaseResidentSession(leaseA) == kOk);
+  CHECK(b.tables.dynamicPages < dynBeforeOom && pool.pendingPages == 0);
+  CHECK(vsmmu::walk(b.tables, ioA) == 0);
+  for (unsigned i = 0; i < kBigPages; ++i) CHECK(vsmmu::walk(b.tables, ioB + 4096u * i) == extB[i]);
+  CHECK(vsmmu::walk(b.tables, leaseB.layout.iovaBase) == leaseB.arena.pages[0]);
+  CHECK(vsmmu::walk(b.tables, kIovaBase) == ucPages[0]);
+
+  // Shared L3 within one lease: two 32 KiB slots share one 2 MiB L3; unbinding slot 0 keeps L3 live until slot 1 unbinds.
+  {
+    Lease leaseSmall;
+    leaseSmall.demand.mbpf = 1;
+    CHECK(b.admit(leaseSmall) == kOk && b.configureExternalBuffers(leaseSmall, 8u * 4096u, 2));
+    const unsigned dynBeforeSmall = b.tables.dynamicPages;
+    int sm0 = 101, sm1 = 102;
+    PinHandle sp0, sp1;
+    uint32_t sio0 = 0, sio1 = 0;
+    int ssl0 = -1, ssl1 = -1;
+    CHECK(b.importExternalBuffer(leaseSmall, &sm0, 0, 8u * 4096u, extSmall.data(), 8, &sp0, &sio0, &ssl0, relFn, &owned) == kOk);
+    CHECK(b.importExternalBuffer(leaseSmall, &sm1, 0, 8u * 4096u, extSmall.data(), 8, &sp1, &sio1, &ssl1, relFn, &owned) == kOk);
+    CHECK(b.tables.dynamicPages == dynBeforeSmall + 1u);
+    CHECK(b.releaseExternalBufferInFlight(leaseSmall, ssl0));
+    CHECK(b.unbindExternalBuffer(leaseSmall, ssl0, relFn) == kOk && sp0.released);
+    // Shared L3 must stay allocated while slot 1 is still active.
+    CHECK(b.tables.dynamicPages == dynBeforeSmall + 1u);
+    CHECK(vsmmu::walk(b.tables, sio0) == 0 && vsmmu::walk(b.tables, sio1) == extSmall[0]);
+    CHECK(b.releaseExternalBufferInFlight(leaseSmall, ssl1));
+    CHECK(b.unbindExternalBuffer(leaseSmall, ssl1, relFn) == kOk && sp1.released);
+    CHECK(b.tables.dynamicPages == dynBeforeSmall && pool.pendingPages == 0);
+    CHECK(b.releaseResidentSession(leaseSmall) == kOk);
+  }
+
+  // Mid-prepareResidentSession OOM: cap slabs to 1 page so Lease C's multi-L3 arena OOMs cleanly without quarantine.
+  Lease leaseC;
+  leaseC.demand.mbpf = 1;
+  CHECK(leaseC.layout.init() && b.admit(leaseC) == kOk);
+  const unsigned dynBeforeArenaOom = b.tables.dynamicPages;
+  const unsigned syncsBeforeArenaOom = hw.bankSyncs;
+  pool.backing.maxSlabs = pool.backing.liveSlabs + 1u;
+  CHECK(b.prepareResidentSession(leaseC) == kErrNoMemory);
+  CHECK(b.quarantineReason == 0 && leaseC.arena.cpu == nullptr);
+  CHECK(b.tables.dynamicPages == dynBeforeArenaOom && pool.activePages == dynBeforeArenaOom && pool.pendingPages == 0);
+  CHECK(hw.bankSyncs == syncsBeforeArenaOom + 1u);
+  pool.backing.maxSlabs = 320;
+  CHECK(b.releaseResidentSession(leaseC) == kOk);
+
+  // Release Lease B -> all dynamic L3 pages reclaimed, only dynamic L2 page(s) remain until teardown.
+  CHECK(b.unbindAllExternalBuffers(leaseB, relFn, true) == kOk && pinB.released);
+  CHECK(b.releaseResidentSession(leaseB) == kOk);
+  CHECK(b.tables.dynamicPages > 0 && b.tables.dynamicPages <= 2u && pool.activePages == b.tables.dynamicPages && pool.pendingPages == 0);
+  // reset() must fail closed while dynamic tables are still attached so slabs cannot leak.
+  CHECK(!vsmmu::reset(b.tables));
+
+  // Full teardown detaches remaining dynamic L2 tables while keeping static UC tables valid.
+  (void)vsmmu::detachSessionTables(b.tables);
+  vsmmu::commitDeferredFrees(b.tables);
+  CHECK(b.tables.dynamicPages == 0 && pool.activePages == 0 && pool.activeSlabs == 0 && pool.backing.liveSlabs == 0);
+  for (unsigned i = 0; i < vsmmu::kUcPages; ++i) CHECK(vsmmu::walk(b.tables, kIovaBase + 4096u * i) == ucPages[i]);
+}
+
 int main()
 {
   attributeTests();
   planTests();
   smmuAndLifecycleTests();
+  demandSmmuTableTests();
   if (failures) {
     std::printf("Sm8750Video direct zero-copy host tests: %d failed\n", failures);
     return 1;

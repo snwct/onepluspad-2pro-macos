@@ -11,13 +11,14 @@ namespace session
 {
 inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *pages, uint32_t backingBytes = 0)
 {
+  t.lastAllocOom = false;
   const uint32_t arenaBytes = layout.arenaBytes();
   if (!backingBytes) backingBytes = arenaBytes;
   if (!t.cpu || !pages || (t.pa & 4095) || !t.usedPages || t.usedPages > t.pageCount ||
       !arenaBytes || layout.bytes > arenaBytes || arenaBytes > backingBytes ||
       (backingBytes & 4095u) || layout.iovaBase < kArenaBase || (layout.iovaBase & 4095u) ||
       uint64_t(layout.iovaBase) + backingBytes > kIovaLimit ||
-      t.pageCount < vsmmu::tablePagesForRange(kIovaBase, uint64_t(layout.iovaBase) + backingBytes))
+      (!t.ops.alloc && t.pageCount < vsmmu::tablePagesForRange(kIovaBase, uint64_t(layout.iovaBase) + backingBytes)))
     return false;
   const unsigned activePages = backingBytes / 4096u;
   const uint32_t base = layout.iovaBase;
@@ -39,6 +40,7 @@ inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *p
 inline void clearArena(vsmmu::Tables &t, const Layout &layout, uint32_t backingBytes)
 {
   vsmmu::unmap(t, layout.iovaBase, backingBytes / 4096u);
+  (void)vsmmu::detachEmptyL3InRange(t, layout.iovaBase, backingBytes);
 }
 } // namespace session
 } // namespace sm8750video

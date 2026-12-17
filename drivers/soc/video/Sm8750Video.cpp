@@ -612,9 +612,63 @@ struct KernelHw {
                   [&](Sm8750SmcResult *r) { return Sm8750ScmPasSetRemoteState(&gScm, state, 0, r); });
   }
 
+  // 16 KiB DMA slabs backing four non-contiguous 4 KiB dynamic SMMU L2/L3 table pages each.
+  struct KernelSlabBacking {
+    struct SlabOwner {
+      IOBufferMemoryDescriptor *mem = nullptr;
+      bool prepared = false;
+    };
+    bool allocSlab(vsmmu::DemandSlab &out)
+    {
+      auto *so = new SlabOwner;
+      if (!so) return false;
+      so->mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), 16384,
+                                                                0x0000000ffffff000ull);
+      if (!so->mem || so->mem->prepare() != kIOReturnSuccess) {
+        if (so->mem) so->mem->release();
+        delete so;
+        return false;
+      }
+      so->prepared = true;
+      uint8_t *base = static_cast<uint8_t *>(so->mem->getBytesNoCopy());
+      bool ok = base != nullptr;
+      if (ok) {
+        bzero(base, 16384);
+        for (unsigned k = 0; ok && k < 4u; ++k) {
+          IOByteCount seg = 0;
+          const uint64_t pa = so->mem->getPhysicalSegment(4096ull * k, &seg, kIOMemoryMapperNone);
+          ok = seg >= 4096u && (pa & 4095ull) == 0 && managedPage(pa);
+          out.pa[k] = pa;
+          out.cpu[k] = reinterpret_cast<uint64_t *>(base + 4096u * k);
+        }
+      }
+      if (!ok) {
+        so->mem->complete();
+        so->mem->release();
+        delete so;
+        out = vsmmu::DemandSlab{};
+        return false;
+      }
+      out.handle = so;
+      out.count = 4u;
+      return true;
+    }
+    void freeSlab(void *handle)
+    {
+      auto *so = static_cast<SlabOwner *>(handle);
+      if (!so) return;
+      if (so->mem) {
+        if (so->prepared) so->mem->complete();
+        so->mem->release();
+      }
+      delete so;
+    }
+  };
   // Prepared XNU owners; coherent SMMU bank shares cacheable Normal WB-RWA ISH views directly.
   IOBufferMemoryDescriptor *ucMem = nullptr, *tableMem = nullptr;
   bool ucPrepared = false, tablePrepared = false;
+  // Heap-allocated (~34 KiB) so DemandPagePool stays off KC static __DATA; only this pointer lives in gHw.
+  vsmmu::DemandPagePool<KernelSlabBacking> *tablePool = nullptr;
   // One session's arena and its ledger: the arena's pages, then a hash set proving no page of it is the core's or repeated.
   struct ArenaOwner {
     IOBufferMemoryDescriptor *arenaMem = nullptr, *ledgerMem = nullptr;
@@ -624,8 +678,10 @@ struct KernelHw {
   };
   void dmaOwners(const char *stage)
   {
-    ::note("V9h boot reservation owners %s UC %u tables %u prepared %u/%u coherent 1", stage, unsigned(ucMem != nullptr),
-           unsigned(tableMem != nullptr), unsigned(ucPrepared), unsigned(tablePrepared));
+    ::note("V9h boot reservation owners %s UC %u tables %u (slabs %u pages %u/%u) prepared %u/%u coherent 1", stage,
+           unsigned(ucMem != nullptr), unsigned(tableMem != nullptr), tablePool ? tablePool->activeSlabs : 0u,
+           tablePool ? tablePool->activePages : 0u, tablePool ? tablePool->pendingPages : 0u,
+           unsigned(ucPrepared), unsigned(tablePrepared));
   }
   static bool rememberPage(ArenaOwner &o, uint64_t pa)
   {
@@ -643,15 +699,17 @@ struct KernelHw {
   uint32_t tableAllocatedBytes = 0;
   bool dmaAllocCore(Dma &d)
   {
-    if (ucMem || tableMem || d.uc || d.tables) return false;
+    if (ucMem || tableMem || tablePool || d.uc || d.tables) return false;
     const uint64_t bytes = (uint64_t(kUcBytes) + 4096 + 0x3fff) & ~0x3fffull;
-    const unsigned tablePages = d.session ? vsmmu::kMaxSessionTablePages : vsmmu::kTablePages;
+    const unsigned tablePages = vsmmu::kTablePages;
     const uint64_t tableBytes = (tablePages * 4096ull + 16383) & ~16383ull;
     ucMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), bytes, 0x0000000ffffff000ull);
     tableMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
         IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), tableBytes, 0x0000000fffffc000ull);
-    if (!ucMem || !tableMem) {
-      ::note("core DMA allocation refused UC %u tables %u", unsigned(ucMem != nullptr), unsigned(tableMem != nullptr));
+    if (d.session) tablePool = new vsmmu::DemandPagePool<KernelSlabBacking>;
+    if (!ucMem || !tableMem || (d.session && !tablePool)) {
+      ::note("core DMA allocation refused UC %u tables %u pool %u", unsigned(ucMem != nullptr),
+             unsigned(tableMem != nullptr), unsigned(tablePool != nullptr));
       dmaFree(d);
       return false;
     }
@@ -684,11 +742,13 @@ struct KernelHw {
       dmaFree(d);
       return false;
     }
+    d.tablePages = tablePages;
+    d.tableOps = tablePool ? tablePool->pageOps() : vsmmu::PageOps{};
     tableAllocatedBytes = uint32_t(tableBytes);
     dsb();
-    ::note("dma: core UC %u bytes (%u pages, first %#llx), table %#llx (%llu pages)",
+    ::note("dma: core UC %u bytes (%u pages, first %#llx), table %#llx (%llu static pages, demand-l3 %u)",
            kUcBytes, vsmmu::kUcPages, (unsigned long long)d.pages[0],
-           (unsigned long long)d.tablesPa, (unsigned long long)(tableBytes / 4096));
+           (unsigned long long)d.tablesPa, (unsigned long long)(tableBytes / 4096), unsigned(tablePool != nullptr));
     return true;
   }
   bool dmaAlloc(Dma &d) { return dmaAllocCore(d); }
@@ -701,7 +761,8 @@ struct KernelHw {
     static constexpr uint64_t arenaPhysicalMask = 0x0000000ffffff000ull;
     const unsigned arenaPages = arenaBytes / 4096;
     unsigned cap = 4096;
-    const unsigned need = arenaPages + vsmmu::kUcPages + (tableAllocatedBytes / 4096) + 64u;
+    const unsigned slabPages = tablePool ? tablePool->activeSlabs * 4u : 0u;
+    const unsigned need = arenaPages + vsmmu::kUcPages + (tableAllocatedBytes / 4096) + slabPages + 64u;
     while (cap < need * 2u) cap <<= 1;
     o->uniqueCapacity = cap;
     const uint64_t ledgerBytes = uint64_t(o->uniqueCapacity + arenaPages) * sizeof(uint64_t);
@@ -730,6 +791,7 @@ struct KernelHw {
     for (unsigned i = 0; ok && i < vsmmu::kUcPages; ++i) ok = rememberPage(*o, d.pages[i]);
     ok = ok && rememberPage(*o, d.scratch);
     for (unsigned i = 0; ok && i < tableAllocatedBytes / 4096; ++i) ok = rememberPage(*o, d.tablesPa + 4096ull * i);
+    if (tablePool) ok = ok && tablePool->forEachSlabPage([&](uint64_t pa) { return rememberPage(*o, pa); });
     for (unsigned i = 0; ok && i < arenaPages; ++i) {
       IOByteCount segment = 0;
       a.pages[i] = o->arenaMem->getPhysicalSegment(4096ull * i, &segment, kIOMemoryMapperNone);
@@ -767,12 +829,18 @@ struct KernelHw {
   }
   void dmaFree(Dma &d)
   {
+    if (tablePool) {
+      tablePool->freeAll();
+      delete tablePool;
+      tablePool = nullptr;
+    }
     if (ucMem) { if (ucPrepared) ucMem->complete(); ucMem->release(); }
     if (tableMem) { if (tablePrepared) tableMem->complete(); tableMem->release(); }
     ucMem = tableMem = nullptr;
     ucPrepared = tablePrepared = false;
     tableAllocatedBytes = 0;
     d.uc = nullptr; d.tables = nullptr; d.tablesPa = 0;
+    d.tablePages = 0; d.tableOps = vsmmu::PageOps{};
   }
 
 };

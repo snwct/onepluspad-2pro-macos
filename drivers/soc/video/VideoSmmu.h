@@ -179,34 +179,314 @@ constexpr uint64_t kDescTable = 3, kDescPage = 3, kAf = 1ull << 10, kShInner = 3
 constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable; }
 // Linux arm_lpae_prot_to_pte for IOMMU_CACHE: AttrIndx 1 (MAIR0 0xff WB-RWA), SH_IS (3).
 constexpr uint64_t pageDesc(uint64_t pa) { return (pa & kOutMask) | kAf | kShInner | kApRw | kAttrCache | kDescPage; }
+struct PageOps {
+  void *ctx = nullptr;
+  // Allocate one 4 KiB SMMU table page (< 2^36, managedPage(outPa) == true).
+  bool (*alloc)(void *ctx, uint64_t &outPa, uint64_t *&outCpu) = nullptr;
+  // Lookup CPU VA for a dynamically allocated table page PA (nullptr if unknown).
+  uint64_t *(*cpuForPa)(void *ctx, uint64_t pa) = nullptr;
+  // Queue a detached dynamic table page PA for release after barrier + TLB sync.
+  void (*deferFree)(void *ctx, uint64_t pa) = nullptr;
+  // Free all deferred dynamic table pages (only after barrier + tlbSync or SMMU teardown).
+  void (*commitFree)(void *ctx) = nullptr;
+  // Release a freshly allocated dynamic page that was never published into any parent table.
+  void (*freeUnused)(void *ctx, uint64_t pa) = nullptr;
+};
+struct DemandSlab {
+  uint64_t pa[4] = {};
+  uint64_t *cpu[4] = {};
+  void *handle = nullptr;
+  uint8_t count = 0;           // 1..4 valid 4 KiB pages backed by this slab
+  uint8_t usedMask = 0;        // sub-pages currently live in the SMMU tree
+  uint8_t pendingFreeMask = 0; // detached sub-pages awaiting commitFree after tlbSync
+};
+// Demand allocator for non-contiguous 4 KiB L2/L3 SMMU table pages backed by 1..4 page slabs
+// (16 KiB XNU DMA slabs in the kernel). Maintains an O(1) PA -> sub-page map with backward-shift
+// deletion so detached pages are never reused before commitFree() runs after TLB sync.
+template <class Backing>
+struct DemandPagePool {
+  static constexpr unsigned kMaxSlabs = 320u; // up to 1280 dynamic 4 KiB pages for [kZeroCopyBase, kIovaLimit)
+  static constexpr unsigned kHashCap = 4096u; // <= 31.25% load factor
+  static constexpr uint16_t kHashEmpty = 0xffffu;
+  Backing backing = {};
+  DemandSlab slabs[kMaxSlabs] = {};
+  uint16_t paHash[kHashCap] = {};
+  unsigned activeSlabs = 0;
+  unsigned activePages = 0;
+  unsigned pendingPages = 0;
+
+  DemandPagePool() { resetHash(); }
+  void resetHash()
+  {
+    for (unsigned i = 0; i < kHashCap; ++i) paHash[i] = kHashEmpty;
+  }
+  static unsigned hashSlot(uint64_t pa)
+  {
+    const uint64_t n = pa >> 12;
+    return unsigned(n ^ (n >> 12) ^ (n >> 24)) & (kHashCap - 1u);
+  }
+  uint64_t slabPa(uint16_t id) const { return slabs[id >> 2].pa[id & 3u]; }
+  bool hashFind(uint64_t pa, uint16_t &outId) const
+  {
+    if (pa & 0xfffu) return false;
+    unsigned i = hashSlot(pa);
+    for (unsigned step = 0; step < kHashCap; ++step) {
+      const uint16_t id = paHash[i];
+      if (id == kHashEmpty) return false;
+      if (slabPa(id) == pa) {
+        outId = id;
+        return true;
+      }
+      i = (i + 1u) & (kHashCap - 1u);
+    }
+    return false;
+  }
+  bool hashInsert(uint64_t pa, uint16_t id)
+  {
+    unsigned i = hashSlot(pa);
+    for (unsigned step = 0; step < kHashCap; ++step) {
+      if (paHash[i] == kHashEmpty) {
+        paHash[i] = id;
+        return true;
+      }
+      if (slabPa(paHash[i]) == pa) return false;
+      i = (i + 1u) & (kHashCap - 1u);
+    }
+    return false;
+  }
+  void hashRemove(uint64_t pa)
+  {
+    constexpr unsigned mask = kHashCap - 1u;
+    unsigned i = hashSlot(pa);
+    for (unsigned step = 0; step < kHashCap; ++step) {
+      const uint16_t id = paHash[i];
+      if (id == kHashEmpty) return;
+      if (slabPa(id) == pa) {
+        unsigned gap = i;
+        unsigned cur = (i + 1u) & mask;
+        while (paHash[cur] != kHashEmpty) {
+          const unsigned home = hashSlot(slabPa(paHash[cur]));
+          if (((cur - home) & mask) >= ((cur - gap) & mask)) {
+            paHash[gap] = paHash[cur];
+            gap = cur;
+          }
+          cur = (cur + 1u) & mask;
+        }
+        paHash[gap] = kHashEmpty;
+        return;
+      }
+      i = (i + 1u) & mask;
+    }
+  }
+  bool alloc(uint64_t &outPa, uint64_t *&outCpu)
+  {
+    for (unsigned s = 0; s < kMaxSlabs; ++s) {
+      DemandSlab &slab = slabs[s];
+      if (!slab.handle) continue;
+      const uint8_t busy = uint8_t(slab.usedMask | slab.pendingFreeMask);
+      for (unsigned k = 0; k < slab.count; ++k) {
+        if (busy & (1u << k)) continue;
+        const uint16_t id = uint16_t((s << 2) | k);
+        if (!hashInsert(slab.pa[k], id)) return false;
+        slab.usedMask |= uint8_t(1u << k);
+        ++activePages;
+        outPa = slab.pa[k];
+        outCpu = slab.cpu[k];
+        return true;
+      }
+    }
+    unsigned freeSlot = kMaxSlabs;
+    for (unsigned s = 0; s < kMaxSlabs; ++s) {
+      if (!slabs[s].handle) {
+        freeSlot = s;
+        break;
+      }
+    }
+    if (freeSlot == kMaxSlabs) return false;
+    DemandSlab fresh;
+    if (!backing.allocSlab(fresh)) return false;
+    bool valid = fresh.handle && fresh.count >= 1u && fresh.count <= 4u;
+    for (unsigned k = 0; valid && k < fresh.count; ++k) {
+      uint16_t dup = 0;
+      valid = fresh.cpu[k] && !(fresh.pa[k] & 0xfffu) && managedPage(fresh.pa[k]) && !hashFind(fresh.pa[k], dup);
+      for (unsigned j = 0; valid && j < k; ++j)
+        if (fresh.pa[j] == fresh.pa[k]) valid = false;
+    }
+    if (!valid) {
+      if (fresh.handle) backing.freeSlab(fresh.handle);
+      return false;
+    }
+    slabs[freeSlot] = fresh;
+    slabs[freeSlot].usedMask = 1u;
+    slabs[freeSlot].pendingFreeMask = 0u;
+    const uint16_t id = uint16_t(freeSlot << 2);
+    if (!hashInsert(slabs[freeSlot].pa[0], id)) {
+      backing.freeSlab(slabs[freeSlot].handle);
+      slabs[freeSlot] = DemandSlab{};
+      return false;
+    }
+    ++activeSlabs;
+    ++activePages;
+    outPa = slabs[freeSlot].pa[0];
+    outCpu = slabs[freeSlot].cpu[0];
+    return true;
+  }
+  uint64_t *cpuForPa(uint64_t pa) const
+  {
+    uint16_t id = 0;
+    if (!hashFind(pa, id)) return nullptr;
+    const DemandSlab &slab = slabs[id >> 2];
+    const unsigned k = id & 3u;
+    if (!slab.handle || k >= slab.count || !(slab.usedMask & (1u << k))) return nullptr;
+    return slab.cpu[k];
+  }
+  void deferFree(uint64_t pa)
+  {
+    uint16_t id = 0;
+    if (!hashFind(pa, id)) return;
+    DemandSlab &slab = slabs[id >> 2];
+    const uint8_t bit = uint8_t(1u << (id & 3u));
+    if (!slab.handle || !(slab.usedMask & bit)) return;
+    slab.usedMask &= uint8_t(~bit);
+    slab.pendingFreeMask |= bit;
+    if (activePages) --activePages;
+    ++pendingPages;
+  }
+  void commitFree()
+  {
+    if (!pendingPages) return;
+    for (unsigned s = 0; s < kMaxSlabs; ++s) {
+      DemandSlab &slab = slabs[s];
+      if (!slab.handle || !slab.pendingFreeMask) continue;
+      for (unsigned k = 0; k < slab.count; ++k) {
+        const uint8_t bit = uint8_t(1u << k);
+        if (!(slab.pendingFreeMask & bit)) continue;
+        hashRemove(slab.pa[k]);
+        slab.pendingFreeMask &= uint8_t(~bit);
+        if (pendingPages) --pendingPages;
+      }
+      if (!slab.usedMask && !slab.pendingFreeMask) {
+        backing.freeSlab(slab.handle);
+        slab = DemandSlab{};
+        if (activeSlabs) --activeSlabs;
+      }
+    }
+  }
+  void freeUnused(uint64_t pa)
+  {
+    uint16_t id = 0;
+    if (!hashFind(pa, id)) return;
+    DemandSlab &slab = slabs[id >> 2];
+    const uint8_t bit = uint8_t(1u << (id & 3u));
+    if (!slab.handle || !(slab.usedMask & bit)) return;
+    hashRemove(pa);
+    slab.usedMask &= uint8_t(~bit);
+    if (activePages) --activePages;
+    if (!slab.usedMask && !slab.pendingFreeMask) {
+      backing.freeSlab(slab.handle);
+      slab = DemandSlab{};
+      if (activeSlabs) --activeSlabs;
+    }
+  }
+  void freeAll()
+  {
+    for (unsigned s = 0; s < kMaxSlabs; ++s) {
+      if (slabs[s].handle) {
+        backing.freeSlab(slabs[s].handle);
+        slabs[s] = DemandSlab{};
+      }
+    }
+    resetHash();
+    activeSlabs = activePages = pendingPages = 0;
+  }
+  template <class Fn>
+  bool forEachSlabPage(Fn &&fn) const
+  {
+    for (unsigned s = 0; s < kMaxSlabs; ++s) {
+      const DemandSlab &slab = slabs[s];
+      if (!slab.handle) continue;
+      for (unsigned k = 0; k < slab.count; ++k)
+        if (!fn(slab.pa[k])) return false;
+    }
+    return true;
+  }
+  static bool allocThunk(void *ctx, uint64_t &outPa, uint64_t *&outCpu)
+  {
+    return static_cast<DemandPagePool *>(ctx)->alloc(outPa, outCpu);
+  }
+  static uint64_t *cpuForPaThunk(void *ctx, uint64_t pa)
+  {
+    return static_cast<const DemandPagePool *>(ctx)->cpuForPa(pa);
+  }
+  static void deferFreeThunk(void *ctx, uint64_t pa) { static_cast<DemandPagePool *>(ctx)->deferFree(pa); }
+  static void commitFreeThunk(void *ctx) { static_cast<DemandPagePool *>(ctx)->commitFree(); }
+  static void freeUnusedThunk(void *ctx, uint64_t pa) { static_cast<DemandPagePool *>(ctx)->freeUnused(pa); }
+  PageOps pageOps()
+  {
+    return PageOps{this, &allocThunk, &cpuForPaThunk, &deferFreeThunk, &commitFreeThunk, &freeUnusedThunk};
+  }
+};
 struct Tables {
   uint64_t *cpu = nullptr;   // pageCount x 512 descriptors, ordered with dsb before coherent SMMU walks
-  uint64_t pa = 0;           // of page 0; 4 KiB aligned, all table pages contiguous
+  uint64_t pa = 0;           // of page 0; 4 KiB aligned, all static table pages contiguous
   unsigned pageCount = kTablePages;
   unsigned usedPages = 0;
+  unsigned dynamicPages = 0;
+  bool lastAllocOom = false; // set when allocTable() failed due to demand-pool exhaustion
+  PageOps ops = {};
 };
+inline bool isStaticTablePa(const Tables &t, uint64_t pa)
+{
+  return t.cpu && !(pa & 0xfffu) && pa >= t.pa && ((pa - t.pa) >> 12) < t.pageCount;
+}
 inline uint64_t *tablePtr(const Tables &t, uint64_t pa)
 {
-  if (!t.cpu || (pa & 0xfff) || pa < t.pa) return nullptr;
-  const uint64_t off = pa - t.pa;
-  const uint64_t idx = off >> 12;
-  if (idx >= t.pageCount) return nullptr;
-  return t.cpu + idx * 512;
+  if (!t.cpu || (pa & 0xfffu)) return nullptr;
+  if (pa >= t.pa) {
+    const uint64_t idx = (pa - t.pa) >> 12;
+    if (idx < t.pageCount) return t.cpu + idx * 512;
+  }
+  if (t.ops.cpuForPa) return t.ops.cpuForPa(t.ops.ctx, pa);
+  return nullptr;
 }
-inline bool allocTable(Tables &t, uint64_t &outPa, uint64_t *&outCpu)
+inline bool allocTable(Tables &t, uint64_t &outPa, uint64_t *&outCpu, bool *outDynamic = nullptr)
 {
-  if (!t.cpu || t.usedPages >= t.pageCount) return false;
-  const unsigned idx = t.usedPages++;
-  outPa = t.pa + uint64_t(idx) * 4096ull;
-  outCpu = t.cpu + idx * 512;
-  for (unsigned i = 0; i < 512; ++i) outCpu[i] = 0;
-  return true;
+  if (outDynamic) *outDynamic = false;
+  if (!t.cpu) return false;
+  if (t.usedPages < t.pageCount) {
+    const unsigned idx = t.usedPages++;
+    outPa = t.pa + uint64_t(idx) * 4096ull;
+    outCpu = t.cpu + idx * 512;
+    for (unsigned i = 0; i < 512; ++i) outCpu[i] = 0;
+    return true;
+  }
+  if (t.ops.alloc) {
+    uint64_t pa = 0;
+    uint64_t *cpu = nullptr;
+    if (!t.ops.alloc(t.ops.ctx, pa, cpu)) {
+      t.lastAllocOom = true;
+      return false;
+    }
+    if (!cpu || (pa & 0xfffu) || !managedPage(pa)) {
+      if (t.ops.freeUnused) t.ops.freeUnused(t.ops.ctx, pa);
+      return false;
+    }
+    for (unsigned i = 0; i < 512; ++i) cpu[i] = 0;
+    ++t.dynamicPages;
+    if (outDynamic) *outDynamic = true;
+    outPa = pa;
+    outCpu = cpu;
+    return true;
+  }
+  return false;
 }
 inline bool reset(Tables &t)
 {
-  if (!t.cpu || (t.pa & 0xfff) || !t.pageCount) return false;
+  if (!t.cpu || (t.pa & 0xfff) || !t.pageCount || t.dynamicPages) return false;
   for (unsigned i = 0; i < t.pageCount * 512; ++i) t.cpu[i] = 0;
   t.usedPages = 1;
+  t.dynamicPages = 0;
+  t.lastAllocOom = false;
   return true;
 }
 inline bool map(Tables &t, uint32_t iova, uint64_t pa)
@@ -217,10 +497,11 @@ inline bool map(Tables &t, uint32_t iova, uint64_t pa)
   uint64_t *l1 = t.cpu;
   const unsigned i1 = iova >> 30;
   uint64_t *l2 = nullptr;
+  uint64_t newL2Pa = 0;
+  bool l2Fresh = false, l2Dyn = false;
   if ((l1[i1] & 3) != kDescTable) {
-    uint64_t l2Pa = 0;
-    if (!allocTable(t, l2Pa, l2)) return false;
-    l1[i1] = tableDesc(l2Pa);
+    if (!allocTable(t, newL2Pa, l2, &l2Dyn)) return false;
+    l2Fresh = true;
   } else {
     l2 = tablePtr(t, l1[i1] & kOutMask);
     if (!l2) return false;
@@ -229,13 +510,25 @@ inline bool map(Tables &t, uint32_t iova, uint64_t pa)
   uint64_t *l3 = nullptr;
   if ((l2[i2] & 3) != kDescTable) {
     uint64_t l3Pa = 0;
-    if (!allocTable(t, l3Pa, l3)) return false;
-    l2[i2] = tableDesc(l3Pa);
+    if (!allocTable(t, l3Pa, l3)) {
+      if (l2Fresh) {
+        if (l2Dyn) {
+          if (t.dynamicPages) --t.dynamicPages;
+          if (t.ops.freeUnused) t.ops.freeUnused(t.ops.ctx, newL2Pa);
+        } else if (t.usedPages > 1) {
+          --t.usedPages;
+        }
+      }
+      return false;
+    }
+    // Order child-table zeroing before coherent ISH SMMU table walks observe the parent descriptor.
+    __atomic_store_n(&l2[i2], tableDesc(l3Pa), __ATOMIC_RELEASE);
   } else {
     l3 = tablePtr(t, l2[i2] & kOutMask);
     if (!l3) return false;
   }
-  l3[(iova >> 12) & 511u] = pageDesc(pa);
+  if (l2Fresh) __atomic_store_n(&l1[i1], tableDesc(newL2Pa), __ATOMIC_RELEASE);
+  __atomic_store_n(&l3[(iova >> 12) & 511u], pageDesc(pa), __ATOMIC_RELAXED);
   return true;
 }
 inline void unmap(Tables &t, uint32_t iova, unsigned count)
@@ -269,10 +562,94 @@ inline void unmap(Tables &t, uint32_t iova, unsigned count)
     uint64_t nextL2 = (cur + kL2Span) & ~(kL2Span - 1u);
     if (nextL2 > end) nextL2 = end;
     while (cur < nextL2) {
-      l3[(cur >> 12) & 511u] = 0;
+      __atomic_store_n(&l3[(cur >> 12) & 511u], 0ull, __ATOMIC_RELAXED);
       cur += 4096ull;
     }
   }
+}
+// Detach any empty dynamically-allocated L3 tables overlapping [iova, iova + bytes).
+// Safe for concurrent multi-session leases: never frees L2 tables while sessions run, never touches
+// static UC tables, and only detaches an L3 page once all 512 leaf PTEs are zero.
+// Caller MUST run barrier + tlbSync (when bank is active) before commitDeferredFrees().
+inline unsigned detachEmptyL3InRange(Tables &t, uint32_t iova, uint32_t bytes)
+{
+  if (!t.cpu || !t.ops.deferFree || !t.dynamicPages || !bytes) return 0;
+  uint64_t cur = uint64_t(iova) & ~(kL2Span - 1u);
+  uint64_t end = uint64_t(iova) + uint64_t(bytes);
+  if (end > (1ull << 32)) end = 1ull << 32;
+  unsigned detached = 0;
+  while (cur < end) {
+    const uint64_t d1 = t.cpu[cur >> 30];
+    if ((d1 & 3) != kDescTable) {
+      cur = (cur + kL1Span) & ~(kL1Span - 1u);
+      continue;
+    }
+    uint64_t *l2 = tablePtr(t, d1 & kOutMask);
+    if (!l2) {
+      cur = (cur + kL1Span) & ~(kL1Span - 1u);
+      continue;
+    }
+    const unsigned i2 = (cur >> 21) & 511u;
+    const uint64_t d2 = l2[i2];
+    if ((d2 & 3) == kDescTable) {
+      const uint64_t l3Pa = d2 & kOutMask;
+      if (!isStaticTablePa(t, l3Pa)) {
+        uint64_t *l3 = tablePtr(t, l3Pa);
+        if (l3) {
+          bool empty = true;
+          for (unsigned p = 0; p < 512; ++p) {
+            if (l3[p]) {
+              empty = false;
+              break;
+            }
+          }
+          if (empty) {
+            __atomic_store_n(&l2[i2], 0ull, __ATOMIC_RELAXED);
+            if (t.dynamicPages) --t.dynamicPages;
+            t.ops.deferFree(t.ops.ctx, l3Pa);
+            ++detached;
+          }
+        }
+      }
+    }
+    cur += kL2Span;
+  }
+  return detached;
+}
+// Detach all remaining dynamic L2/L3 tables on full VPU teardown (bank detached and powered off).
+inline unsigned detachSessionTables(Tables &t)
+{
+  if (!t.cpu || !t.ops.deferFree || !t.dynamicPages) return 0;
+  unsigned detached = 0;
+  for (unsigned i1 = 0; i1 < 4u; ++i1) {
+    const uint64_t d1 = t.cpu[i1];
+    if ((d1 & 3) != kDescTable) continue;
+    const uint64_t l2Pa = d1 & kOutMask;
+    uint64_t *l2 = tablePtr(t, l2Pa);
+    if (l2) {
+      for (unsigned i2 = 0; i2 < 512u; ++i2) {
+        const uint64_t d2 = l2[i2];
+        if ((d2 & 3) != kDescTable) continue;
+        const uint64_t l3Pa = d2 & kOutMask;
+        if (isStaticTablePa(t, l3Pa)) continue;
+        __atomic_store_n(&l2[i2], 0ull, __ATOMIC_RELAXED);
+        if (t.dynamicPages) --t.dynamicPages;
+        t.ops.deferFree(t.ops.ctx, l3Pa);
+        ++detached;
+      }
+    }
+    if (!isStaticTablePa(t, l2Pa)) {
+      __atomic_store_n(&t.cpu[i1], 0ull, __ATOMIC_RELAXED);
+      if (t.dynamicPages) --t.dynamicPages;
+      t.ops.deferFree(t.ops.ctx, l2Pa);
+      ++detached;
+    }
+  }
+  return detached;
+}
+inline void commitDeferredFrees(Tables &t)
+{
+  if (t.ops.commitFree) t.ops.commitFree(t.ops.ctx);
 }
 // pages: the UC region's kUcPages physical 4 KiB pages; scratch: a zeroed 4 KiB page for the rest of the window. False when a page
 // is not a 4 KiB-aligned page of XNU's RAM.
@@ -289,8 +666,9 @@ inline bool build(Tables &t, const uint64_t *pages, unsigned count, uint64_t scr
 inline uint64_t walk(const Tables &t, uint32_t iova)
 {
   auto at = [&](uint64_t pa) -> uint64_t {
-    if (pa < t.pa || pa >= t.pa + t.pageCount * 4096) return 0;
-    return t.cpu[(pa - t.pa) / 8];
+    const uint64_t *base = tablePtr(t, pa & ~0xfffull);
+    if (!base) return 0;
+    return base[(pa & 0xfffull) >> 3];
   };
   uint64_t d = at(t.pa + 8 * (iova >> 30));
   if ((d & 3) != kDescTable) return 0;
