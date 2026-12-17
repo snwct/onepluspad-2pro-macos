@@ -45,6 +45,10 @@ NmbDevice *nmb_device_open(const char *loader, const char *cache);
  * thread-safe, return promptly and remain callable for the process lifetime.
  * A null callback preserves the ordinary device-open scheduling. */
 NmbDevice *nmb_device_open_with_worker_start(const char *loader, const char *cache, void (*worker_start)(void));
+/* Like nmb_device_open_with_worker_start, plus whether the frontend already
+ * serializes encoding on a dedicated encode thread (disabling the redundant
+ * metal2vulkan lowering worker by default unless NATIVE_METAL_FLOW overrides). */
+NmbDevice *nmb_device_open_with_options(const char *loader, const char *cache, void (*worker_start)(void), bool external_encode_thread);
 void nmb_device_release(NmbDevice *);
 size_t nmb_device_name(const NmbDevice *, char *out, size_t size);
 uint64_t nmb_device_max_buffer_length(const NmbDevice *);

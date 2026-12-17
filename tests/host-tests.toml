@@ -1424,6 +1424,18 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_heap_allocated_size.py "$OUT"
 '''
 
 [[test]]
+name = "metal-flow-policy"
+paths = [
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs",
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "tests/metal/test_flow_policy",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_flow_policy.py "$OUT"
+'''
+
+[[test]]
 name = "turnip-builtin-shader-pack"
 paths = [
   "tools/build-support/turnip.py",

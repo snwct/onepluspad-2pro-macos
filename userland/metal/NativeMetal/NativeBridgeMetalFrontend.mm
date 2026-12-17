@@ -7617,7 +7617,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   }
  }
  const char *cachePath=cache ? cache : "";
- gDevice=isRenderServer()?nmb_device_open_with_worker_start(loader,cachePath,renderWorkerStart):nmb_device_open(loader,cachePath);
+ gDevice=nmb_device_open_with_options(loader,cachePath,isRenderServer()?renderWorkerStart:nullptr,encodeThreadOn());
  if(loader)gLoaderPath=loader;
  if(diagOn() && loader) {
   if(gpuTraceOn())if(void *library=dlopen(loader,RTLD_NOW|RTLD_NOLOAD))
