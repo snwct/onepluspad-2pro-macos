@@ -37,6 +37,7 @@ struct Layout {
   unsigned used = 0;
   uint32_t bytes = 0;
   bool general = false;
+  bool zeroCopyRaw = false;
   caps::CodecId codec = caps::CodecId::Avc;
   unsigned dpbCount = kMaxN;
   unsigned rawCount = kMaxN;
@@ -86,19 +87,37 @@ struct Layout {
     bytes = uint32_t(end);
     return true;
   }
+  bool addExternal(uint32_t type, unsigned index, uint32_t size, uint32_t port)
+  {
+    if (!size || used >= kSlots)
+      return false;
+    Buffer &b = buf[used++];
+    b = Buffer{};
+    b.base = iovaBase;
+    b.type = type;
+    b.index = index;
+    b.off = 0;
+    b.capacity = 0;
+    b.size = size;
+    b.port = port;
+    return true;
+  }
   bool init()
   {
     general = false;
+    zeroCopyRaw = false;
     codec = caps::CodecId::Avc;
     dpbCount = rawCount = kMaxN;
     geo = CodecGeometry{};
     initGeo = CodecGeometry{};
     return populate();
   }
-  bool initCodec(caps::CodecId id, uint32_t codedWidth, uint32_t codedHeight, uint32_t depth, uint32_t minDpb = 0)
+  bool initCodec(caps::CodecId id, uint32_t codedWidth, uint32_t codedHeight, uint32_t depth,
+                 uint32_t minDpb = 0, bool externalRaw = false)
   {
     used = bytes = 0;
     general = false;
+    zeroCopyRaw = false;
     codec = id;
     if (!geo.configure(id, codedWidth, codedHeight, depth) ||
         !initGeo.configure(id, kDefaultWidth, kDefaultHeight, depth)) {
@@ -107,6 +126,7 @@ struct Layout {
       return false;
     }
     general = true;
+    zeroCopyRaw = externalRaw;
 
     // Determine target DPB/RAW capacities matching Linux iris_vpu_buffer.c:
     // - AV1: fixed 11 DPB (iris_vpu_dpb_count:2585-2586), 4 linear RAW (output_min_count:2379-2382)
@@ -137,6 +157,12 @@ struct Layout {
     }
 
     for (unsigned d = wantDpb; d >= floorDpb; --d) {
+      if (zeroCopyRaw) {
+        dpbCount = d;
+        rawCount = wantRaw;
+        if (populate()) return true;
+        continue;
+      }
       for (unsigned r = wantRaw; r >= floorRaw; --r) {
         dpbCount = d;
         rawCount = r;
@@ -145,6 +171,7 @@ struct Layout {
     }
     used = bytes = 0;
     general = false;
+    zeroCopyRaw = false;
     geo = CodecGeometry{};
     initGeo = CodecGeometry{};
     return false;
@@ -165,13 +192,16 @@ struct Layout {
         if (!add(scratchType[i], set, sz, 1)) return false;
       }
     }
+    auto addRaw = [&](unsigned idx) {
+      return zeroCopyRaw ? addExternal(Raw, idx, rawBytes(), 2) : add(Raw, idx, rawBytes(), 2);
+    };
     const unsigned pairs = dpbCount < rawCount ? dpbCount : rawCount;
     for (unsigned i = 0; i < pairs; ++i)
-      if (!add(Dpb, i, dpbBytes(), 2) || !add(Raw, i, rawBytes(), 2)) return false;
+      if (!add(Dpb, i, dpbBytes(), 2) || !addRaw(i)) return false;
     for (unsigned i = pairs; i < dpbCount; ++i)
       if (!add(Dpb, i, dpbBytes(), 2)) return false;
     for (unsigned i = pairs; i < rawCount; ++i)
-      if (!add(Raw, i, rawBytes(), 2)) return false;
+      if (!addRaw(i)) return false;
     return arenaBytes() != 0;
   }
   Buffer *find(uint32_t type, uint32_t index)

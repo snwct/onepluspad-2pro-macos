@@ -181,6 +181,7 @@ inline bool populateEncLayout(Layout &layout, const EncGeometry &g)
   layout.used = 0;
   layout.bytes = 0;
   layout.general = true;
+  layout.zeroCopyRaw = false;
   layout.codec = caps::CodecId::Avc;
   layout.dpbCount = 0;
   layout.rawCount = 0;

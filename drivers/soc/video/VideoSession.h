@@ -218,7 +218,8 @@ public:
     for (unsigned i = 0; i < layout.used; ++i) {
       auto &b = layout.buf[i];
       const uint32_t size = b.type == Raw ? g.raw : b.type == Dpb ? g.dpb : b.size;
-      if (size > b.capacity) return false;
+      const uint32_t cap = (b.type == Raw && layout.zeroCopyRaw) ? layout.rawBytes() : b.capacity;
+      if (size > cap) return false;
     }
     layout.geo = g;
     for (unsigned i = 0; i < layout.used; ++i) {
@@ -1045,7 +1046,7 @@ public:
       return r.error;
     const unsigned dpbCnt = dpbQueueCount();
     const unsigned rawCnt = rawQueueCount();
-    const unsigned initRawCnt = (streaming && initialRawCount < rawCnt) ? initialRawCount : rawCnt;
+    const unsigned initRawCnt = layout.zeroCopyRaw ? 0u : ((streaming && initialRawCount < rawCnt) ? initialRawCount : rawCnt);
     for (unsigned i = 0; i < dpbCnt; ++i)
       if (buffer(*layout.find(Dpb, i)))
         return r.error;
@@ -1090,7 +1091,7 @@ public:
         auto &b=*layout.find(Raw,i);
         if(!b.queued&&!ledger.rawHeld[i]){
           b.extIova=0;b.extSlot=-1;b.size=layout.rawBytes();
-          if(initialRawCount && buffer(b))return r.error;
+          if(initialRawCount && !layout.zeroCopyRaw && buffer(b))return r.error;
         }
       }
       o.hw.note("V6 resume session %08x BITSTREAM RAW cause DRAIN",sessionId);

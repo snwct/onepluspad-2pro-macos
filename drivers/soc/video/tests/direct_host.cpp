@@ -448,11 +448,27 @@ static void smmuAndLifecycleTests()
   CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kOk && sPin.released);
 }
 
+static void iovaSpaceCanFitTests()
+{
+  // IovaSpace::canFit matches take/give granule availability without mutating state.
+  IovaSpace<0x40000000u, 0x40800000u> sp; // 4 granules (8 MiB)
+  CHECK(sp.canFit(8u << 20) && !sp.canFit(10u << 20) && !sp.canFit(0));
+  const uint32_t g0 = sp.take(4u << 20);
+  CHECK(g0 == 0x40000000u && sp.canFit(4u << 20) && !sp.canFit(6u << 20));
+  const uint32_t g1 = sp.take(2u << 20);
+  CHECK(g1 == 0x40400000u && sp.canFit(2u << 20) && !sp.canFit(4u << 20));
+  sp.give(g0, 4u << 20);
+  CHECK(sp.canFit(4u << 20) && !sp.canFit(6u << 20));
+  sp.give(g1, 2u << 20);
+  CHECK(sp.canFit(8u << 20));
+}
+
 int main()
 {
   attributeTests();
   planTests();
   smmuAndLifecycleTests();
+  iovaSpaceCanFitTests();
   if (failures) {
     std::printf("Sm8750Video direct zero-copy host tests: %d failed\n", failures);
     return 1;

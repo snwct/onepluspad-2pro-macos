@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <CommonCrypto/CommonDigest.h>
 #include "VideoSession.h"
+#include "VideoZeroCopy.h"
 #include "VideoArena.h"
 #include "vt/Sm8750VideoVTContract.h"
 using namespace sm8750video;
@@ -945,6 +946,233 @@ static void directZeroWarmupTests() {
   CHECK(tx.pump() == 0 && tx.ledger.inputsEmpty());
   CHECK(tx.shutdown() == 0);
 }
+static void zeroCopyUnbackedRawSafetyTests()
+{
+  // When layout.zeroCopyRaw is true, RAW slots have capacity=0 (no linear arena backing):
+  // - transaction() queues 0 arena RAW buffers even if initialRawCount is non-zero;
+  // - requeueRaw(idx, 0, -1) fails closed with kErrHfi instead of pointing VPU at arena offset 0;
+  // - requeueRaw(idx, extIova, extSlot) succeeds with an L1[1] IOVA (direct IOSurface or lazy fallback);
+  // - requeueRawWithFallback & releaseOutputWithFallback guard drain/cleanup/error and roll back on failure.
+  Peer p;
+  p.hevc = true;
+  p.depth = 10;
+  p.hevcPicture = 1;
+  p.firmwareMinimum = 6;
+  p.expectedReleases = 5;
+  p.allowExtRaw = true;
+  p.expectedToken = 100;
+  p.expectedInput.assign(kAccessUnit, kAccessUnit + sizeof kAccessUnit);
+  CHECK(p.hg.configure(caps::CodecId::Hevc, 320, 256, 10));
+  Layout layout;
+  CHECK(layout.initCodec(caps::CodecId::Hevc, 320, 256, 10, 6, true));
+  CHECK(layout.zeroCopyRaw && layout.rawCount == 4u);
+  CHECK(layout.find(Raw, 0)->capacity == 0 && layout.find(Raw, 0)->size == layout.rawBytes());
+  p.expectedInputCap = layout.inputBytes();
+  layout.cpu = p.arena.data();
+  SelfTest<Peer> tx(p, layout);
+  tx.streaming = true;
+  tx.checkGolden = false;
+  tx.initialRawCount = 4; // must still queue 0 linear RAW buffers when zeroCopyRaw is true
+  tx.expectedDepth = 10;
+  tx.expectedProfile = 2;
+  tx.expectedLevel = 4;
+  tx.expectedTier = 0;
+  tx.activeWidth = 320;
+  tx.activeHeight = 256;
+  tx.psc.depth = 0x000a000au;
+  tx.psc.resolution = (320u << 16) | 256u;
+  tx.psc.profile = 2;
+  tx.psc.level = 4;
+  tx.psc.tier = 0;
+  tx.initialPsc = tx.psc;
+  tx.sessionId = 0x5635d002;
+  CHECK(tx.prepareInput() == 0);
+  CHECK(tx.nativeInput(tx.sessionId, kAccessUnit, sizeof kAccessUnit, 100));
+  CHECK(tx.transaction() == 0);
+  CHECK(p.raws.empty());
+  CHECK(tx.findFreeRaw() == 0);
+
+  // External L1[1] bind (caller IOSurface or lazy fallback RAW) succeeds and completes cleanly.
+  const uint32_t zcIova = vsmmu::kZeroCopyBase;
+  Buffer *b0 = layout.find(Raw, 0);
+  CHECK(tx.requeueRaw(0, zcIova, 0) == 0 && b0->queued && b0->iova() == zcIova && b0->extSlot == 0);
+  std::vector<uint32_t> fbd = {Raw, 0, zcIova, 0, 0, b0->size, 0, layout.rawBytes(), 100, 0, 0, 0, 0, 0, 0, 0};
+  p.reply({Peer::packet(0x01000009, 0, 2, 5, fbd), Peer::packet(0x03000162, 0, 2, 1, {1})}, tx.sessionId);
+  SelfTest<Peer>::OutputFrame out;
+  CHECK(tx.pump() == 0 && tx.popOutput(out) && out.token == 100 && out.zeroCopySlot == 0);
+  CHECK(tx.releaseOutput(out.index, out.token, 0, -1, false) == 0 && !b0->queued);
+
+  // Queueing an unbacked RAW buffer without an external L1[1] IOVA MUST fail closed (kErrHfi).
+  CHECK(tx.requeueRaw(0, 0, -1) == kErrHfi && !b0->queued);
+  tx.r.error = 0;
+
+  // Verify zerocopy::requeueRawWithFallback & releaseOutputWithFallback prevent extSlots inFlight leaks
+  // and spurious fallback allocation across drain (drainAck && last), cleanup, error, and failed calls.
+  const uint32_t bindBytes = (layout.rawBytes() + 4095u) & ~4095u;
+  zerocopy::Slots extSlots;
+  CHECK(extSlots.configure(bindBytes));
+  uint32_t fbIova = 0;
+  int fbSlot = -1;
+  unsigned fbAllocCalls = 0, nextFbTag = 0, releaseCalls = 0;
+  auto bindDummy = [&](const void *tag, uint32_t *outIova) -> int {
+    zerocopy::Reserve r = extSlots.planBind(tag, bindBytes);
+    CHECK(r.status == zerocopy::ReserveStatus::Free && r.slot >= 0);
+    extSlots.commit(unsigned(r.slot), tag, 0, bindBytes, bindBytes / 4096u,
+                    const_cast<void *>(tag));
+    if (outIova) *outIova = extSlots.entries[r.slot].iova;
+    return r.slot;
+  };
+  auto ensureFb = [&](uint32_t *outIova, int *outSlot) -> int {
+    ++fbAllocCalls;
+    ++nextFbTag;
+    const void *tag = reinterpret_cast<const void *>(0xfeed0000ull + nextFbTag);
+    int s = bindDummy(tag, outIova);
+    *outSlot = s;
+    fbIova = *outIova;
+    fbSlot = s;
+    return 0;
+  };
+  auto releaseInFlight = [&](int slot) {
+    ++releaseCalls;
+    CHECK(slot >= 0 && extSlots.releaseInFlight(unsigned(slot)));
+  };
+
+  // 1. Drain complete (drainAck && last): requeueRawWithFallback must NOT allocate fallback, and must
+  //    release any caller-bound direct zero-copy inFlight slot since requeueRaw skips buffer().
+  tx.r.drainAck = tx.r.last = true;
+  fbAllocCalls = releaseCalls = 0;
+  CHECK(zerocopy::requeueRawWithFallback(tx, layout, Raw, 0, 0, -1, fbIova, fbSlot, ensureFb, releaseInFlight) == 0);
+  CHECK(fbAllocCalls == 0 && !extSlots.anyInFlight() && !b0->queued && fbSlot == -1);
+  uint32_t dirIova = 0;
+  const int dirSlot = bindDummy(reinterpret_cast<const void *>(0x1001), &dirIova);
+  CHECK(extSlots.anyInFlight());
+  CHECK(zerocopy::requeueRawWithFallback(tx, layout, Raw, 0, dirIova, dirSlot, fbIova, fbSlot, ensureFb, releaseInFlight) == 0);
+  CHECK(fbAllocCalls == 0 && releaseCalls == 1 && !extSlots.anyInFlight() && !b0->queued && b0->extSlot == -1);
+
+  // 2. Drain complete (drainAck && last): releaseOutputWithFallback with requeue=true must NOT allocate fallback
+  //    and must release oldSlot (and distinct nextSlot) exactly once, never double-releasing oldSlot == nextSlot.
+  tx.r.drainAck = tx.r.last = false;
+  uint32_t liveIova = 0;
+  const int liveSlot = bindDummy(reinterpret_cast<const void *>(0x1002), &liveIova);
+  CHECK(tx.requeueRaw(0, liveIova, liveSlot) == 0 && b0->queued);
+  CHECK(tx.ledger.accept(200) && tx.ledger.submit(200, 0) && tx.ledger.picture(200, 0) && tx.ledger.ebd(0));
+  b0->queued = false;
+  tx.r.drainAck = tx.r.last = true;
+  fbAllocCalls = releaseCalls = 0;
+  CHECK(zerocopy::releaseOutputWithFallback(tx, layout, Raw, 0, 200, liveSlot, false, liveIova, liveSlot, true,
+                                            fbIova, fbSlot, ensureFb, releaseInFlight) == 0);
+  CHECK(fbAllocCalls == 0 && releaseCalls == 1 && !extSlots.anyInFlight() && !b0->queued);
+
+  // Distinct oldSlot + nextSlot during drainAck && last: both released cleanly.
+  tx.r.drainAck = tx.r.last = false;
+  uint32_t sA = 0, sB = 0;
+  const int slotA = bindDummy(reinterpret_cast<const void *>(0x1003), &sA);
+  CHECK(tx.requeueRaw(0, sA, slotA) == 0 && b0->queued);
+  CHECK(tx.ledger.accept(201) && tx.ledger.submit(201, 0) && tx.ledger.picture(201, 0) && tx.ledger.ebd(0));
+  b0->queued = false;
+  const int slotB = bindDummy(reinterpret_cast<const void *>(0x1004), &sB);
+  tx.r.drainAck = tx.r.last = true;
+  fbAllocCalls = releaseCalls = 0;
+  CHECK(zerocopy::releaseOutputWithFallback(tx, layout, Raw, 0, 201, slotA, false, sB, slotB, true,
+                                            fbIova, fbSlot, ensureFb, releaseInFlight) == 0);
+  CHECK(fbAllocCalls == 0 && releaseCalls == 2 && !extSlots.anyInFlight() && !b0->queued);
+
+  // 3. Failed requeueRaw (already queued) & failed releaseOutput (invalid token): rolls back fallback + inFlight.
+  tx.r.drainAck = tx.r.last = false;
+  uint32_t busyIova = 0;
+  const int busySlot = bindDummy(reinterpret_cast<const void *>(0x1005), &busyIova);
+  CHECK(tx.requeueRaw(0, busyIova, busySlot) == 0 && b0->queued);
+  fbAllocCalls = releaseCalls = 0;
+  CHECK(zerocopy::requeueRawWithFallback(tx, layout, Raw, 0, 0, -1, fbIova, fbSlot, ensureFb, releaseInFlight) == kErrHfi);
+  CHECK(fbAllocCalls == 1 && releaseCalls == 1 && fbIova == 0 && fbSlot == -1);
+  CHECK(extSlots.releaseInFlight(unsigned(busySlot)));
+  b0->queued = false;
+  tx.r.error = 0;
+
+  // Failed releaseOutput (invalid token 9999) with fallback allocation: rolls back fallback + inFlight cleanly.
+  fbAllocCalls = releaseCalls = 0;
+  CHECK(zerocopy::releaseOutputWithFallback(tx, layout, Raw, 0, 9999, -1, false, 0, -1, true,
+                                            fbIova, fbSlot, ensureFb, releaseInFlight) == kErrHfi);
+  CHECK(fbAllocCalls == 1 && releaseCalls == 1 && fbIova == 0 && fbSlot == -1 && !extSlots.anyInFlight());
+  tx.r.error = 0;
+
+  // 4. cleanup == true and r.error != 0: zero fallback allocation, caller inFlight slot released cleanly.
+  tx.cleanup = true;
+  uint32_t clIova = 0;
+  const int clSlot = bindDummy(reinterpret_cast<const void *>(0x1006), &clIova);
+  fbAllocCalls = releaseCalls = 0;
+  CHECK(zerocopy::requeueRawWithFallback(tx, layout, Raw, 0, clIova, clSlot, fbIova, fbSlot, ensureFb, releaseInFlight) == 0);
+  CHECK(fbAllocCalls == 0 && releaseCalls == 1 && !extSlots.anyInFlight());
+  tx.cleanup = false;
+
+  tx.r.error = kErrHfi;
+  uint32_t errIova = 0;
+  const int errSlot = bindDummy(reinterpret_cast<const void *>(0x1007), &errIova);
+  fbAllocCalls = releaseCalls = 0;
+  CHECK(zerocopy::requeueRawWithFallback(tx, layout, Raw, 0, errIova, errSlot, fbIova, fbSlot, ensureFb, releaseInFlight) == 0);
+  CHECK(fbAllocCalls == 0 && releaseCalls == 1 && !extSlots.anyInFlight());
+  tx.r.error = 0;
+
+  // 5. Fallback reuse on releaseOutputWithFallback (wasFallback && oldSlot == fbSlot): zero re-allocation.
+  fbAllocCalls = releaseCalls = 0;
+  CHECK(zerocopy::requeueRawWithFallback(tx, layout, Raw, 0, 0, -1, fbIova, fbSlot, ensureFb, releaseInFlight) == 0);
+  CHECK(fbAllocCalls == 1 && b0->queued && b0->extSlot == fbSlot && fbSlot >= 0);
+  const int reusedSlot = fbSlot;
+  CHECK(tx.ledger.accept(202) && tx.ledger.submit(202, 0) && tx.ledger.picture(202, 0) && tx.ledger.ebd(0));
+  b0->queued = false;
+  CHECK(zerocopy::releaseOutputWithFallback(tx, layout, Raw, 0, 202, reusedSlot, true, 0, -1, true,
+                                            fbIova, fbSlot, ensureFb, releaseInFlight) == 0);
+  CHECK(fbAllocCalls == 1 && releaseCalls == 0 && b0->queued && b0->extSlot == reusedSlot);
+  CHECK(extSlots.releaseInFlight(unsigned(reusedSlot)));
+  b0->queued = false;
+
+  // 6. cleanup == true while b0->queued is already true: caller's newly bound extSlot must still be released.
+  b0->queued = true;
+  tx.cleanup = true;
+  uint32_t qIova = 0;
+  const int qSlot = bindDummy(reinterpret_cast<const void *>(0x1008), &qIova);
+  fbAllocCalls = releaseCalls = 0;
+  CHECK(zerocopy::requeueRawWithFallback(tx, layout, Raw, 0, qIova, qSlot, fbIova, fbSlot, ensureFb, releaseInFlight) == 0);
+  CHECK(fbAllocCalls == 0 && releaseCalls == 1 && !extSlots.anyInFlight() && b0->queued);
+  tx.cleanup = false;
+  b0->queued = false;
+
+  // 7. Saturated 1-slot window where ensureFallback evicts/reuses oldSlot's exact slot index (0)
+  //    and tx.releaseOutput() fails: freshly bound fallback slot 0 must be released (no inFlight leak).
+  {
+    zerocopy::Slots oneSlot;
+    CHECK(oneSlot.configure(bindBytes, vsmmu::kZeroCopyBase, bindBytes) && oneSlot.window.count == 1u);
+    const void *origTag = reinterpret_cast<const void *>(0x2001);
+    const void *fbTag = reinterpret_cast<const void *>(0x2002);
+    auto r0 = oneSlot.planBind(origTag, bindBytes);
+    CHECK(r0.status == zerocopy::ReserveStatus::Free && r0.slot == 0);
+    oneSlot.commit(0, origTag, 0, bindBytes, bindBytes / 4096u, const_cast<void *>(origTag));
+    uint32_t oneFbIova = 0;
+    int oneFbSlot = -1;
+    unsigned oneRelCalls = 0;
+    auto oneEnsureFb = [&](uint32_t *outIova, int *outSlot) -> int {
+      auto r = oneSlot.planBind(fbTag, bindBytes);
+      CHECK(r.status == zerocopy::ReserveStatus::Evict && r.slot == 0);
+      oneSlot.clearSlot(0);
+      oneSlot.commit(0, fbTag, 0, bindBytes, bindBytes / 4096u, const_cast<void *>(fbTag));
+      oneFbIova = oneSlot.entries[0].iova;
+      oneFbSlot = 0;
+      *outIova = oneFbIova;
+      *outSlot = 0;
+      return 0;
+    };
+    auto oneRelease = [&](int slot) {
+      ++oneRelCalls;
+      CHECK(slot == 0 && oneSlot.releaseInFlight(0));
+    };
+    CHECK(zerocopy::releaseOutputWithFallback(tx, layout, Raw, 0, 9998, 0, false, 0, -1, true,
+                                              oneFbIova, oneFbSlot, oneEnsureFb, oneRelease) == kErrHfi);
+    CHECK(oneRelCalls == 2 && !oneSlot.anyInFlight() && oneFbIova == 0 && oneFbSlot == -1);
+    tx.r.error = 0;
+  }
+
+  CHECK(tx.shutdown() == 0);
+}
 int main()
 {
   hevcProtocolTests();
@@ -952,6 +1180,7 @@ int main()
   zeroCopySessionRoutingTests();
   routingTests();
   directZeroWarmupTests();
+  zeroCopyUnbackedRawSafetyTests();
   generalGeometryTests();
   vp9AndAv1SessionTests();
   nativeTests();

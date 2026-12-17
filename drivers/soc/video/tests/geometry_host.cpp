@@ -75,19 +75,26 @@ static void verifyArena(const Layout &l) {
     CHECK(vsmmu::walk(t, kArenaBase + i * 4096) == (present ? pages[i] : 0));
     CHECK(vsmmu::walk(t, kArenaBase + i * 4096 + 4095) == (present ? pages[i] + 4095 : 0));
   }
-  CHECK(mapped && unmapped >= l.used * 4);
+  unsigned backed = 0, lastIdx = 0;
+  for (unsigned i = 0; i < l.used; ++i) {
+    if (l.buf[i].capacity) {
+      ++backed;
+      lastIdx = i;
+    }
+  }
+  CHECK(mapped && backed && unmapped >= backed * 4);
   CHECK(vsmmu::walk(t, kArenaBase - 1) == kXnuDramBase + 0x3000fff);
   CHECK(!vsmmu::walk(t, kArenaBase + l.arenaBytes()));
   CHECK(!vsmmu::walk(t, uint32_t(kIovaLimit)));
   CHECK(t.usedPages <= t.pageCount);
-  const unsigned last = (l.buf[l.used - 1].off + l.buf[l.used - 1].capacity - 1) / 4096;
+  const unsigned last = (l.buf[lastIdx].off + l.buf[lastIdx].capacity - 1) / 4096;
   clearArena(t, l, l.arenaBytes());
   CHECK(!vsmmu::walk(t, kArenaBase + last * 4096));
   CHECK(vsmmu::walk(t, kIovaBase) == uc[0]);
   CHECK(buildArena(t, l, pages.data()));
   CHECK(vsmmu::walk(t, kArenaBase + last * 4096) == pages[last]);
   Layout shortened = l;
-  shortened.used -= 2;
+  shortened.used = lastIdx;
   CHECK(buildArena(t, shortened, pages.data()));
   CHECK(!vsmmu::walk(t, kArenaBase + last * 4096));
 }
@@ -264,6 +271,39 @@ static void multiCodecDynamicTests() {
       if (want1) { CHECK(b1 && b1->capacity == want1 && l.scratchSize(i, l.dpbCount, 1) == want1); }
       else CHECK(!b1);
     }
+  }
+  // Zero-copy RAW layout skips linear arena RAW backing while keeping external RAW descriptor slots.
+  {
+    Layout l4kCopy, l4kZc, l8kCopy, l8kZc;
+    CHECK(l4kCopy.initCodec(caps::CodecId::Hevc, 3840, 2160, 10, 6, false));
+    CHECK(l4kZc.initCodec(caps::CodecId::Hevc, 3840, 2160, 10, 6, true));
+    CHECK(l4kZc.zeroCopyRaw && !l4kCopy.zeroCopyRaw);
+    CHECK(l4kZc.dpbCount == l4kCopy.dpbCount && l4kZc.rawCount == 4u);
+    CHECK(l4kCopy.arenaBytes() > l4kZc.arenaBytes());
+    const uint32_t rawSlotSpan = ((l4kZc.rawBytes() + 16383u) & ~16383u) + 16384u;
+    CHECK(l4kCopy.bytes - l4kZc.bytes == 4u * rawSlotSpan); // 100,335,616 B = 95.69 MiB for 4K10 P010
+    const uint32_t saved4k = l4kCopy.arenaBytes() - l4kZc.arenaBytes();
+    CHECK(saved4k >= 94u * 1024u * 1024u); // 2 MiB-rounded arena reduction (94-96 MiB)
+    for (unsigned i = 0; i < l4kZc.rawCount; ++i) {
+      const Buffer *rb = l4kZc.find(Raw, i);
+      CHECK(rb && rb->capacity == 0 && rb->off == 0 && rb->size == l4kZc.rawBytes() && rb->port == 2u);
+    }
+    // Unbacked RAW slots must never mark page 0 or any guard page as mapped in the arena.
+    verifyArena(l4kZc);
+
+    CHECK(l8kCopy.initCodec(caps::CodecId::Hevc, 7680, 4320, 10, 7, false));
+    CHECK(l8kZc.initCodec(caps::CodecId::Hevc, 7680, 4320, 10, 7, true));
+    CHECK(l8kZc.zeroCopyRaw && l8kZc.rawCount == 4u && l8kZc.dpbCount >= l8kCopy.dpbCount);
+    // With same DPB count, 8K10 saves ~380 MiB (4 x 99.53 MB linear P010 RAW buffers).
+    Layout l8kCopy4, l8kZc4;
+    CHECK(l8kCopy4.initCodec(caps::CodecId::Hevc, 7680, 4320, 10, 4, false));
+    CHECK(l8kZc4.initCodec(caps::CodecId::Hevc, 7680, 4320, 10, 4, true));
+    CHECK(l8kCopy4.dpbCount == l8kZc4.dpbCount);
+    CHECK(l8kCopy4.arenaBytes() - l8kZc4.arenaBytes() >= 378u * 1024u * 1024u);
+    // DCI 8K10 with higher DPB count fits inside kArenaBytes when zeroCopyRaw skips 4 x ~107 MiB RAW.
+    Layout dci8kZc;
+    CHECK(dci8kZc.initCodec(caps::CodecId::Hevc, 8192, 4352, 10, 10, true));
+    CHECK(dci8kZc.dpbCount >= 10u && dci8kZc.arenaBytes() <= kArenaBytes);
   }
 }
 int main() {

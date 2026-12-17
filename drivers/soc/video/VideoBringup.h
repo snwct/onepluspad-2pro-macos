@@ -72,6 +72,16 @@ struct IovaSpace {
   static constexpr unsigned kCount = (End - Base) / kGranule;
   static_assert(Base % kGranule == 0 && End % kGranule == 0, "whole granules");
   bool used[kCount] = {};
+  bool canFit(uint32_t bytes) const
+  {
+    const unsigned need = unsigned((uint64_t(bytes) + kGranule - 1) / kGranule);
+    if (!need || need > kCount) return false;
+    for (unsigned at = 0, run = 0; at < kCount; ++at) {
+      run = used[at] ? 0 : run + 1;
+      if (run >= need) return true;
+    }
+    return false;
+  }
   uint32_t take(uint32_t bytes)
   {
     const unsigned need = unsigned((uint64_t(bytes) + kGranule - 1) / kGranule);

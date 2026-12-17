@@ -239,5 +239,104 @@ struct DirectPlan {
   bool ok() const { return !refused; }
 };
 
+// Requeue a RAW output slot with lazy fallback-RAW binding and strict inFlight rollback on
+// drain/cleanup/error or failed/un-queued requeue, so no L1[1] slot stays leaked inFlight.
+template <class Tx, class Layout, class EnsureFn, class ReleaseFn>
+inline int requeueRawWithFallback(Tx &tx, Layout &layout, uint32_t rawType, uint32_t index,
+                                  uint32_t extIova, int extSlot, uint32_t &fbIova, int &fbSlot,
+                                  EnsureFn ensureFallback, ReleaseFn releaseInFlight)
+{
+  const bool canQueue = tx.streaming && !tx.cleanup && !tx.r.error && !(tx.r.drainAck && tx.r.last);
+  bool usedFallback = false;
+  if (!extIova && layout.zeroCopyRaw) {
+    if (canQueue) {
+      const int fbRc = ensureFallback(&extIova, &extSlot);
+      if (fbRc) return fbRc;
+      usedFallback = true;
+    } else {
+      fbIova = 0;
+      fbSlot = -1;
+    }
+  } else if (extIova) {
+    fbIova = 0;
+    fbSlot = -1;
+  }
+  const int rc = tx.requeueRaw(index, canQueue ? extIova : 0u, canQueue ? extSlot : -1);
+  auto *b = layout.find(rawType, index);
+  if (!canQueue || rc != 0 || !b || !b->queued) {
+    if (usedFallback || (extSlot >= 0 && extSlot == fbSlot)) {
+      fbIova = 0;
+      fbSlot = -1;
+    }
+    if (extSlot >= 0) releaseInFlight(extSlot);
+    if (b && !b->queued) {
+      b->extIova = 0;
+      b->extSlot = -1;
+    }
+  }
+  return rc;
+}
+
+// Release a decoded RAW output slot and optionally requeue a caller or lazy fallback L1[1] slot.
+// Guards fallback allocation/reuse on active non-drained state, avoids double-releasing oldSlot==nextSlot,
+// and rolls back fallbackBound + inFlight whenever releaseOutput() fails or does not actually queue.
+template <class Tx, class Layout, class EnsureFn, class ReleaseFn>
+inline int releaseOutputWithFallback(Tx &tx, Layout &layout, uint32_t rawType, uint32_t index,
+                                     uint64_t token, int oldSlot, bool wasFallback,
+                                     uint32_t nextExtIova, int nextSlot, bool requeue,
+                                     uint32_t &fbIova, int &fbSlot,
+                                     EnsureFn ensureFallback, ReleaseFn releaseInFlight)
+{
+  const bool wantQueue = requeue && tx.streaming && !tx.cleanup && !tx.r.error && !(tx.r.drainAck && tx.r.last);
+  bool nextIsFallback = false;
+  int releasedOldSlot = -1;
+  if (wantQueue && !nextExtIova && layout.zeroCopyRaw) {
+    if (wasFallback && oldSlot >= 0 && oldSlot == fbSlot && fbIova) {
+      nextExtIova = fbIova;
+      nextSlot = oldSlot;
+      nextIsFallback = true;
+    } else {
+      if (oldSlot >= 0) {
+        if (wasFallback) { fbIova = 0; fbSlot = -1; }
+        releaseInFlight(oldSlot);
+        oldSlot = -1;
+      }
+      // ensureFallback freshly acquires nextSlot (which may legally evict/reuse the old slot index).
+      const int fbRc = ensureFallback(&nextExtIova, &nextSlot);
+      if (fbRc) {
+        (void)tx.releaseOutput(index, token, 0u, -1, false);
+        return fbRc;
+      }
+      nextIsFallback = true;
+    }
+  } else {
+    if (oldSlot >= 0 && (!wantQueue || oldSlot != nextSlot)) {
+      if (wasFallback) { fbIova = 0; fbSlot = -1; }
+      releaseInFlight(oldSlot);
+      releasedOldSlot = oldSlot;
+      oldSlot = -1;
+    }
+    if (wantQueue && nextExtIova) {
+      fbIova = 0;
+      fbSlot = -1;
+    }
+  }
+  const int rc = tx.releaseOutput(index, token, wantQueue ? nextExtIova : 0u,
+                                  wantQueue ? nextSlot : -1, wantQueue);
+  auto *b = layout.find(rawType, index);
+  if (!wantQueue || rc != 0 || !b || !b->queued) {
+    if (nextIsFallback || (nextSlot >= 0 && nextSlot == fbSlot)) {
+      fbIova = 0;
+      fbSlot = -1;
+    }
+    if (nextSlot >= 0 && (nextIsFallback || nextSlot != releasedOldSlot)) releaseInFlight(nextSlot);
+    if (b && !b->queued) {
+      b->extIova = 0;
+      b->extSlot = -1;
+    }
+  }
+  return rc;
+}
+
 } // namespace zerocopy
 } // namespace sm8750video

@@ -941,11 +941,36 @@ struct NativeOwner {
   session::SelfTest<Bringup<KernelHw>> tx;
   IOMemoryDescriptor *loans[stream::Raws] = {};
   bool loanActive[stream::Raws] = {};
+  IOBufferMemoryDescriptor *fallbackRawMem[stream::Raws] = {};
+  uint8_t *fallbackRawCpu[stream::Raws] = {};
+  uint32_t fallbackBoundIova[stream::Raws] = {};
+  int fallbackBoundSlot[stream::Raws] = {};
+  int fallbackLoanSlot[stream::Raws] = {};
   codec::Config config;
   diagnostic::History history;
   int error = 0;
   bool prepared = false, attempted = false, residentCleanReject = false;
-  NativeOwner() : tx(gBringup, lease.layout) {}
+  NativeOwner() : tx(gBringup, lease.layout)
+  {
+    for (unsigned i = 0; i < stream::Raws; ++i) {
+      fallbackBoundSlot[i] = -1;
+      fallbackLoanSlot[i] = -1;
+    }
+  }
+  void freeFallbackRaws()
+  {
+    for (unsigned i = 0; i < stream::Raws; ++i) {
+      if (fallbackRawMem[i]) {
+        fallbackRawMem[i]->complete();
+        fallbackRawMem[i]->release();
+        fallbackRawMem[i] = nullptr;
+      }
+      fallbackRawCpu[i] = nullptr;
+      fallbackBoundIova[i] = 0;
+      fallbackBoundSlot[i] = -1;
+      fallbackLoanSlot[i] = -1;
+    }
+  }
 };
 struct NativeEncOwner {
   Lease lease;
@@ -1106,21 +1131,36 @@ extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *fo
   d.mbpf = vload::mbpf(codedWidth, codedHeight);
   d.fps = vload::kMaximumFps;
   d.decoder = true;
-  int rc = owner->lease.layout.initCodec(format->codec(), codedWidth, codedHeight, format->depth, format->dpbFrames())
-               ? kOk : kErrNoMemory;
+  int rc = kOk;
+  if (!owner->lease.layout.initCodec(format->codec(), codedWidth, codedHeight, format->depth, format->dpbFrames(), true)) {
+    rc = kErrNoMemory;
+  } else {
+    const uint64_t minZcBytes = uint64_t(owner->lease.layout.rawBytes()) * owner->lease.layout.rawCount;
+    if (minZcBytes > vsmmu::kZeroCopyBytes || !gBringup.zcIova.canFit(uint32_t(minZcBytes))) {
+      if (!owner->lease.layout.initCodec(format->codec(), codedWidth, codedHeight, format->depth, format->dpbFrames(), false))
+        rc = kErrNoMemory;
+    }
+  }
   if (!rc) {
     owner->tx.activeWidth = format->s.width;
     owner->tx.activeHeight = format->s.height;
     d.stage = owner->tx.hfiStageValue();
     rc = bringUp(owner->lease, sid);
   }
+  if (!rc && owner->lease.layout.zeroCopyRaw &&
+      !gBringup.configureExternalBuffers(owner->lease, owner->lease.layout.rawBytes(),
+                                         owner->lease.layout.rawCount + stream::Credits)) {
+    const int relRc = gBringup.releaseResidentSession(owner->lease);
+    rc = relRc ? relRc : kErrNoMemory;
+  }
   owner->residentCleanReject = cleanReject(rc);
   owner->prepared = rc == 0;
   auto &core = gBringup;
   if (!rc) {
-    note("V11 session arena leased session %08x codec %08x iova %08x layout %u dpb %u raw %u sessions %u",
+    note("V11 session arena leased session %08x codec %08x iova %08x layout %u dpb %u raw %u zc-raw %u sessions %u",
          sid, format->format(), owner->lease.layout.iovaBase, owner->lease.layout.arenaBytes(),
-         owner->lease.layout.dpbCount, owner->lease.layout.rawCount, core.leaseCount());
+         owner->lease.layout.dpbCount, owner->lease.layout.rawCount,
+         unsigned(owner->lease.layout.zeroCopyRaw), core.leaseCount());
     owner->tx.expectedPoc = format->s.pocType;
     owner->tx.expectedProfile = format->hfiProfile();
     owner->tx.expectedLevel = format->hfiLevel();
@@ -1219,14 +1259,30 @@ extern "C" int sm8750_video_native_poll(uint32_t sid,native::Frame *frame)
   auto *b=o.lease.layout.find(session::Raw,f.index);
   if(!b||b->queued||b->pendingRelease||b->readonly||o.loanActive[f.index])return kErrHfi;
   IOMemoryDescriptor *loan = nullptr;
+  const volatile uint8_t *cpu = nullptr;
+  int outZeroCopySlot = f.zeroCopySlot;
+  int fallbackSlot = -1;
   if (f.zeroCopySlot < 0) {
-    loan=IOSubMemoryDescriptor::withSubRange(gHw.arenaMemory(o.lease.arena),b->off,b->size,kIODirectionInOut);
+    IOMemoryDescriptor *arenaMem = gHw.arenaMemory(o.lease.arena);
+    if (!b->capacity || !arenaMem) return kErrHfi;
+    loan=IOSubMemoryDescriptor::withSubRange(arenaMem,b->off,b->size,kIODirectionInOut);
     if(!loan)return kErrNoMemory;
+    cpu = o.lease.layout.cpu + b->off;
+  } else if (o.fallbackRawMem[f.index] &&
+             unsigned(f.zeroCopySlot) < o.lease.extSlots.window.count &&
+             o.lease.extSlots.entries[f.zeroCopySlot].active &&
+             o.lease.extSlots.entries[f.zeroCopySlot].md == o.fallbackRawMem[f.index]) {
+    loan = o.fallbackRawMem[f.index];
+    loan->retain();
+    cpu = o.fallbackRawCpu[f.index];
+    fallbackSlot = f.zeroCopySlot;
+    outZeroCopySlot = -1;
   }
   o.loans[f.index]=loan;
   o.loanActive[f.index]=true;
-  frame->memory=loan;frame->cpu=loan ? (o.lease.layout.cpu+b->off) : nullptr;frame->length=b->size;
-  frame->iova=b->iova();frame->token=f.token;frame->index=f.index;frame->zeroCopySlot=f.zeroCopySlot;
+  o.fallbackLoanSlot[f.index]=fallbackSlot;
+  frame->memory=loan;frame->cpu=cpu;frame->length=b->size;
+  frame->iova=b->iova();frame->token=f.token;frame->index=f.index;frame->zeroCopySlot=outZeroCopySlot;
   const auto &l=o.lease.layout;const auto &psc=o.tx.psc;
   const uint32_t pixelBytes=o.config.depth==10?2:1;
   frame->layout.width=o.config.s.width;frame->layout.height=o.config.s.height;
@@ -1368,12 +1424,116 @@ extern "C" int sm8750_video_native_raw_free_index(uint32_t sid)
   NativeOwner *o = decoder(sid);
   return o ? o->tx.findFreeRaw() : -22;
 }
+// Lazily allocate and bind a per-slot fallback linear RAW buffer into this session's L1[1]
+// window when a zero-copy decode session falls back to CPU copy. Caller holds gCoreLock.
+static int ensureFallbackRawLocked(NativeOwner &o, uint32_t sid, uint32_t index, uint32_t *outIova, int *outSlot)
+{
+  if (index >= stream::Raws || !outIova || !outSlot) return -22;
+  auto *b = o.lease.layout.find(session::Raw, index);
+  if (!b) return -22;
+  if (b->capacity) {
+    *outIova = 0;
+    *outSlot = -1;
+    return 0;
+  }
+  if (gSystemSleeping || gBringup.residentCollapsed) return kErrNoMemory;
+  const uint32_t needBytes = o.lease.layout.rawBytes();
+  if (!needBytes || (needBytes & 4095u)) return -22;
+  if (!o.lease.extSlots.window.count &&
+      !gBringup.configureExternalBuffers(o.lease, needBytes, o.tx.rawQueueCount() + stream::Credits))
+    return kErrNoMemory;
+  if (!o.fallbackRawMem[index]) {
+    IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, IOOptionBits(kIODirectionInOut), needBytes, 0x0000000ffffff000ull);
+    if (!mem) return kErrNoMemory;
+    if (mem->prepare() != kIOReturnSuccess) {
+      mem->release();
+      return kErrNoMemory;
+    }
+    uint8_t *cpu = static_cast<uint8_t *>(mem->getBytesNoCopy());
+    if (!cpu) {
+      mem->complete();
+      mem->release();
+      return kErrNoMemory;
+    }
+    bzero(cpu, needBytes);
+    dsb();
+    o.fallbackRawMem[index] = mem;
+    o.fallbackRawCpu[index] = cpu;
+    note("V12 zerocopy lazy fallback RAW allocated session %08x index %u bytes %u", sid, index, needBytes);
+  }
+  IOMemoryDescriptor *md = o.fallbackRawMem[index];
+  uint32_t fbIova = 0;
+  int fbSlot = -1;
+  const int hitRc = gBringup.tryExternalBufferHit(o.lease, md, 0, needBytes, &fbIova, &fbSlot);
+  if (hitRc == kOk) {
+    o.fallbackBoundIova[index] = fbIova;
+    o.fallbackBoundSlot[index] = fbSlot;
+    *outIova = fbIova;
+    *outSlot = fbSlot;
+    return 0;
+  }
+  if (hitRc != kErrNoMemory) return hitRc;
+  if (md->prepare() != kIOReturnSuccess) return kErrNoMemory;
+  const unsigned pageCount = needBytes / 4096u;
+  uint64_t *pages = static_cast<uint64_t *>(IOMalloc(uint64_t(pageCount) * sizeof(uint64_t)));
+  if (!pages) {
+    md->complete();
+    return kErrNoMemory;
+  }
+  bool ok = true;
+  for (unsigned i = 0; ok && i < pageCount;) {
+    IOByteCount seg = 0;
+    const uint64_t pa = md->getPhysicalSegment(4096ull * i, &seg, kIOMemoryMapperNone);
+    if (seg < 4096 || (pa & 4095)) { ok = false; break; }
+    unsigned run = uint32_t(seg / 4096);
+    if (run > pageCount - i) run = pageCount - i;
+    for (unsigned k = 0; k < run; ++k) {
+      const uint64_t p = pa + 4096ull * k;
+      if (!managedPage(p)) { ok = false; break; }
+      pages[i + k] = p;
+    }
+    i += run;
+  }
+  ZeroCopyPin *pin = ok ? new ZeroCopyPin{} : nullptr;
+  if (!ok || !pin) {
+    IOFree(pages, uint64_t(pageCount) * sizeof(uint64_t));
+    if (pin) delete pin;
+    md->complete();
+    return ok ? kErrNoMemory : -22;
+  }
+  md->retain();
+  pin->md = md;
+  bool handleOwned = false;
+  const int rc = gBringup.importExternalBuffer(o.lease, md, 0, needBytes, pages, pageCount, pin,
+                                               &fbIova, &fbSlot, freeZeroCopyPin, &handleOwned);
+  IOFree(pages, uint64_t(pageCount) * sizeof(uint64_t));
+  if (rc) {
+    if (!handleOwned) {
+      md->complete();
+      pin->md->release();
+      delete pin;
+    }
+    return rc;
+  }
+  o.fallbackBoundIova[index] = fbIova;
+  o.fallbackBoundSlot[index] = fbSlot;
+  *outIova = fbIova;
+  *outSlot = fbSlot;
+  return 0;
+}
 extern "C" int sm8750_video_native_raw_requeue(uint32_t sid, uint32_t index, uint32_t extIova, int extSlot)
 {
   if (!gCoreLock || index >= stream::Raws) return -22;
   CoreHold hold;
-  NativeOwner *o = decoder(sid);
-  return o ? o->tx.requeueRaw(index, extIova, extSlot) : -22;
+  NativeOwner *owner = decoder(sid);
+  if (!owner) return -22;
+  NativeOwner &o = *owner;
+  return zerocopy::requeueRawWithFallback(
+      o.tx, o.lease.layout, session::Raw, index, extIova, extSlot,
+      o.fallbackBoundIova[index], o.fallbackBoundSlot[index],
+      [&](uint32_t *outIova, int *outSlot) { return ensureFallbackRawLocked(o, sid, index, outIova, outSlot); },
+      [&](int slot) { (void)gBringup.releaseExternalBufferInFlight(o.lease, slot); });
 }
 extern "C" int sm8750_video_native_frame_release_ext(uint32_t sid, native::Frame *frame,
                                                     uint32_t nextExtIova, int nextSlot, bool requeue)
@@ -1389,11 +1549,18 @@ extern "C" int sm8750_video_native_frame_release_ext(uint32_t sid, native::Frame
   }
   if(!frame->hasFrame()||frame->index>=stream::Raws)return -22;
   if(!o.loanActive[frame->index]||o.loans[frame->index]!=frame->memory)return -22;
-  const auto index=frame->index;const auto token=frame->token;const int oldSlot=frame->zeroCopySlot;
+  const auto index=frame->index;const auto token=frame->token;
+  const int oldSlot = frame->zeroCopySlot >= 0 ? frame->zeroCopySlot : o.fallbackLoanSlot[index];
+  const bool wasFallback = frame->zeroCopySlot < 0 && o.fallbackLoanSlot[index] >= 0;
+  o.fallbackLoanSlot[index] = -1;
   if(o.loans[index]){o.loans[index]->release();o.loans[index]=nullptr;}
   o.loanActive[index]=false;*frame=native::Frame{};
-  if(oldSlot>=0 && (!requeue || oldSlot!=nextSlot)) (void)gBringup.releaseExternalBufferInFlight(o.lease, oldSlot);
-  return o.tx.releaseOutput(index,token,nextExtIova,nextSlot,requeue);
+  return zerocopy::releaseOutputWithFallback(
+      o.tx, o.lease.layout, session::Raw, index, token, oldSlot, wasFallback,
+      nextExtIova, nextSlot, requeue,
+      o.fallbackBoundIova[index], o.fallbackBoundSlot[index],
+      [&](uint32_t *outIova, int *outSlot) { return ensureFallbackRawLocked(o, sid, index, outIova, outSlot); },
+      [&](int slot) { (void)gBringup.releaseExternalBufferInFlight(o.lease, slot); });
 }
 extern "C" int sm8750_video_native_frame_release(uint32_t sid,native::Frame *frame)
 {
@@ -1535,6 +1702,7 @@ extern "C" int sm8750_video_native_close(uint32_t sid)
       }
     }
     if (!rc) {
+      owner->freeFallbackRaws();
       delete owner;
       gDecoders[index] = nullptr;
     } else note("V9c cycle quarantined session %08x status %d dma-held %u no-reopen 1",sid,rc,unsigned(held));
