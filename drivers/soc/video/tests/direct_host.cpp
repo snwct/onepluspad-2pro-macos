@@ -448,11 +448,37 @@ static void smmuAndLifecycleTests()
   CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kOk && sPin.released);
 }
 
+static void uniquePageSetTests()
+{
+  CHECK(vsmmu::UniquePageSet::capacityFor(100) == 4096u);
+  CHECK(vsmmu::UniquePageSet::capacityFor(3000) == 8192u);
+  CHECK(vsmmu::UniquePageSet::capacityFor(25000) == 65536u);
+
+  const unsigned cap = vsmmu::UniquePageSet::capacityFor(64);
+  std::vector<uint64_t> buf(cap, 0xdeadbeefull);
+  vsmmu::UniquePageSet set;
+  set.init(buf.data(), cap);
+  CHECK(set.capacity == cap);
+  CHECK(!set.insert(0x910000001ull)); // unaligned
+  CHECK(!set.insert(0x00001000ull));  // unmanaged PA
+  for (unsigned i = 0; i < 64; ++i) {
+    CHECK(set.insert(0x910000000ull + 4096ull * i));
+  }
+  CHECK(!set.insert(0x910000000ull));               // duplicate core/first page
+  CHECK(!set.insert(0x910000000ull + 4096ull * 63)); // duplicate last page
+
+  // Non-power-of-two capacity must fail closed.
+  vsmmu::UniquePageSet bad;
+  bad.init(buf.data(), 3000);
+  CHECK(bad.capacity == 0 && !bad.insert(0x910000000ull));
+}
+
 int main()
 {
   attributeTests();
   planTests();
   smmuAndLifecycleTests();
+  uniquePageSetTests();
   if (failures) {
     std::printf("Sm8750Video direct zero-copy host tests: %d failed\n", failures);
     return 1;

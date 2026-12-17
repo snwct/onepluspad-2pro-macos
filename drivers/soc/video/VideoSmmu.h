@@ -179,6 +179,41 @@ constexpr uint64_t kDescTable = 3, kDescPage = 3, kAf = 1ull << 10, kShInner = 3
 constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable; }
 // Linux arm_lpae_prot_to_pte for IOMMU_CACHE: AttrIndx 1 (MAIR0 0xff WB-RWA), SH_IS (3).
 constexpr uint64_t pageDesc(uint64_t pa) { return (pa & kOutMask) | kAf | kShInner | kApRw | kAttrCache | kDescPage; }
+// Transient open-addressed uniqueness set for DMA page aliasing checks (freed right after arena setup).
+struct UniquePageSet {
+  uint64_t *slots = nullptr;
+  unsigned capacity = 0;
+  static unsigned capacityFor(unsigned needPages)
+  {
+    unsigned cap = 4096u;
+    const uint64_t want = uint64_t(needPages) * 2ull;
+    while (cap < want && cap < (1u << 30)) cap <<= 1;
+    return cap;
+  }
+  void init(uint64_t *buf, unsigned cap)
+  {
+    slots = buf;
+    capacity = (buf && cap && (cap & (cap - 1u)) == 0) ? cap : 0u;
+    if (slots && capacity)
+      for (unsigned i = 0; i < capacity; ++i) slots[i] = 0;
+  }
+  bool insert(uint64_t pa)
+  {
+    if (!slots || !capacity || (pa & 4095ull) || !managedPage(pa)) return false;
+    const uint64_t n = pa >> 12;
+    const unsigned mask = capacity - 1u;
+    unsigned slot = unsigned(n ^ (n >> 15)) & mask;
+    for (unsigned i = 0; i < capacity; ++i) {
+      if (slots[slot] == pa) return false;
+      if (!slots[slot]) {
+        slots[slot] = pa;
+        return true;
+      }
+      slot = (slot + 1u) & mask;
+    }
+    return false;
+  }
+};
 struct Tables {
   uint64_t *cpu = nullptr;   // pageCount x 512 descriptors, ordered with dsb before coherent SMMU walks
   uint64_t pa = 0;           // of page 0; 4 KiB aligned, all table pages contiguous

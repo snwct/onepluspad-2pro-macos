@@ -615,30 +615,17 @@ struct KernelHw {
   // Prepared XNU owners; coherent SMMU bank shares cacheable Normal WB-RWA ISH views directly.
   IOBufferMemoryDescriptor *ucMem = nullptr, *tableMem = nullptr;
   bool ucPrepared = false, tablePrepared = false;
-  // One session's arena and its ledger: the arena's pages, then a hash set proving no page of it is the core's or repeated.
+  // One session's arena and its page-address ledger (uniqueness hash is transient inside dmaAllocArena).
   struct ArenaOwner {
-    IOBufferMemoryDescriptor *arenaMem = nullptr, *ledgerMem = nullptr;
-    bool arenaPrepared = false, ledgerPrepared = false;
-    uint64_t *uniquePages = nullptr;
-    unsigned uniqueCapacity = 0;
+    IOBufferMemoryDescriptor *arenaMem = nullptr;
+    uint64_t *pagesBuf = nullptr;
+    uint64_t pagesBytes = 0;
+    bool arenaPrepared = false;
   };
   void dmaOwners(const char *stage)
   {
     ::note("V9h boot reservation owners %s UC %u tables %u prepared %u/%u coherent 1", stage, unsigned(ucMem != nullptr),
            unsigned(tableMem != nullptr), unsigned(ucPrepared), unsigned(tablePrepared));
-  }
-  static bool rememberPage(ArenaOwner &o, uint64_t pa)
-  {
-    if ((pa & 4095) || !managedPage(pa)) return false;
-    const uint64_t n = pa >> 12;
-    const unsigned mask = o.uniqueCapacity - 1;
-    unsigned slot = unsigned(n ^ (n >> 15)) & mask;
-    for (unsigned i = 0; i < o.uniqueCapacity; ++i) {
-      if (o.uniquePages[slot] == pa) return false;
-      if (!o.uniquePages[slot]) { o.uniquePages[slot] = pa; return true; }
-      slot = (slot + 1) & mask;
-    }
-    return false;
   }
   uint32_t tableAllocatedBytes = 0;
   bool dmaAllocCore(Dma &d)
@@ -694,54 +681,72 @@ struct KernelHw {
   bool dmaAlloc(Dma &d) { return dmaAllocCore(d); }
   bool dmaAllocArena(const Dma &d, Arena &a, uint32_t arenaBytes)
   {
-    if (a.owner || a.cpu || !arenaBytes || !d.uc || !d.tablesPa) return false;
+    if (a.owner || a.cpu || !arenaBytes || (arenaBytes & 4095u) || !d.uc || !d.tablesPa) return false;
     auto *o = new ArenaOwner;
     if (!o) return false;
     a.owner = o;
     static constexpr uint64_t arenaPhysicalMask = 0x0000000ffffff000ull;
     const unsigned arenaPages = arenaBytes / 4096;
-    unsigned cap = 4096;
+    const uint64_t pagesBytes = uint64_t(arenaPages) * sizeof(uint64_t);
     const unsigned need = arenaPages + vsmmu::kUcPages + (tableAllocatedBytes / 4096) + 64u;
-    while (cap < need * 2u) cap <<= 1;
-    o->uniqueCapacity = cap;
-    const uint64_t ledgerBytes = uint64_t(o->uniqueCapacity + arenaPages) * sizeof(uint64_t);
-    o->ledgerMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), ledgerBytes, arenaPhysicalMask);
+    const unsigned uniqueCap = vsmmu::UniquePageSet::capacityFor(need);
+    const uint64_t uniqueBytes = uint64_t(uniqueCap) * sizeof(uint64_t);
+    o->pagesBuf = static_cast<uint64_t *>(IOMalloc(pagesBytes));
+    o->pagesBytes = o->pagesBuf ? pagesBytes : 0;
+    uint64_t *uniqueBuf = static_cast<uint64_t *>(IOMalloc(uniqueBytes));
     o->arenaMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), arenaBytes, arenaPhysicalMask);
-    if (!o->ledgerMem || !o->arenaMem) {
-      ::note("V11 arena allocation refused bytes %u metadata %llu owners ledger %u arena %u",
-             arenaBytes, (unsigned long long)ledgerBytes, unsigned(o->ledgerMem != nullptr), unsigned(o->arenaMem != nullptr));
+    if (!o->pagesBuf || !uniqueBuf || !o->arenaMem) {
+      ::note("V11 arena allocation refused bytes %u ledger %llu scratch %llu owners ledger %u scratch %u arena %u",
+             arenaBytes, (unsigned long long)pagesBytes, (unsigned long long)uniqueBytes,
+             unsigned(o->pagesBuf != nullptr), unsigned(uniqueBuf != nullptr), unsigned(o->arenaMem != nullptr));
+      if (uniqueBuf) IOFree(uniqueBuf, uniqueBytes);
       dmaFreeArena(a);
       return false;
     }
-    o->ledgerPrepared = o->ledgerMem->prepare() == kIOReturnSuccess;
     o->arenaPrepared = o->arenaMem->prepare() == kIOReturnSuccess;
-    uint64_t *ledger = o->ledgerPrepared ? static_cast<uint64_t *>(o->ledgerMem->getBytesNoCopy()) : nullptr;
     uint8_t *arenaCached = o->arenaPrepared ? static_cast<uint8_t *>(o->arenaMem->getBytesNoCopy()) : nullptr;
-    if (!ledger || !arenaCached) {
+    if (!arenaCached) {
+      IOFree(uniqueBuf, uniqueBytes);
       dmaFreeArena(a);
       return false;
     }
-    bzero(ledger, ledgerBytes);
+    bzero(o->pagesBuf, pagesBytes);
     bzero(arenaCached, arenaBytes);
-    a.pages = ledger;
+    vsmmu::UniquePageSet seen;
+    seen.init(uniqueBuf, uniqueCap);
+    a.pages = o->pagesBuf;
     a.bytes = arenaBytes;
-    o->uniquePages = ledger + arenaPages;
     bool ok = true;
-    for (unsigned i = 0; ok && i < vsmmu::kUcPages; ++i) ok = rememberPage(*o, d.pages[i]);
-    ok = ok && rememberPage(*o, d.scratch);
-    for (unsigned i = 0; ok && i < tableAllocatedBytes / 4096; ++i) ok = rememberPage(*o, d.tablesPa + 4096ull * i);
-    for (unsigned i = 0; ok && i < arenaPages; ++i) {
+    for (unsigned i = 0; ok && i < vsmmu::kUcPages; ++i) ok = seen.insert(d.pages[i]);
+    ok = ok && seen.insert(d.scratch);
+    for (unsigned i = 0; ok && i < tableAllocatedBytes / 4096; ++i) ok = seen.insert(d.tablesPa + 4096ull * i);
+    for (unsigned i = 0; ok && i < arenaPages;) {
       IOByteCount segment = 0;
-      a.pages[i] = o->arenaMem->getPhysicalSegment(4096ull * i, &segment, kIOMemoryMapperNone);
-      ok = segment >= 4096 && rememberPage(*o, a.pages[i]);
+      const uint64_t pa = o->arenaMem->getPhysicalSegment(4096ull * i, &segment, kIOMemoryMapperNone);
+      if (segment < 4096 || (pa & 4095ull)) {
+        ok = false;
+        break;
+      }
+      const uint64_t run64 = segment / 4096;
+      const unsigned run = run64 > (arenaPages - i) ? (arenaPages - i) : unsigned(run64);
+      for (unsigned k = 0; k < run; ++k) {
+        const uint64_t p = pa + 4096ull * k;
+        a.pages[i + k] = p;
+        if (!seen.insert(p)) {
+          ok = false;
+          break;
+        }
+      }
+      i += run;
     }
+    IOFree(uniqueBuf, uniqueBytes);
     a.cpu = ok ? reinterpret_cast<volatile uint8_t *>(arenaCached) : nullptr;
     if (!ok || !a.cpu) {
       dmaFreeArena(a);
       return false;
     }
     dsb();
-    ::note("V11 session arena allocated %u bytes (%u pages, hash-cap %u)", arenaBytes, arenaPages, o->uniqueCapacity);
+    ::note("V11 session arena allocated %u bytes (%u pages, transient hash-cap %u)", arenaBytes, arenaPages, uniqueCap);
     return true;
   }
   void dmaFreeArena(Arena &a)
@@ -749,7 +754,7 @@ struct KernelHw {
     auto *o = static_cast<ArenaOwner *>(a.owner);
     if (o) {
       if (o->arenaMem) { if (o->arenaPrepared) o->arenaMem->complete(); o->arenaMem->release(); }
-      if (o->ledgerMem) { if (o->ledgerPrepared) o->ledgerMem->complete(); o->ledgerMem->release(); }
+      if (o->pagesBuf) IOFree(o->pagesBuf, o->pagesBytes);
       delete o;
     }
     a = Arena{};
