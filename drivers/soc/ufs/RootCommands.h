@@ -254,7 +254,7 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t direction, uint32_t dat
 {
   HardwareTransferPort port = { slot, deadline };
   UfsTransferPoll state;
-  UfsTransferEnd end = pollUfsTransfer (port, state);
+  UfsTransferEnd end = pollUfsTransfer (port, state, hostFatalStatusMask ());
   if (end == UfsTransferEnd::Completed) __atomic_and_fetch (&gPolledOutstanding, ~slot.bit, __ATOMIC_RELEASE);
   gRootDiagnostic.polls = state.polls;
   gRootDiagnostic.dbSeen = state.doorbellSeen;
@@ -296,7 +296,7 @@ static bool hostSlotClear (const UfsSlot &slot)
   for (bool recovered = false;; recovered = true) {
     if (gHost.down || hostAsyncDown ()) return false;
     if (hostAsyncRecovering () && !hostRecoverOwner ()) return true;
-    const bool busy = read32 (gHost.hc, 0x58) & slot.bit, fatal = read32 (gHost.hc, 0x20) & kUfsFatalStatus;
+    const bool busy = read32 (gHost.hc, 0x58) & slot.bit, fatal = read32 (gHost.hc, 0x20) & hostFatalStatusMask ();
     if (!busy && !fatal) return true;
     recordTransport (busy ? kIOReturnBusy : kIOReturnIOError, 15);
     if (recovered || !hostInterruptMode () || !hostRecoverFault ("a free slot's doorbell or a fatal status before a command")) return false;

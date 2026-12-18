@@ -1822,6 +1822,11 @@ paths = ["drivers/soc/ufs/"]
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/reset.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "ufs-auto-hibern8"
+paths = ["drivers/soc/ufs/"]
+run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/auto_hibern8.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "video-irq"
 paths = ["drivers/soc/video/VideoIrq.h", "drivers/soc/video/tests/irq_host.cpp"]
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/video/tests/irq_host.cpp -o $OUT/t && $OUT/t"

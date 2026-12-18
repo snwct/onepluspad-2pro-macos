@@ -69,6 +69,12 @@ static bool hostLinkCommand (uint32_t command, uint32_t argument, const char **w
   }
   const uint32_t linkBit = command == 0x18 ? 0x20 : command == 0x17 ? 0x40 : 0;
   const uint32_t completion = 0x400 | linkBit;
+  // Suppress Auto-Hibern8 UHES/UHXS error handling while a manual DME_HIBERNATE_ENTER/EXIT UIC command owns those bits.
+  struct ManualHibern8Guard {
+    bool active;
+    explicit ManualHibern8Guard (bool on) : active (on) { if (active) hostManualHibern8Notify (true); }
+    ~ManualHibern8Guard () { if (active) hostManualHibern8Notify (false); }
+  } manualGuard (linkBit != 0);
   hostWrite (0x20, completion); // Clear stale completion, preserving error bits.
   hostWrite (0x94, argument);
   hostWrite (0x98, 0);
@@ -86,6 +92,8 @@ static bool hostLinkCommand (uint32_t command, uint32_t argument, const char **w
   if (!done || (!result && gRootDiagnostic.linkResult) || (gRootDiagnostic.linkStatus & (kUfsFatalStatus | 4)) ||
       (linkBit && ((read32 (gHost.hc, 0x30) >> 8) & 7) != 1)) {
     recordTransport (done ? kIOReturnIOError : kIOReturnTimeout, 15);
+    // Clear any latched manual Hibern8 completion bit before ~ManualHibern8Guard() unmasks UHES/UHXS.
+    if (linkBit) hostWrite (0x20, linkBit);
     *why = "UIC link command failed";
     return false;
   }
