@@ -67,19 +67,19 @@ struct Session {
   unsigned surfaceLookups=0,surfaceRefusals=0;
   uint64_t copyFrames=0,copyTotalUs=0,copyMaxUs=0,workerWakeups=0,irqMissed=0;
   Frame frame;
-  bool zcReady = false, zcLoggedBound = false, zcDbufPending = false;
+  bool externalRaw = false, zcReady = false, zcLoggedBound = false, zcDbufPending = false;
   uint32_t dpbaExtRight = 0, dpbaExtBottom = 0;
-  uint64_t zcDbufToken = 0, zcFrames = 0, zcRefused = 0;
+  uint64_t zcFrames = 0, zcRefused = 0;
   const char *zcLastRefusal = "none";
-  int zcDbufFrameIdx = -1;
   struct ZcRaw {
-    bool active = false, direct = false;
+    bool active = false;
     uint32_t iova = 0;
     int slot = -1;
     uint32_t surfaceID = 0;
     uint8_t uuid[16] = {};
     sm8750video::vtsurface::Caller surface;   // held from its Dbuf reply until the frame is emitted
-  } zcRaw[sm8750video::stream::Raws];
+  } zcRaw[sm8750video::stream::Raws], zcSpare[sm8750video::stream::Raws];
+  unsigned zcSpareCount = 0;
   bool frameDbufSent[sm8750video::stream::Credits] = {};
   uint64_t currentToken=0;
   bool current=false, currentAccepted=false, currentEmitted=false, currentImage=false;
@@ -196,6 +196,7 @@ uint64_t nowUs(){uint64_t t;clock_get_uptime(&t);uint64_t ns;absolutetime_to_nan
 uint64_t nowMs(){uint64_t t;clock_get_uptime(&t);uint64_t ns;absolutetime_to_nanoseconds(t,&ns);return ns/1000000;}
 void releaseSurfaces(Session *s){
   for(auto &zr:s->zcRaw){sm8750video::vtsurface::release(zr.surface);zr={};}
+  for(auto &zr:s->zcSpare){sm8750video::vtsurface::release(zr.surface);zr={};} s->zcSpareCount=0;
   for(auto &t:s->tile){sm8750video::vtsurface::release(t.surface);t={};}
 }
 // The message a frame's or tile's original request and completion use.
@@ -257,6 +258,20 @@ bool sendDbuf(Session *s,uint64_t token){
   w.header(cc("Dbuf"),FlagHostRequest,s->uuid,id);w.s64(cc(",frm"),int64_t(token));
   return request(s,w,b,id,cc("Dbuf"));
 }
+// Re-bind a parked external surface (unlocked after flags&2 / noOutput) without sending another Dbuf.
+bool bindSpareRaw(Session *s,int freeIdx){
+  auto &sp=s->zcSpare[--s->zcSpareCount];
+  sm8750video::vtsurface::Caller c=sp.surface;const uint32_t sid=sp.surfaceID;uint8_t u[16];memcpy(u,sp.uuid,16);sp={};
+  sm8750video::native::Layout l;
+  if(freeIdx<0||freeIdx>=int(sm8750video::stream::Raws)||s->zcRaw[freeIdx].active||!sm8750_video_native_layout(s->native,&l)){sm8750video::vtsurface::release(c);failure(s,42,kBadData);return false;}
+  const auto plan=contract::zeroCopyPlan(l,c.layout,c.offset,sm8750video::vsmmu::kZeroCopyBytes);
+  uint32_t zcIova=0;int zcSlot=-1,bindRc=0;
+  if(!plan.refused){sm8750video::vtsurface::lock(c,sm8750video::vtsurface::kLockWrite);bindRc=sm8750_video_native_zerocopy_bind(s->native,c.memory,plan.offset,l.bytes,&zcIova,&zcSlot);}
+  if(plan.refused||bindRc){sm8750video::vtsurface::release(c);failure(s,70,bindRc==sm8750video::kErrSmmu?bindRc:plan.refused?kUnsupported:kDecodeError);return false;}
+  if(const int rrc=sm8750_video_native_raw_requeue(s->native,uint32_t(freeIdx),zcIova,zcSlot)){sm8750_video_native_zerocopy_release_inflight(s->native,zcSlot);sm8750video::vtsurface::release(c);failure(s,74,rrc);return false;}
+  auto &zr=s->zcRaw[freeIdx];zr.active=true;zr.iova=zcIova;zr.slot=zcSlot;zr.surfaceID=sid;memcpy(zr.uuid,u,16);zr.surface=c;
+  return true;
+}
 bool deliverStageA(Session *s,uint32_t surfaceID,const uint8_t uuid[16],bool hasSurface,int replyError){
   sm8750video::vtsurface::Caller c;bool ok=!replyError&&hasSurface&&lookupSurface(s,surfaceID,c);
   IOLockLock(s->lock);const bool cancelled=s->stopping;IOLockUnlock(s->lock);
@@ -271,7 +286,7 @@ bool deliverStageA(Session *s,uint32_t surfaceID,const uint8_t uuid[16],bool has
     }
   }else ok=false;
   sm8750video::vtsurface::release(c);
-  const int released=sm8750_video_native_frame_release_ext(s->native,&s->frame,0,-1,false);
+  const int released=sm8750_video_native_frame_release(s->native,&s->frame);
   if(released){failure(s,74,released);return false;}
   if(cancelled)return false;
   emitFrame(s,ok?0:kDecodeError,hasSurface?uuid:nullptr);
@@ -337,22 +352,18 @@ void worker(void *arg,wait_result_t){
       if(stage==cc("Dbuf")){
         if(s->zcDbufPending){
           IOLockLock(s->lock);s->guest.clear();const bool cancelled=s->stopping;IOLockUnlock(s->lock);
-          s->zcDbufPending=false;s->zcDbufToken=0;s->zcDbufFrameIdx=-1;
+          s->zcDbufPending=false;
           if(cancelled)break;
           if(replyError||!hasSurface){
-            const int freeIdx=sm8750_video_native_raw_free_index(s->native);
-            if(freeIdx<0){failure(s,31,replyError?replyError:kDecodeError);break;}
-            const int rrc=sm8750_video_native_raw_requeue(s->native,uint32_t(freeIdx),0,-1);
-            if(rrc){failure(s,74,rrc);break;}
             ++s->zcRefused;
-            if(s->zcRefused==1||strcmp(s->zcLastRefusal,"dbuf-unavailable"))
-              IOLog("Sm8750VideoVT: zerocopy copy-fallback dbuf-unavailable session %u err %d surf %u\n",
-                    s->native,replyError,unsigned(hasSurface));
             s->zcLastRefusal="dbuf-unavailable";
+            IOLog("Sm8750VideoVT: external-raw dbuf-unavailable session %u err %d surf %u\n",
+                  s->native,replyError,unsigned(hasSurface));
+            failure(s,31,replyError?replyError:kDecodeError);break;
           }else{
             bool dupActive=false;
             for(unsigned j=0;j<sm8750video::stream::Raws;++j)
-              if(s->zcRaw[j].active&&s->zcRaw[j].surfaceID==surfaceID){dupActive=true;break;}
+              if((s->zcRaw[j].active&&s->zcRaw[j].surfaceID==surfaceID)||(j<s->zcSpareCount&&s->zcSpare[j].surfaceID==surfaceID)){dupActive=true;break;}
             if(dupActive){failure(s,86,kBadState);break;}
             sm8750video::native::Layout l;sm8750video::vtsurface::Caller c;
             const bool gotSurf=sm8750_video_native_layout(s->native,&l)&&lookupSurface(s,surfaceID,c);
@@ -386,7 +397,7 @@ void worker(void *arg,wait_result_t){
                 failure(s,74,rrc);break;
               }
               auto &zr=s->zcRaw[freeIdx];
-              zr.active=true;zr.direct=true;zr.iova=zcIova;zr.slot=zcSlot;zr.surfaceID=surfaceID;
+              zr.active=true;zr.iova=zcIova;zr.slot=zcSlot;zr.surfaceID=surfaceID;
               memcpy(zr.uuid,uuid,16);zr.surface=c;
               if(!s->zcLoggedBound){
                 s->zcLoggedBound=true;
@@ -395,20 +406,13 @@ void worker(void *arg,wait_result_t){
             }else{
               const contract::Surface &v=c.layout;
               ++s->zcRefused;
-              if(s->zcRefused==1||strcmp(s->zcLastRefusal,refusal))
-                erhai_log::logf("Sm8750VideoVT: ",
-                      "zerocopy copy-fallback %s session %u sid %u fmt %08x/%08x p0 %llu/%llu p1 %llu/%llu want %u/%u crop %u/%u bindRc %d",
-                      refusal,s->native,surfaceID,v.format,l.format,v.plane[0].offset,v.plane[0].stride,
-                      v.plane[1].offset,v.plane[1].stride,l.stride,l.uvOffset,l.cropLeft,l.cropTop,bindRc);
               s->zcLastRefusal=refusal;
-              const int rrc=sm8750_video_native_raw_requeue(s->native,uint32_t(freeIdx),0,-1);
-              if(rrc){
-                sm8750video::vtsurface::release(c);
-                failure(s,74,rrc);break;
-              }
-              auto &zr=s->zcRaw[freeIdx];
-              zr.active=true;zr.direct=false;zr.iova=0;zr.slot=-1;zr.surfaceID=surfaceID;
-              memcpy(zr.uuid,uuid,16);zr.surface=c;
+              erhai_log::logf("Sm8750VideoVT: ",
+                    "external-raw refused %s session %u sid %u fmt %08x/%08x p0 %llu/%llu p1 %llu/%llu want %u/%u crop %u/%u bindRc %d",
+                    refusal,s->native,surfaceID,v.format,l.format,v.plane[0].offset,v.plane[0].stride,
+                    v.plane[1].offset,v.plane[1].stride,l.stride,l.uvOffset,l.cropLeft,l.cropTop,bindRc);
+              sm8750video::vtsurface::release(c);
+              failure(s,70,plan.refused?kUnsupported:kDecodeError);break;
             }
           }
         }else{
@@ -443,39 +447,31 @@ void worker(void *arg,wait_result_t){
         if(!valid){failure(s,75,kBadData);break;}
         s->current=true;s->currentAccepted=true;s->currentToken=s->frame.token;
         if((flags&2)||s->frame.noOutput){
-          uint32_t nextIova=0;int nextSlot=-1;bool requeue=false;
-          if(s->frame.index!=~0u&&s->frame.index<sm8750video::stream::Raws&&s->zcRaw[s->frame.index].active){
-            auto &zr=s->zcRaw[s->frame.index];
-            if((zr.direct&&zr.slot!=s->frame.zeroCopySlot)||(!zr.direct&&s->frame.zeroCopySlot>=0)){failure(s,75,kBadData);break;}
-            nextIova=zr.direct?zr.iova:0;nextSlot=zr.direct?zr.slot:-1;requeue=true;
-          }else if(s->frame.zeroCopySlot>=0){failure(s,75,kBadData);break;}
-          const int released=sm8750_video_native_frame_release_ext(s->native,&s->frame,nextIova,nextSlot,requeue);
-          if(released){failure(s,74,released);break;}
+          if(s->frame.index!=~0u){
+            if(s->externalRaw){
+              if(s->frame.index>=sm8750video::stream::Raws||!s->zcRaw[s->frame.index].active||
+                 s->zcRaw[s->frame.index].slot!=s->frame.zeroCopySlot||s->zcSpareCount>=sm8750video::stream::Raws){failure(s,75,kBadData);break;}
+              auto &zr=s->zcRaw[s->frame.index];
+              const int released=sm8750_video_native_frame_release_ext(s->native,&s->frame,0,-1,false);
+              sm8750video::vtsurface::unlock(zr.surface);
+              auto &sp=s->zcSpare[s->zcSpareCount++];
+              sp={};sp.surfaceID=zr.surfaceID;memcpy(sp.uuid,zr.uuid,16);sp.surface=zr.surface;zr={};
+              if(released){failure(s,74,released);break;}
+            }else if(s->frame.zeroCopySlot>=0){failure(s,75,kBadData);break;}
+            else if(const int released=sm8750_video_native_frame_release(s->native,&s->frame)){failure(s,74,released);break;}
+          }else if(const int released=sm8750_video_native_frame_release_ext(s->native,&s->frame,0,-1,false)){failure(s,74,released);break;}
           if(s->tiles)emitTile(s,unsigned(fIdx),0,false);else emitFrame(s,0);
-        }else if(s->frame.index<sm8750video::stream::Raws&&s->zcRaw[s->frame.index].active){
+        }else if(s->externalRaw){
+          if(s->frame.index>=sm8750video::stream::Raws||!s->zcRaw[s->frame.index].active||
+             s->zcRaw[s->frame.index].slot!=s->frame.zeroCopySlot){failure(s,75,kBadData);break;}
           auto &zr=s->zcRaw[s->frame.index];
-          if((zr.direct&&zr.slot!=s->frame.zeroCopySlot)||(!zr.direct&&s->frame.zeroCopySlot>=0)){failure(s,75,kBadData);break;}
           uint8_t zcUuid[16];memcpy(zcUuid,zr.uuid,16);
-          if(zr.direct){
-            const int released=sm8750_video_native_frame_release_ext(s->native,&s->frame,0,-1,false);
-            sm8750video::vtsurface::release(zr.surface);
-            zr={};
-            if(released){failure(s,74,released);break;}
-            ++s->zcFrames;
-            emitFrame(s,0,zcUuid);
-          }else{
-            const uint64_t copyStart=nowUs();
-            const bool ok=copyFrame(s,s->frame,zr.surface);
-            if(ok){
-              const uint64_t copyUs=nowUs()-copyStart;
-              ++s->copyFrames;s->copyTotalUs+=copyUs;if(copyUs>s->copyMaxUs)s->copyMaxUs=copyUs;
-            }
-            sm8750video::vtsurface::release(zr.surface);
-            zr={};
-            const int released=sm8750_video_native_frame_release_ext(s->native,&s->frame,0,-1,false);
-            if(released){failure(s,74,released);break;}
-            emitFrame(s,ok?0:kDecodeError,zcUuid);
-          }
+          const int released=sm8750_video_native_frame_release_ext(s->native,&s->frame,0,-1,false);
+          sm8750video::vtsurface::release(zr.surface);
+          zr={};
+          if(released){failure(s,74,released);break;}
+          ++s->zcFrames;
+          emitFrame(s,0,zcUuid);
         }else if(s->tiles){
           if(s->frame.zeroCopySlot>=0){failure(s,75,kBadData);break;}
           const uint64_t copyStart=nowUs();
@@ -484,61 +480,28 @@ void worker(void *arg,wait_result_t){
             const uint64_t copyUs=nowUs()-copyStart;
             ++s->copyFrames;s->copyTotalUs+=copyUs;if(copyUs>s->copyMaxUs)s->copyMaxUs=copyUs;
           }
-          const int released=sm8750_video_native_frame_release_ext(s->native,&s->frame,0,-1,false);
+          const int released=sm8750_video_native_frame_release(s->native,&s->frame);
           if(released){failure(s,74,released);break;}
           emitTile(s,unsigned(fIdx),ok?0:kDecodeError,ok);
         }else{
           if(s->frame.zeroCopySlot>=0){failure(s,75,kBadData);break;}
-          uint64_t dbufTok=s->currentToken;
-          IOLockLock(s->lock);
-          if(fIdx>=0&&!s->frameDbufSent[fIdx]){
-            s->frameDbufSent[fIdx]=true;
-          }else{
-            dbufTok=0;
-            int bestIdx=-1;uint64_t bestSerial=UINT64_MAX;
-            for(unsigned i=0;i<sm8750video::stream::Credits;++i){
-              const auto &lf=s->frames.frames[i];
-              if((lf.phase==sm8750video::stream::Phase::Queued||lf.phase==sm8750video::stream::Phase::SyncQueued||
-                  lf.phase==sm8750video::stream::Phase::Submitted)&&
-                 !(lf.flags&2)&&!s->frameDbufSent[i]&&!s->inputs[i].dropNoOutput&&lf.serial<bestSerial){
-                bestSerial=lf.serial;bestIdx=int(i);
-              }
-            }
-            if(bestIdx>=0){s->frameDbufSent[bestIdx]=true;dbufTok=s->frames.frames[bestIdx].token;}
-          }
-          IOLockUnlock(s->lock);
-          if(dbufTok){
-            sendDbuf(s,dbufTok);
-          }else{
-            failure(s,75,kBadState);break;
-          }
+          sendDbuf(s,s->currentToken);
         }
       }
     }
-    if(s->zcReady&&!s->current&&!s->zcDbufPending&&!s->frame.hasFrame()){
+    unsigned activeZcRaw=0;
+    if(s->externalRaw)for(const auto &zr:s->zcRaw)activeZcRaw+=zr.active;
+    if(s->externalRaw&&s->zcReady&&!s->current&&!s->zcDbufPending&&!s->frame.hasFrame()){
       const int freeIdx=sm8750_video_native_raw_free_index(s->native);
       if(freeIdx>=0){
         IOLockLock(s->lock);
-        int pickIdx=-1;uint64_t pickSerial=UINT64_MAX,pickTok=0;bool pickNoOut=false;
-        for(unsigned i=0;i<sm8750video::stream::Credits;++i){
-          const auto &f=s->frames.frames[i];
-          if((f.phase==sm8750video::stream::Phase::Queued||f.phase==sm8750video::stream::Phase::SyncQueued||
-              f.phase==sm8750video::stream::Phase::Submitted)&&!s->frameDbufSent[i]&&!s->inputs[i].dropNoOutput&&f.serial<pickSerial){
-            pickSerial=f.serial;pickIdx=int(i);pickTok=f.token;pickNoOut=(f.flags&2)!=0||s->tiles; // a tile's place is known: no Dbuf
-          }
-        }
-        if(pickIdx>=0){
-          s->frameDbufSent[pickIdx]=true;
-          if(!pickNoOut){s->zcDbufPending=true;s->zcDbufToken=pickTok;s->zcDbufFrameIdx=pickIdx;}
-        }
+        const int pickIdx=sm8750video::stream::nextExternalDbufFrame(
+            s->frames.frames,s->frameDbufSent,[&](unsigned i){return s->inputs[i].dropNoOutput;},activeZcRaw);
+        uint64_t pickTok=0;const bool useSpare=pickIdx>=0&&s->zcSpareCount>0;
+        if(pickIdx>=0&&!useSpare){s->frameDbufSent[pickIdx]=true;pickTok=s->frames.frames[pickIdx].token;s->zcDbufPending=true;}
         IOLockUnlock(s->lock);
-        if(pickIdx>=0){
-          progress=true;
-          if(pickNoOut){
-            const int rrc=sm8750_video_native_raw_requeue(s->native,uint32_t(freeIdx),0,-1);
-            if(rrc){failure(s,74,rrc);break;}
-          }else if(!sendDbuf(s,pickTok)){s->zcDbufPending=false;s->zcDbufToken=0;s->zcDbufFrameIdx=-1;break;}
-        }
+        if(useSpare){progress=true;if(!bindSpareRaw(s,freeIdx))break;++activeZcRaw;}
+        else if(pickIdx>=0){progress=true;if(!sendDbuf(s,pickTok)){s->zcDbufPending=false;break;}}
       }
     }
     // A dropped initial RASL frame completes with a null image without HFI or Dbuf; EBD frees DMA input,
@@ -559,7 +522,7 @@ void worker(void *arg,wait_result_t){
         queued->phase=sm8750video::stream::Phase::Delivering;
         s->current=true;s->currentAccepted=true;s->currentToken=queued->token;
       }
-    }else if(chosen>=0&&s->zcReady&&!(queued->flags&2)&&!s->frameDbufSent[chosen]){
+    }else if(chosen>=0&&s->externalRaw&&s->zcReady&&!activeZcRaw&&!s->zcDbufPending){
       chosen=-1;
     }
     IOLockUnlock(s->lock);
@@ -575,7 +538,6 @@ void worker(void *arg,wait_result_t){
         IOFree(in.bytes,in.allocBytes);in={};
         IOLockLock(s->lock);if(!s->stopping)record.phase=sm8750video::stream::Phase::Submitted;IOLockUnlock(s->lock);
         if(!s->zcReady){
-          if(!sm8750_video_native_zerocopy_init(s->native)){failure(s,70,kNoMemory);break;}
           sm8750video::native::Layout l;
           if(!sm8750_video_native_layout(s->native,&l)){failure(s,70,kBadState);break;}
           const auto wantA=sm8750video::zerocopy::directAttributes(l.width,l.height,l.codedWidth,l.codedHeight,l.bitdepth);
@@ -682,11 +644,11 @@ void worker(void *arg,wait_result_t){
   }
   s->frames.cancel();IOLockUnlock(s->lock);
   sm8750_video_native_cancel(s->native);
-  if(s->frame.hasFrame())sm8750_video_native_frame_release(s->native,&s->frame);
+  if(s->frame.hasFrame())sm8750_video_native_frame_release_ext(s->native,&s->frame,0,-1,false);
   s->closeError=sm8750_video_native_close(s->native);
   releaseSurfaces(s);
   IOLog("Sm8750VideoVT: surface final lookups %u refused %u\n",s->surfaceLookups,s->surfaceRefusals);
-  s->zcReady=false;s->zcDbufPending=false;s->zcDbufToken=0;s->zcDbufFrameIdx=-1;
+  s->zcReady=false;s->zcDbufPending=false;
   for(unsigned i=0;i<sm8750video::stream::Credits;++i)s->frameDbufSent[i]=false;
   for(auto &in:s->inputs)if(in.bytes){IOFree(in.bytes,in.allocBytes);in={};}
   if(finish){Header h;h.type=s->finishType;h.request=finishID;memcpy(h.uuid,s->uuid,16);status(s->client,h,kDecodeError);}
@@ -751,20 +713,21 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n,bool tiles) {
     w.header(cc("TDsr"),0,s->uuid,0);w.plist(cc(",cba"),*p,cba);w.plist(cc(",tdr"),*p,tdr);delete p;
     if(!w.ok())return kNoMemory;
   }
+  const bool externalRaw=!tiles&&s->config.s.left==0&&s->config.s.top==0;
   const int rc=sm8750_video_native_open(&s->native);if(rc)return rc==-16?kNotAvailableNow:kDecodeError;
-  if(const int prc=sm8750_video_native_prepare(s->native,&s->config)){
+  if(const int prc=sm8750_video_native_prepare(s->native,&s->config,externalRaw)){
     s->closeError=sm8750_video_native_close(s->native);s->native=0;return prc==-16?kNotAvailableNow:kDecodeError;
   }
   const auto initAttr=sm8750video::zerocopy::directAttributes(s->config.s.width,s->config.s.height,
                                                              s->config.s.codedWidth,s->config.s.codedHeight,s->config.depth);
   s->dpbaExtRight=initAttr.extendedPixelsRight;
   s->dpbaExtBottom=initAttr.extendedPixelsBottom;
-  s->tiles=tiles;s->started=true;s->workerRunning=true;thread_t t=nullptr;
+  s->tiles=tiles;s->externalRaw=externalRaw;s->started=true;s->workerRunning=true;thread_t t=nullptr;
   if(kernel_thread_start(worker,s,&t)!=KERN_SUCCESS){s->workerRunning=false;s->stopping=true;s->closeError=sm8750_video_native_close(s->native);s->native=0;return kNoMemory;}
   thread_deallocate(t);
   if(tiles)send(s->client,w,requirements);else attributes(s,s->config.s.codedWidth,s->config.s.codedHeight);
-  IOLog("Sm8750VideoVT V11: %s native session %u %ux%u codec %08x profile %u level %u depth %u\n",tiles?"dsts tile":"dsta",
-        s->native,s->config.s.width,s->config.s.height,s->config.format(),s->config.s.profile,s->config.s.level,s->config.depth);
+  IOLog("Sm8750VideoVT V11: %s native session %u %ux%u codec %08x profile %u level %u depth %u external-raw %u\n",tiles?"dsts tile":"dsta",
+        s->native,s->config.s.width,s->config.s.height,s->config.format(),s->config.s.profile,s->config.s.level,s->config.depth,unsigned(externalRaw));
   return 0;
 }
 int admit(Session *s,uint64_t request,contract::InputReport &r,sm8750video::vtsurface::Caller &canvas){

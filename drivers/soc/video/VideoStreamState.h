@@ -79,6 +79,28 @@ inline void completeHeldReply(Record &f, const HeldReplyPlan &plan, bool sent) {
   // admission reply was both planned and actually delivered on the transport.
   if (!plan.admit || !sent) f.phase = Phase::Emitted;
 }
+// Pick the next in-flight frame whose token should request a Dbuf IOSurface in an external-RAW session.
+// Visible frames (!(flags & 2)) demand one active surface each; when only DoNotOutputFrame (flags & 2)
+// frames are pending, one recycled external surface serves Port 2 without arena RAW backing.
+template <class Dropped>
+inline int nextExternalDbufFrame(const Record (&frames)[Credits], const bool (&dbufSent)[Credits],
+                                 Dropped &&isDropped, unsigned activeRaw) {
+  unsigned visible = 0, noOut = 0;
+  int pick[4] = {-1, -1, -1, -1};
+  uint64_t ser[4] = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
+  for (unsigned i = 0; i < Credits; ++i) {
+    const auto &f = frames[i];
+    if ((f.phase != Phase::Queued && f.phase != Phase::SyncQueued && f.phase != Phase::Submitted) || isDropped(i))
+      continue;
+    const unsigned g = (f.flags & 2) ? 2u : 0u;
+    ++(g ? noOut : visible);
+    if (!dbufSent[i] && f.serial < ser[g]) { ser[g] = f.serial; pick[g] = int(i); }
+    if (f.serial < ser[g + 1]) { ser[g + 1] = f.serial; pick[g + 1] = int(i); }
+  }
+  if (activeRaw >= (visible ? visible : (noOut ? 1u : 0u))) return -1;
+  for (int p : pick) if (p >= 0) return p;
+  return -1;
+}
 struct Ledger {
   Record frames[Credits] = {};
   bool inputOwned[Inputs] = {}, rawHeld[Raws] = {};
