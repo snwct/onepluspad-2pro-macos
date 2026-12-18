@@ -385,6 +385,7 @@ static void hostWrite (unsigned offset, uint32_t value)
   __asm__ volatile ("dsb sy" ::: "memory");
 }
 
+static void hostManualHibern8Notify (bool on);
 #include "RootQueue.h"
 
 // Completion interrupt, async engine, DMA cache, and CPU QoS hooks of RootCommands.h / RootPower.h; defined after them.
@@ -407,6 +408,8 @@ static void hostCpuQosEnd (void);
 static void hostCpuQosQuiesce (void);
 static void hostCpuQosResume (void);
 static void hostAccountStoreOp (bool write, uint64_t t0);
+static uint32_t hostFatalStatusMask (void);
+static void hostAutoHibern8Notify (bool on);
 // The error handler (after RootPower.h).
 static bool hostAsyncRecovering (void);
 static bool hostRecoverOwner (void);
@@ -421,7 +424,7 @@ static uint64_t hostMicros (uint64_t ticks)
 }
 #include "RootCommands.h"
 
-// UniXNU-piano: the power contract's UFS side (RootPower.h: native-ufs-suspend=1, native-ufs-ahit=MS) and its port.
+// The power contract's UFS side (RootPower.h: native-ufs-suspend=1, runtime Auto-Hibern8) and its port.
 static void hostPowerLog (const char *format, ...) __attribute__((format(printf, 1, 2)));
 static void hostPowerLog (const char *format, ...)
 {
@@ -585,6 +588,20 @@ static XnuUfsAsyncPort gUfsAsyncPort;
 static UfsAsyncEngine<UfsSdbQueue<XnuUfsMmio>, XnuUfsAsyncPort> gAsyncEngine (gUfsQueue, gUfsAsyncPort);
 
 static bool hostInterruptMode (void) { return gIrqMode && !hostRecoverOwner (); }
+static uint32_t hostFatalStatusMask (void)
+{
+  return ufsFatalStatusMask (gAsyncEngine.isAutoHibern8 (), gAsyncEngine.isManualHibern8 ());
+}
+static void hostAutoHibern8Notify (bool on)
+{
+  if (gIrqLock) gAsyncEngine.setAutoHibern8 (on, gIrqMode);
+  else gAsyncEngine.setAutoHibern8Unlocked (on);
+}
+static void hostManualHibern8Notify (bool on)
+{
+  if (gIrqLock) gAsyncEngine.setManualHibern8 (on, gIrqMode);
+  else gAsyncEngine.setManualHibern8Unlocked (on);
+}
 static bool hostAsyncSubmit (const UfsSlot &slot, uint64_t deadline, UfsAsyncCallback cb, void *ctx)
 {
   return gAsyncEngine.submit (slot.index, slot.entry, deadline, cb, ctx);
@@ -707,8 +724,18 @@ static bool hostRecoverRun (const char *reason)
   const char *step = "", *why = "";
   bool stopped = false;
   unsigned attempts = 0;
+  if (gIrqLock) gAsyncEngine.setAutoHibern8 (false, false);
+  else gAsyncEngine.setAutoHibern8Unlocked (false);
   const bool ok = ufs_reset::resetAndRestore (port, gLinkSnapshot, &step, &why, &stopped, &attempts);
-  if (ok && gPower.ahitRuntime) hostWrite (0x18, gPower.ahitRuntime);
+  bool ahitRestored = false;
+  if (ok && gPower.ahitRuntime) {
+    hostWrite (0x20, kUfsHibern8Status);
+    hostWrite (0x18, gPower.ahitRuntime);
+    ahitRestored = read32 (gHost.hc, 0x18) == gPower.ahitRuntime;
+    if (!ahitRestored) hostWrite (0x18, 0);
+  }
+  if (gIrqLock) gAsyncEngine.setAutoHibern8 (ahitRestored, false);
+  else gAsyncEngine.setAutoHibern8Unlocked (ahitRestored);
   if (gSlotPool.count == 1) {
     memcpy (slot.utrd, saved, 32);
     memcpy (slot.ucd, saved + 32, kUcdStride);
@@ -1084,9 +1111,8 @@ static bool hostBringUp (const char **why)
              unsigned (__builtin_popcount (gLinkSnapshot.localOk)), ufs_reset::kLocals, unsigned (__builtin_popcount (gLinkSnapshot.peerOk)),
              ufs_reset::kPeers);
       hostEnableInterrupt ();
-      // UniXNU-piano: native-ufs-ahit=MS, the runtime auto-hibernate timer (RootPower.h); without it AHIT stays 0 as hostWakeLink left it.
-      uint32_t ahitMs = 0;
-      if (PE_parse_boot_argn ("native-ufs-ahit", &ahitMs, sizeof (ahitMs))) hostAutoHibernateStart (ahitMs);
+      // Default 150 ms runtime Auto-Hibern8 (AHIT 0xc96, Linux drivers/ufs/core/ufshcd.c).
+      hostAutoHibernateStart ();
       return true;
     }
     if (gHost.down) break;

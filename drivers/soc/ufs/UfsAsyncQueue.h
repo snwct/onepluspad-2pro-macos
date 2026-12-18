@@ -7,12 +7,20 @@
 
 enum : uint32_t {
   kUfsIrqUtrcs = 0x1U,             // IS/IE bit 0: UTP Transfer Request Completion Status
+  kUfsIrqHibern8 = 0x60U,          // UFSHCD_UIC_HIBERN8_MASK: UHXS (bit 5) | UHES (bit 6) (Linux include/ufs/ufshci.h)
   kUfsIrqFatal = 0x71880U,         // INT_FATAL_ERRORS (Linux include/ufs/ufshci.h)
   kUfsIrqEnableMask = kUfsIrqUtrcs | kUfsIrqFatal,
   kUfsScsiTimeoutUs = 30000000U,   // 30 s, matching Linux SD_TIMEOUT
   kUfsOcsInvalid = 0x0FU,          // OCS_INVALID_COMMAND_STATUS (Linux include/ufs/ufshci.h)
   kUfsMaxSlots = 32U,
 };
+
+// Linux drivers/ufs/core/ufshcd.c (ufshcd_is_auto_hibern8_error): unexpected UHES/UHXS with AH8 active
+// and no manual DME_HIBERNATE_ENTER/EXIT UIC command running indicates an Auto-Hibern8 error.
+static inline bool ufsAsyncAutoHibern8Error (uint32_t is, bool autoHibern8, bool manualHibern8)
+{
+  return autoHibern8 && !manualHibern8 && (is & kUfsIrqHibern8) != 0;
+}
 
 enum : int {
   kUfsAsyncOk = 0,
@@ -93,7 +101,7 @@ struct UfsSdbQueue {
   void submit (uint32_t entry) { mmio.write32 (0x58, 1U << entry); }
   uint32_t readInterruptStatus () { return mmio.read32 (0x20); }
   void ackTransferCompletion () { mmio.write32 (0x20, kUfsIrqUtrcs); }
-  void enableInterrupts () { mmio.write32 (0x24, kUfsIrqEnableMask); }
+  void enableInterrupts (uint32_t mask = kUfsIrqEnableMask) { mmio.write32 (0x24, mask); }
   void maskInterrupts () { mmio.write32 (0x24, 0); }
   uint32_t completedMask (uint32_t outstanding) { return outstanding & ~mmio.read32 (0x58); }
 };
@@ -190,10 +198,17 @@ class UfsAsyncEngine {
   uint64_t armedDeadline = 0;
   bool down = false;         // a recovery failed: the transport is down
   bool recovering = false;   // a recovery runs: the interrupt is masked, new commands are held
+  bool autoHibern8 = false;  // AHIT != 0: monitor unexpected IS.UHES / IS.UHXS
+  bool manualHibern8 = false; // manual DME_HIBERNATE_ENTER/EXIT UIC command in progress
   int8_t entryToSlot[32];
   SlotState slots[kUfsMaxSlots];
   UfsAsyncCompletion ready[kReadyCap];
   unsigned readyHead = 0, readyTail = 0;
+
+  uint32_t activeIrqMaskLocked () const
+  {
+    return kUfsIrqEnableMask | ((autoHibern8 && !manualHibern8) ? kUfsIrqHibern8 : 0U);
+  }
 
   void pushReadyLocked (const UfsAsyncCompletion &item)
   {
@@ -359,6 +374,8 @@ public:
     armedDeadline = 0;
     __atomic_store_n (&down, false, __ATOMIC_RELEASE);
     __atomic_store_n (&recovering, false, __ATOMIC_RELEASE);
+    __atomic_store_n (&autoHibern8, false, __ATOMIC_RELEASE);
+    __atomic_store_n (&manualHibern8, false, __ATOMIC_RELEASE);
     readyHead = 0;
     readyTail = 0;
     for (unsigned i = 0; i < 32; ++i) entryToSlot[i] = -1;
@@ -369,7 +386,35 @@ public:
 
   bool isDown () const { return __atomic_load_n (&down, __ATOMIC_ACQUIRE); }
   bool isRecovering () const { return __atomic_load_n (&recovering, __ATOMIC_ACQUIRE); }
+  bool isAutoHibern8 () const { return __atomic_load_n (&autoHibern8, __ATOMIC_ACQUIRE); }
+  bool isManualHibern8 () const { return __atomic_load_n (&manualHibern8, __ATOMIC_ACQUIRE); }
   uint32_t outstandingMask () const { return __atomic_load_n (&outstanding, __ATOMIC_ACQUIRE); }
+
+  void setAutoHibern8 (bool on, bool updateIe = true)
+  {
+    port.lockIrq ();
+    __atomic_store_n (&autoHibern8, on, __ATOMIC_RELEASE);
+    if (updateIe && !down && !recovering) queue.enableInterrupts (activeIrqMaskLocked ());
+    port.unlockIrq ();
+  }
+
+  void setAutoHibern8Unlocked (bool on)
+  {
+    __atomic_store_n (&autoHibern8, on, __ATOMIC_RELEASE);
+  }
+
+  void setManualHibern8 (bool on, bool updateIe = true)
+  {
+    port.lockIrq ();
+    __atomic_store_n (&manualHibern8, on, __ATOMIC_RELEASE);
+    if (updateIe && !down && !recovering) queue.enableInterrupts (activeIrqMaskLocked ());
+    port.unlockIrq ();
+  }
+
+  void setManualHibern8Unlocked (bool on)
+  {
+    __atomic_store_n (&manualHibern8, on, __ATOMIC_RELEASE);
+  }
 
   // Cancel any armed timeout (suspend / stop only; never needed on hot completion path).
   void disarmTimeout ()
@@ -420,9 +465,9 @@ public:
       return 0;
     }
     for (unsigned loops = 0; loops < maxSlots; ++loops) {
-      const uint32_t is = queue.readInterruptStatus () & kUfsIrqEnableMask;
+      const uint32_t is = queue.readInterruptStatus () & activeIrqMaskLocked ();
       if (!is) break;
-      if (is & kUfsIrqFatal) {
+      if ((is & kUfsIrqFatal) || ufsAsyncAutoHibern8Error (is, autoHibern8, manualHibern8)) {
         // The fatal IS bits stay set as the handler's evidence; IE masked deasserts the level line.
         beginRecoveryLocked (kUfsAsyncFatal, reapTick, d, &cbCount);
         started = true;
@@ -573,7 +618,7 @@ public:
     requeued += preps;
     ++recovered;
     __atomic_store_n (&recovering, false, __ATOMIC_RELEASE);
-    queue.enableInterrupts ();
+    queue.enableInterrupts (activeIrqMaskLocked ());
     port.unlockIrq ();
     deliver (d, 0);
     if (rung) rearm ();
