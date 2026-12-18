@@ -3,12 +3,21 @@
 // qian, 2026-10-23: NativeUfs: erhai UFS reads work (identity stage-1 SMMU context, Hibern8 exit)
 // Plan before any SMMU write. Interface register facts: ARM SMMUv2.
 #include "Erhai.h"
+#include "SmmuAsid.h"
 struct UfsSmmuPlan {
   unsigned slot = 0xffffffffU, bank = 0, pages = 0;
   uint32_t smr = 0, s2cr = 0;
   bool reuse = false; // The existing stream already selects the candidate bank.
   const char *error = nullptr;
 };
+// ARM SMMUv2 (IHI 0062D.c): with TCR2.AS=0 (8-bit ASID) and shared ASID space
+// (ASIDPNE=0 on this apps SMMU), assign each stage-1 bank its own bank index.
+static constexpr uint32_t ufsSmmuAsid(unsigned bank) { return bank & 0xffU; }
+static constexpr uint32_t ufsSmmuTtbr0Hi(uint64_t tablePhys, unsigned bank)
+{
+  return (static_cast<uint32_t>(tablePhys >> 32) & 0xffffU) | (ufsSmmuAsid(bank) << 16);
+}
+static constexpr uint32_t ufsSmmuTtbr1Hi(unsigned bank) { return ufsSmmuAsid(bank) << 16; }
 // ARM IHI 0062D.c sections 1.6 and 3.7: VA64=0 still rejects inputs above
 // 32 bits with SCTLR.M=0. With VA64=1 the bypass range is bounded by all
 // three hardware widths, not TCR2.PASize (which only limits translation).
@@ -77,7 +86,10 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
                                 (read(0x1800 + 4 * p.bank) & ~1U)))) {
     p.error = "reserved context bank not bypass"; return p;
   }
-  if (p.slot == 0xffffffffU) p.error = "no free stream-match group";
+  if (p.slot == 0xffffffffU) { p.error = "no free stream-match group"; return p; }
+  if (sm8750smmu::smmuAsidInUse(p.pages, banks, p.bank, ufsSmmuAsid(p.bank), read)) {
+    p.error = "ASID held by active S1 bank"; return p;
+  }
   return p;
 }
 
@@ -94,7 +106,7 @@ static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Re
   // "conflicting" is retried too: our own stream may already sit on a lower bank from an earlier run that had to fall back.
   auto retryable = [](const char *e) {
     return !__builtin_strcmp(e, "reserved context bank already used") || !__builtin_strcmp(e, "reserved context bank not bypass") ||
-           !__builtin_strcmp(e, "conflicting UFS stream mapping");
+           !__builtin_strcmp(e, "conflicting UFS stream mapping") || !__builtin_strcmp(e, "ASID held by active S1 bank");
   };
   if (!retryable(first.error)) return first;
   for (unsigned attempt = 1; attempt < kBankAttempts; ++attempt) {

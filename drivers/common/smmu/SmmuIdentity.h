@@ -9,6 +9,7 @@
 #pragma once
 #include <stdint.h>
 #include <DramStage1.h>
+#include "SmmuAsid.h"
 
 namespace sm8750usbhost {
 constexpr uint32_t kCbSctlr=0, kCbTcr2=0x10, kCbTtbr0=0x20, kCbTtbr1=0x28, kCbTcr=0x30,
@@ -44,14 +45,7 @@ template<class Read> const char *identityOwners(const IdentityPlan &p, Read rd, 
     if((smr&0x80000000u) && (identityCovers(smr,0x40) || (s2cr&kS2crFields)==p.bank))
       return "SID or bank acquired another owner";
   }
-  for(unsigned b=0;b<p.banks;++b) {
-    if(b==p.bank) continue;
-    const uint32_t cb=(p.pages+b)*4096,sctlr=rd(cb),cbar=rd(0x1000+4*b);
-    mix(sctlr);mix(cbar);
-    if(!(sctlr&1) || !((cbar>>16)&3)) continue;
-    const uint32_t a=rd(cb+0x24),z=rd(cb+0x2c);mix(a);mix(z);
-    if((a>>16)==p.asid || (z>>16)==p.asid) return "ASID held by active S1 bank";
-  }
+  if(sm8750smmu::smmuAsidInUse(p.pages,p.banks,p.bank,p.asid,rd,mix)) return "ASID held by active S1 bank";
   return nullptr;
 }
 template<class Read> IdentityPlan planSmmuIdentity(uint16_t stream,uint64_t bytes,Read rd) {
