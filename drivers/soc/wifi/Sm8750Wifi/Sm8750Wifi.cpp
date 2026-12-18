@@ -325,10 +325,11 @@ void readArgs()
   // +8 s and +20 s the services whose shutdown is not acknowledged yet and those with a power change in progress: macOS's own
   // "Halt/Restart Timed Out" (30 s, every reboot of the 27.3 line, with or without this driver) names nothing.
   gArgs.haltWatch = bootArg("sm8750-wifi-haltwatch", 0);
-  // For daily use on battery (boot 10q): sm8750-wifi-ps=1 turns the station's power save on once the port is open (it dozes
-  // between beacons after sm8750-wifi-psidle=MS without traffic, default 200); the root-only sysctl machdep.sm8750_wifi_ps
-  // turns it on (1) or off (0) at run time, each change logged.
-  gArgs.ps = bootArg("sm8750-wifi-ps", 0) ? 1 : 0;
+  // Station power save (Linux ath12k/wifi7/hw.c supports_sta_ps on WCN7850/7860, ath12k/mac.c ath12k_mac_vif_setup_ps,
+  // and cfg80211 WIPHY_FLAG_PS_ON_BY_DEFAULT): enabled by default once the port is open (dozing between beacons after
+  // sm8750-wifi-psidle=MS without traffic, default 200 ms) and paused while concurrent AWDL (vdev 1) is active.
+  // Override with sm8750-wifi-ps=0 or machdep.sm8750_wifi_ps=0.
+  gArgs.ps = bootArg("sm8750-wifi-ps", 1) ? 1 : 0;
   gArgs.psIdleMs = bootArg("sm8750-wifi-psidle", 200);
   if (!gArgs.psIdleMs || gArgs.psIdleMs > 10000) gArgs.psIdleMs = 200;
   // sm8750-wifi-phy=N (boot 10r): the most wanted PHY of a join: 0 legacy (every level up to 10q: TCP about 24 Mbit/s, the 54 Mbit/s
@@ -5772,8 +5773,12 @@ __attribute__((noinline)) void psTurn()
     gPs.applied = 0;
     gPs.step = 0;
   }
-  const uint32_t want = __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE) ? 1u : 0u;
-  if (want == gPs.applied && gPs.step == 0) return;
+  const bool awdlActive = gAwdlBridge && gAwdlBridge->state != AwdlState::Off;
+  const uint32_t want = (!awdlActive && __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE)) ? 1u : 0u;
+  if (want == gPs.applied) {
+    if (!want) gPs.step = 0;
+    if (gPs.step == 0) return;
+  }
   WmiWriter w;
   uint32_t n = 0;
   if (want && gPs.step == 0)
@@ -5795,8 +5800,9 @@ __attribute__((noinline)) void psTurn()
   gPs.step = 0;
   gPs.applied = want;
   ++gPs.changes;
-  note("level 8: power save %s (the station's mode %u%s), association generation %u, change %u (machdep.sm8750_wifi_ps)",
-       want ? "on" : "off", want, want ? ", dozing after the inactivity time" : "", gPs.generation, gPs.changes);
+  note("level 8: power save %s (the station's mode %u%s), association generation %u, change %u (%s)",
+       want ? "on" : "off", want, want ? ", dozing after the inactivity time" : "", gPs.generation, gPs.changes,
+       awdlActive ? "AWDL active" : "machdep.sm8750_wifi_ps");
 }
 
 // The counters, in lines short enough for the console (boot 10e: the console and the kernel log cut a line at about 250
