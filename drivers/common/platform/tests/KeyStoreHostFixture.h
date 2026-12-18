@@ -626,13 +626,14 @@ struct ccrng_state {
 namespace host_ccec {
 inline const ccec_cp kCp256{"prime256v1", 32};
 inline const ccec_cp kCp384{"secp384r1", 48};
+inline const ccec_cp kCp521{"secp521r1", 66};
 inline ccrng_state gRng{1};
 
 struct Ctx {
     const ccec_cp *cp;
-    uint8_t pub[97];
+    uint8_t pub[133];
     size_t pubLen;
-    uint8_t priv[48];
+    uint8_t priv[66];
     size_t privLen;
 };
 
@@ -669,6 +670,7 @@ inline EVP_PKEY *makeKey(const ccec_cp *cp, const uint8_t *pub, size_t pubLen, c
 extern "C" {
 inline const struct ccec_cp *ccec_cp_256(void) { return &host_ccec::kCp256; }
 inline const struct ccec_cp *ccec_cp_384(void) { return &host_ccec::kCp384; }
+inline const struct ccec_cp *ccec_cp_521(void) { return &host_ccec::kCp521; }
 inline struct ccrng_state *ccrng(int *error)
 {
     if (error)
@@ -685,7 +687,7 @@ inline int ccec_compact_generate_key(const struct ccec_cp *cp, struct ccrng_stat
         EVP_PKEY *pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", cp->group);
         if (!pkey)
             return -1;
-        uint8_t pub[97]{};
+        uint8_t pub[133]{};
         size_t pubLen = 0;
         BIGNUM *bn = nullptr;
         const bool ok = EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pub, sizeof(pub), &pubLen) == 1 &&
@@ -732,7 +734,7 @@ inline int ccec_x963_import_pub(const struct ccec_cp *cp, size_t in_len, const u
         return -1;
     EVP_PKEY_CTX *chk = EVP_PKEY_CTX_new_from_pkey(nullptr, pkey, nullptr);
     auto *ctx = static_cast<host_ccec::Ctx *>(key);
-    uint8_t pub[97]{};
+    uint8_t pub[133]{};
     size_t pubLen = 0;
     const bool ok = chk && EVP_PKEY_public_check(chk) == 1 &&
                     EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pub, sizeof(pub), &pubLen) == 1 &&

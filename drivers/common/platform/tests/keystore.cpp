@@ -496,7 +496,9 @@ int main()
         assert(unlockDevice(lw, -3, nullptr) == kIOReturnNotPermitted);
         assert(unlockDevice(lw, -3, "") == kIOReturnNotPermitted);
         assert(unlockDevice(lw, -3, "wrong") == kIOReturnNotPermitted);
-        assert(unlockDevice(lw, -3, "secret", 1) == kIOReturnNotPermitted);
+        // An ACM-tagged request still verifies the supplied password before unlocking.
+        assert(unlockDevice(lw, -3, "secret", 1) == kIOReturnSuccess && lockState(widgets, -3) == kUnlocked);
+        assert(lockDevice(lw, -3, true) == kIOReturnSuccess);
         assert(lockState(widgets, -3) == kLocked);
         assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess && lockState(widgets, -3) == kUnlocked);
 
@@ -1528,7 +1530,7 @@ int main()
     }
 
     // 8. Software EC reference keys (selector 43): gated on access-keychain-keys or sik.access;
-    //    supports P-256 / P-384 oc/osgn/ock/odel/ovk/oskc; strictly rejects hardware attestation ops.
+    //    supports P-256 / P-384 / P-521 oc/osgn/ock/odel/ovk/oskc; strictly rejects hardware attestation ops.
     {
         auto refDict = [](const std::vector<std::pair<std::string, std::vector<uint8_t>>> &rawEntries) {
             std::vector<std::vector<uint8_t>> seqs;
@@ -1927,22 +1929,25 @@ int main()
                              out) == kIOReturnBadArgument);
         }
 
-        // Compact key types kt=5 (P-256 compact) and kt=8 (P-384 compact) create + sign + verify.
-        for (int64_t kt : {int64_t(5), int64_t(8)}) {
+        // Compact key types kt=5 (P-256), kt=8 (P-384), and kt=11 (P-521) create + sign + verify.
+        for (int64_t kt : {int64_t(5), int64_t(8), int64_t(11)}) {
             const bool is384 = (kt == 8);
+            const bool is521 = (kt == 11);
+            const size_t primeBytes = is521 ? 66u : (is384 ? 48u : 32u);
+            const size_t pubBytes = 1 + 2 * primeBytes;
+            const ccec_cp *cp = is521 ? &host_ccec::kCp521 : (is384 ? &host_ccec::kCp384 : &host_ccec::kCp256);
             std::vector<uint8_t> cBlob;
             assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("oc")}, {"kt", derInt(kt)}, {"bc", derInt(7)}}),
                              cBlob) == kIOReturnSuccess);
             DerSlice cRkB{}, cRkT{}, cPubB{}, cPubT{};
             assert(derDictLookup(cBlob.data(), cBlob.size(), "rk", found, tag, cRkB, cRkT) && found);
             assert(derDictLookup(cRkT.data, cRkT.len, "pub", found, tag, cPubB, cPubT) && found &&
-                   cPubB.len == (is384 ? 97u : 65u));
-            std::vector<uint8_t> d(is384 ? 48 : 32, 0x5c);
+                   cPubB.len == pubBytes);
+            std::vector<uint8_t> d(primeBytes, 0x5c);
             assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("osgn")}, {"rk", cBlob}, {"d", derOct(d)}}),
                              sigDer) == kIOReturnSuccess);
             assert(unwrapOctet(sigDer, sigRaw));
-            EVP_PKEY *pk = host_ccec::makeKey(is384 ? &host_ccec::kCp384 : &host_ccec::kCp256,
-                                              cPubB.data, cPubB.len, nullptr, 0);
+            EVP_PKEY *pk = host_ccec::makeKey(cp, cPubB.data, cPubB.len, nullptr, 0);
             EVP_PKEY_CTX *vc = EVP_PKEY_CTX_new_from_pkey(nullptr, pk, nullptr);
             assert(pk && vc && EVP_PKEY_verify_init(vc) > 0 &&
                    EVP_PKEY_verify(vc, sigRaw.data(), sigRaw.size(), d.data(), d.size()) == 1);

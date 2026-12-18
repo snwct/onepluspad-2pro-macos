@@ -55,6 +55,7 @@ using ccec_pub_ctx_t = void *;
 
 ccec_const_cp_t ccec_cp_256(void);
 ccec_const_cp_t ccec_cp_384(void);
+ccec_const_cp_t ccec_cp_521(void);
 struct ccrng_state *ccrng(int *error);
 int ccec_compact_generate_key(ccec_const_cp_t cp, struct ccrng_state *rng, ccec_full_ctx_t key);
 int ccec_x963_export(int fullkey, uint8_t *out, ccec_full_ctx_t key);
@@ -1841,13 +1842,13 @@ struct FvDerBuf {
 };
 
 // Software EC reference keys (selector 43, aks_ref_key_*): stateless authenticated blobs keyed from
-// deviceKey / userClassKey using corecrypto P-256 / P-384; hardware attestation ops remain rejected.
+// deviceKey / userClassKey using corecrypto P-256 / P-384 / P-521; hardware attestation ops remain rejected.
 constexpr size_t kMaxRefKeyDerBytes = 8192;   // fits 4 KiB external data + wrapped EC key + DER framing
 constexpr size_t kMaxRefKeyEdBytes = 4096;    // TKLocalSEPRefKey ACL TLV bound
 constexpr size_t kMaxRefKeyDigestBytes = 128; // SHA-256/384/512 digest cap
-constexpr size_t kMaxEcPubBytes = 97;         // 1 + 2 * 48 (P-384 uncompressed X9.63)
-constexpr size_t kMaxEcFullBytes = 145;       // 97 + 48 (P-384 X9.63 fullkey)
-constexpr size_t kMaxEcSigBytes = 128;        // P-384 ASN.1 DER ECDSA max is 104 bytes
+constexpr size_t kMaxEcPubBytes = 133;        // 1 + 2 * 66 (P-521 uncompressed X9.63)
+constexpr size_t kMaxEcFullBytes = 199;       // 133 + 66 (P-521 X9.63 fullkey)
+constexpr size_t kMaxEcSigBytes = 144;        // P-521 ASN.1 DER ECDSA max is 140 bytes
 constexpr size_t kCcecCtxBytes = 512;         // corecrypto ccec_full_ctx_t (208 B for P-384, 304 B for P-521)
 constexpr size_t kRefKeyNonceBytes = 16;
 constexpr size_t kRefKeyMacBytes = SHA256_DIGEST_LENGTH;
@@ -1855,6 +1856,7 @@ constexpr size_t kRefKeyUuidBytes = 16;
 constexpr int64_t kRefKeyVersion = 1;
 constexpr int64_t kRefKeyTypeEc256 = 4, kRefKeyTypeEc256Compact = 5;
 constexpr int64_t kRefKeyTypeEc384 = 7, kRefKeyTypeEc384Compact = 8;
+constexpr int64_t kRefKeyTypeEc521 = 10, kRefKeyTypeEc521Compact = 11;
 constexpr int64_t kRefKeyOptAnonAttest = 0x40;  // TKLocalSEPRefKey anonymous attestation bit
 constexpr uint32_t kRefKeyClassMask = 0x1fu;
 constexpr uint32_t kRefKeyClassWku = 20u;  // AppleSEPKeyStore WKU class (requires com.apple.keystore.class.wku)
@@ -1996,6 +1998,11 @@ bool refKeyCurve(int64_t kt, ccec_const_cp_t &cp, size_t &primeSize)
     if (kt == kRefKeyTypeEc384 || kt == kRefKeyTypeEc384Compact) {
         cp = ccec_cp_384();
         primeSize = 48;
+        return cp != nullptr;
+    }
+    if (kt == kRefKeyTypeEc521 || kt == kRefKeyTypeEc521Compact) {
+        cp = ccec_cp_521();
+        primeSize = 66;
         return cp != nullptr;
     }
     return false;
@@ -2380,8 +2387,9 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             return kIOReturnBadArgument;
         if (!isDeviceBag(args->scalarInput[0]))
             return kAksError;
-        // Only the Secure Enclave can ask AppleCredentialManager whether an ACM context holds the password.
-        if (args->scalarInputCount == 4 && args->scalarInput[3])
+        // An ACM-tagged unlock still needs the password in the software stand-in.  Do not
+        // turn a context-only request into an unlock without a verified secret.
+        if (args->scalarInputCount == 4 && args->scalarInput[3] && args->scalarInput[2] == 0)
             return kIOReturnNotPermitted;
         const uint64_t len = args->scalarInput[2];
         if (len > kMaxSecretBytes)
@@ -2403,7 +2411,13 @@ class AppleKeyStoreUserClient final : public IOUserClient {
                 return kIOReturnNotPermitted;
             }
         }
-        return fDevice->unlock(matched);
+        const IOReturn rc = fDevice->unlock(matched);
+        if (rc == kIOReturnSuccess && matched && fStore) {
+            uint32_t userUid = 0;
+            if (deviceBagUser(args->scalarInput[0], userUid))
+                fStore->setUnlocked(static_cast<uint64_t>(-static_cast<int64_t>(userUid)), true);
+        }
+        return rc;
     }
 
     // aks_change_secret: bag, generation, flags byte, old and new password, KEK, further secret, [option flags];
@@ -2831,8 +2845,17 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             rc = fvUnwrapVerifier(dev, items[2].data, items[2].len, items[1].data, items[1].len, kek);
             if (rc == kIOReturnSuccess)
                 rc = fvUnwrapAccessToken(dev, items[3].data, items[3].len, kek, nullptr);
-            if (rc == kIOReturnSuccess && items[4].len == kAcmHandleBytes)
+            if (rc == kIOReturnSuccess && items[4].len == kAcmHandleBytes) {
                 rc = acmAddPassphraseCredential(items[4].data);
+                if (rc == kIOReturnSuccess) {
+                    uint32_t sessionUid = 0;
+                    if (!fStore || !sessionUser(sessionUid) ||
+                        fStore->setUnlocked(static_cast<uint64_t>(-static_cast<int64_t>(sessionUid)), true) !=
+                            kIOReturnSuccess) {
+                        rc = kAksError;
+                    }
+                }
+            }
             if (rc == kIOReturnSuccess)
                 rc = writeOutput(args, kEmptySeq, sizeof(kEmptySeq));
         }
@@ -2920,7 +2943,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             return kAksError;
         }
         bool unlocked = false;
-        if (!fStore || !fStore->queryUser(targetUid, false, unlocked) || !unlocked)
+        const bool queried = fStore && fStore->queryUser(targetUid, false, unlocked);
+        if (!queried || !unlocked)
             return kAksError;
         scopeUidOut = targetUid;
         return kIOReturnSuccess;
@@ -2958,15 +2982,18 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             return kIOReturnBadArgument;
         ccec_const_cp_t cp = nullptr;
         size_t primeSize = 0;
-        if (!refKeyCurve(meta.keyType, cp, primeSize) || (meta.hasRko && (meta.rko & kRefKeyOptAnonAttest)))
+        if (!refKeyCurve(meta.keyType, cp, primeSize) || (meta.hasRko && (meta.rko & kRefKeyOptAnonAttest))) {
             return kAksUnsupported;
+        }
         const IOReturn bcRc = validateRefKeyClass(meta.bagClass);
-        if (bcRc != kIOReturnSuccess)
+        if (bcRc != kIOReturnSuccess) {
             return bcRc;
+        }
         int rngErr = 0;
         struct ccrng_state *rng = ccrng(&rngErr);
-        if (!rng || rngErr != 0)
+        if (!rng || rngErr != 0) {
             return kAksError;
+        }
         alignas(16) uint8_t fullCtx[kCcecCtxBytes]{};
         uint8_t rawFull[kMaxEcFullBytes]{}, pd[kRefKeyNonceBytes + kMaxEcFullBytes + kRefKeyMacBytes]{};
         size_t pdLen = 0, outLen = 0;
@@ -2976,13 +3003,14 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         meta.pubLen = pubLen;
         read_random(meta.kid, static_cast<unsigned int>(kRefKeyUuidBytes));
         IOReturn rc = kIOReturnSuccess;
-        if (ccec_compact_generate_key(cp, rng, fullCtx) != 0 || ccec_x963_export(1, rawFull, fullCtx) != 0) {
+        const int genRc = ccec_compact_generate_key(cp, rng, fullCtx);
+        const int exportRc = genRc == 0 ? ccec_x963_export(1, rawFull, fullCtx) : -1;
+        if (genRc != 0 || exportRc != 0) {
             rc = kAksError;
         } else {
             memcpy(meta.pub, rawFull, pubLen);
-            rc = refKeyWrap(scopeUid, meta, rawFull, fullLen, pd, pdLen)
-                     ? refKeyEncodeBlob(meta, pd, pdLen, outBuf, outLen)
-                     : kAksError;
+            const bool wrapped = refKeyWrap(scopeUid, meta, rawFull, fullLen, pd, pdLen);
+            rc = wrapped ? refKeyEncodeBlob(meta, pd, pdLen, outBuf, outLen) : kAksError;
             if (rc == kIOReturnSuccess)
                 rc = writeOutput(args, outBuf.data, outLen);
         }
@@ -3085,14 +3113,16 @@ class AppleKeyStoreUserClient final : public IOUserClient {
 
     IOReturn refKeyOp(IOExternalMethodArguments *args) const
     {
-        if (!hasCap(kCapRefKey))
+        if (!hasCap(kCapRefKey)) {
             return kIOReturnNotPermitted;
+        }
         if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 0)
             return kIOReturnBadArgument;
         uint32_t scopeUid = 0;
         IOReturn rc = resolveRefKeyScope(args->scalarInput[0], scopeUid);
-        if (rc != kIOReturnSuccess)
+        if (rc != kIOReturnSuccess) {
             return rc;
+        }
         FvDerBuf inDer;
         rc = inDer.readFromArgs(args, kMaxRefKeyDerBytes);
         if (rc != kIOReturnSuccess)
