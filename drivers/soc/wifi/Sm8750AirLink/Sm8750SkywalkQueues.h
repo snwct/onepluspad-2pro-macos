@@ -38,9 +38,6 @@ public:
   // Reverse-order enable (3 -> 2 -> 1 -> 0) and forward disable (0 -> 1 -> 2 -> 3); call on loop_.
   void enableQueues();
   void disableQueues();
-  // Poll/re-arm stranded TX completions if kTxComplete experienced transient backpressure; call on loop_.
-  bool hasPendingTransmit() const { return __atomic_load_n(&txPending_, __ATOMIC_ACQUIRE) != 0u; }
-  void pokeTransmit();
 
   // Thread-safe RX enqueue helper (safe to invoke from Sm8750Wifi's ladder thread).
   bool enqueueRxParts(const uint8_t dstMac[6], const uint8_t srcMac[6], uint16_t etherTypeHost,
@@ -97,7 +94,6 @@ private:
 
   IOSkywalkPacket *txDone_[kDepth]{};
   uint32_t txDoneCount_ = 0u;
-  uint32_t txPending_ = 0u;
 
   uint32_t rxDelivered_ = 0u;
   uint32_t rxDropped_ = 0u;

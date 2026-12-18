@@ -10,7 +10,6 @@
 
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOLocks.h>
-#include <IOKit/IOTimerEventSource.h>
 #include <net/ethernet.h>
 
 class IO80211Controller;
@@ -24,8 +23,10 @@ public:
   IOReturn activate(IOService *controller, IOWorkLoop *loop, const uint8_t macBytes[6]);
   void retire();
 
-  // Overridden IO80211SkywalkInterface / IO80211VirtualInterface slots (22, 445, 446, 492).
+  // Overridden IO80211SkywalkInterface / IO80211VirtualInterface slots (22, 272, 273, 445, 446, 492).
   void free() override;
+  IOReturn enable(unsigned int flags) override;
+  IOReturn disable(unsigned int flags) override;
   IOSkywalkPacketBufferPool *getTxPacketPool() override;
   IOSkywalkPacketBufferPool *getRxPacketPool() override;
   void configureIfnet() override;
@@ -102,7 +103,6 @@ public:
 
 private:
   static int onTxEthernet(void *context, const uint8_t *frame, uint32_t length);
-  static void onBsdPoll(OSObject *owner, IOTimerEventSource *timer);
   static void onRxDrain(OSObject *owner, IOInterruptEventSource *source, int count);
 
   // Callbacks invoked on Sm8750Wifi's ladder thread (never block or re-enter Sm8750Wifi here).
@@ -112,6 +112,7 @@ private:
   static void onChannelChanged(void *ctx, uint32_t freqMhz, uint8_t channel, uint8_t bwMhz);
   static void onPeerState(void *ctx, const uint8_t mac[6], int active);
 
+  void requestDatapathSync();
   void syncQueuesAndLink();
   void pushRadioConfig(bool active = true);
   void pushSyncFrame();
@@ -130,10 +131,7 @@ private:
   IOLock *rxLock_ = nullptr;
   sm8750_airlink::ActionRxRing *rxRing_ = nullptr;
   IOInterruptEventSource *rxWake_ = nullptr;
-  IOTimerEventSource *bsdPollTimer_ = nullptr;
 
-  uint32_t bsdChecks_ = 0u;
-  uint32_t linkPolls_ = 0u;
   uint32_t pendingRadioEvent_ = 0u;  // 0 = none, 1 = radio down, 2 = radio ready
   uint32_t rxInjected_ = 0u;
   uint32_t rxMbufFail_ = 0u;
@@ -147,11 +145,11 @@ private:
   uint32_t radioChannel_ = 0u;  // Last radio-reported channel (atomic, owned by Sm8750Wifi callback)
 
   bool rxWakeAdded_ = false;
-  bool bsdPollAdded_ = false;
   bool attached_ = false;
   bool registered_ = false;
   bool started_ = false;
   bool bsdUp_ = false;
+  bool syncNeeded_ = false;
   bool queuesEnabled_ = false;
   bool linkReportedUp_ = false;
   bool radioAttached_ = false;

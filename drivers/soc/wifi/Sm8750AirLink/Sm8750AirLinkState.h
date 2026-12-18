@@ -1363,6 +1363,20 @@ struct ActionRxRing {
   }
 };
 
+// Event-driven Skywalk queue and BSD link transitions once awdl0 is BSD-attached.
+struct DatapathAction {
+  bool enableQueues, disableQueues, reportLinkUp, reportLinkDown;
+};
+
+inline DatapathAction planDatapathSync(bool ifaceEnabled, bool radioReady,
+                                       bool queuesEnabled, bool linkReportedUp)
+{
+  if (ifaceEnabled) {
+    return {!queuesEnabled, false, radioReady && !linkReportedUp, !radioReady && linkReportedUp};
+  }
+  return {false, queuesEnabled, false, linkReportedUp};
+}
+
 // Sanitized state summary string (never emits raw MAC or BSSID bytes).
 inline size_t formatSummary(const State &s, char *out, size_t cap)
 {

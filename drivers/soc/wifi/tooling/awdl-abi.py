@@ -68,10 +68,14 @@ SUBCLASS_CONTRACTS = {
     'Sm8750AirLinkInterface': {
         'base': 'IO80211AWDLProtocol',
         'required_overrides': frozenset({
+            272,  # enable (event-driven Skywalk queue/link bring-up)
+            273,  # disable (event-driven Skywalk queue/link teardown)
             492,  # configureIfnet (forces MTU 1500 instead of non-AppleBCMWLANCore 1484 default)
         }),
         'allowed_overrides': frozenset({
             22,   # free
+            272,  # enable
+            273,  # disable
             445,  # getTxPacketPool (provides Skywalk pool to IO80211VirtualInterface::allocBpfResources)
             446,  # getRxPacketPool
             492,  # configureIfnet
@@ -320,13 +324,13 @@ PUBLIC_METHODS = {
     'IOSkywalkNetworkInterface': frozenset({'free', 'init', 'stop'}),
     'IOSkywalkEthernetInterface': frozenset({'free', 'init', 'getHardwareAddress', 'setHardwareAddress'}),
     'IO80211SkywalkInterface': frozenset({
-        'free', 'init', 'start', 'stop', 'getHardwareAddress', 'setHardwareAddress',
+        'free', 'init', 'start', 'stop', 'enable', 'disable', 'getHardwareAddress', 'setHardwareAddress',
         'postMessage', 'postMessageOutOfOrder', 'linkState', 'setScanningState', 'setDataPathState',
         'getTxPacketPool', 'getRxPacketPool', 'getController', 'updateLinkParameters',
         'updateInterfaceCoexRiskPct', 'setLQM', 'updateLinkStatus', 'updateLinkStatusGated', 'getAssocState',
     }),
     'IO80211VirtualInterface': frozenset({
-        'free', 'init', 'start', 'stop', 'attach', 'detach',
+        'free', 'init', 'start', 'stop', 'attach', 'detach', 'enable',
         'configureIfnet', 'postMessage', 'setLinkState', 'setMacAddress',
     }),
     'IO80211AWDLProtocol': frozenset(),  # all pure slots are emitted public
@@ -1430,11 +1434,12 @@ def self_test(abi):
         bad[1] = (base_info['slots'][1][2], bad[1][1], True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
         cases['parent deleting destructor in slot 1'] = bad
 
-        # 11. Missing required override (e.g. configureIfnet 492, getLogPipes 429, getAssocState 439)
-        req_slot = 492 if cls_name == 'Sm8750AirLinkInterface' else (439 if cls_name == 'Sm8750AirLinkInfra' else 429)
-        bad = dict(good)
-        bad[req_slot] = (base_info['slots'][req_slot][2], bad[req_slot][1], True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
-        cases[f'missing required override slot {req_slot}'] = bad
+        # 11. Missing required overrides (e.g. enable/disable/configureIfnet, getLogPipes 429, getAssocState 439)
+        req_slots = (272, 273, 492) if cls_name == 'Sm8750AirLinkInterface' else (439 if cls_name == 'Sm8750AirLinkInfra' else 429,)
+        for req_slot in req_slots:
+            bad = dict(good)
+            bad[req_slot] = (base_info['slots'][req_slot][2], bad[req_slot][1], True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
+            cases[f'missing required override slot {req_slot}'] = bad
 
         for label, entries in cases.items():
             try:
@@ -1465,8 +1470,21 @@ def self_test(abi):
             problems.append('header: missing IO80211AWDLProtocol size static_assert')
         if 'static_assert(sizeof(IO80211InfraProtocol) == 304' not in infra_txt:
             problems.append('header: missing IO80211InfraProtocol size static_assert')
-        if 'virtual void configureIfnet();' not in awdl_txt:
-            problems.append('header: missing configureIfnet declaration')
+        for cls_name, decl in (
+            ('IO80211VirtualInterface', 'virtual void configureIfnet();'),
+            ('IO80211SkywalkInterface', 'virtual IOReturn enable(unsigned int) override;'),
+            ('IO80211SkywalkInterface', 'virtual IOReturn disable(unsigned int) override;'),
+            ('IO80211VirtualInterface', 'virtual IOReturn enable(unsigned int) override;'),
+        ):
+            m = re.search(rf'class {cls_name} :.*?\n\}};', awdl_txt, re.S)
+            pub, acc = set(), 'private'
+            for s in (ln.strip() for ln in (m.group(0).splitlines() if m else ())):
+                if s in ('public:', 'private:', 'protected:'):
+                    acc = s[:-1]
+                elif acc == 'public':
+                    pub.add(s)
+            if decl not in pub:
+                problems.append(f'header: {cls_name} missing public {decl}')
         if '__asm__' in ctrl_txt or '__asm__' in awdl_txt or '__asm__' in infra_txt:
             problems.append('header: forbidden __asm__ alias found in generated virtual class header')
 
