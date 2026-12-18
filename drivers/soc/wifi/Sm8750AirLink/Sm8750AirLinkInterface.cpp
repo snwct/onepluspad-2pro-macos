@@ -45,12 +45,6 @@ extern "C" void appleLoadCardCapabilities(IO80211Controller *, IO80211SkywalkInt
 
 constexpr uint32_t kIfnetFamilyEthernet = 2u;   // IFNET_FAMILY_ETHERNET
 constexpr uint32_t kLqmGood = 100u;             // IFNET_LQM_THRESH_GOOD
-// BSD attach/link-state watcher: 100 ms fast tick (matching Sm8750Wifi WifiLink.h settleMs = 100),
-// stepping down to 1000 ms (1 s steady-state watchdog).
-constexpr uint32_t kBsdPollFastMs = 100u;
-constexpr uint32_t kBsdPollSlowMs = 1000u;
-// 100 fast ticks x 100 ms = 10 s attach window matching Sm8750Wifi WifiLink.h settleMs x 100.
-constexpr uint32_t kFastBsdAttachPolls = 100u;
 
 // Static-lifetime BSD interface name prefix referenced by RegistrationInfo +0x30.
 const char kAwdlPrefix[] = "awdl";
@@ -92,6 +86,21 @@ void Sm8750AirLinkInterface::free()
   IO80211VirtualInterface::free();
 }
 
+// Slots 272/273 (PAC 0xa4ed / 0xf2f6): event-driven interface up/down from IOSkywalkNetworkBSDClient.
+IOReturn Sm8750AirLinkInterface::enable(unsigned int flags)
+{
+  const IOReturn rc = IO80211VirtualInterface::enable(flags);
+  if (rc == kIOReturnSuccess && !__atomic_load_n(&retiring_, __ATOMIC_ACQUIRE)) requestDatapathSync();
+  return rc;
+}
+
+IOReturn Sm8750AirLinkInterface::disable(unsigned int flags)
+{
+  const IOReturn rc = IO80211SkywalkInterface::disable(flags);
+  if (!__atomic_load_n(&retiring_, __ATOMIC_ACQUIRE)) requestDatapathSync();
+  return rc;
+}
+
 // Slots 445/446: expose Skywalk packet pools so IO80211VirtualInterface::allocBpfResources()
 // succeeds instead of hitting the stock nullptr default on IO80211SkywalkInterface.
 IOSkywalkPacketBufferPool *Sm8750AirLinkInterface::getTxPacketPool()
@@ -106,11 +115,18 @@ IOSkywalkPacketBufferPool *Sm8750AirLinkInterface::getRxPacketPool()
 
 // Slot 492 (PAC 0x11b5): stock IO80211VirtualInterface::peerToPeerConfigureIfnet() only sets MTU
 // 1500 when controller->metaCast("AppleBCMWLANCore") succeeds, defaulting all other controllers
-// to MTU 1484 (breaking >1484 B IPv6/QUIC AirDrop frames). Force MTU 1500 right after stock init.
+// to MTU 1484 (breaking >1484 B IPv6/QUIC AirDrop frames). Force MTU 1500 right after stock init
+// and mark BSD attach when IOSkywalkNetworkBSDClient prepares awdl0.
 void Sm8750AirLinkInterface::configureIfnet()
 {
   IO80211VirtualInterface::configureIfnet();
-  configureAwdlIfnet(static_cast<ifnet_t>(appleBSDInterface(this)));
+  auto *ifp = static_cast<ifnet_t>(appleBSDInterface(this));
+  configureAwdlIfnet(ifp);
+  if (!ifp || __atomic_load_n(&retiring_, __ATOMIC_ACQUIRE)) return;
+  if (!__atomic_exchange_n(&bsdUp_, true, __ATOMIC_ACQ_REL)) {
+    setProperty("Sm8750AirLinkBSD", "awdl0-attached");
+    requestDatapathSync();
+  }
 }
 
 IOReturn Sm8750AirLinkInterface::failActivate(uint32_t stage, IOReturn status)
@@ -194,14 +210,11 @@ IOReturn Sm8750AirLinkInterface::activate(IOService *controller, IOWorkLoop *loo
   rxLock_ = IOLockAlloc();
   rxRing_ = static_cast<sm8750_airlink::ActionRxRing *>(IOMallocZeroData(sizeof(sm8750_airlink::ActionRxRing)));
   rxWake_ = IOInterruptEventSource::interruptEventSource(this, &Sm8750AirLinkInterface::onRxDrain);
-  bsdPollTimer_ = IOTimerEventSource::timerEventSource(this, &Sm8750AirLinkInterface::onBsdPoll);
-  if (!rxLock_ || !rxRing_ || !rxWake_ || !bsdPollTimer_) {
+  if (!rxLock_ || !rxRing_ || !rxWake_) {
     return failActivate(9u, kIOReturnNoMemory);
   }
   if (loop_->addEventSource(rxWake_) != kIOReturnSuccess) return failActivate(9u, kIOReturnNoMemory);
   rxWakeAdded_ = true;
-  if (loop_->addEventSource(bsdPollTimer_) != kIOReturnSuccess) return failActivate(9u, kIOReturnNoMemory);
-  bsdPollAdded_ = true;
 
   sm8750_wifi_awdl_ops ops{};
   ops.version = SM8750_WIFI_AWDL_VERSION;
@@ -216,7 +229,6 @@ IOReturn Sm8750AirLinkInterface::activate(IOService *controller, IOWorkLoop *loo
   const IOReturn bsdGo = appleDeferBSD(this, false);
   if (bsdGo != kIOReturnSuccess) return failActivate(10u, bsdGo);
 
-  bsdPollTimer_->setTimeoutMS(kBsdPollFastMs);
   registerService();
   publishDiagnostics();
   erhai_log::logf("Sm8750AirLinkInterface: ", "awdl0 activated (radio=%u)", unsigned(radioAttached_));
@@ -254,23 +266,10 @@ void Sm8750AirLinkInterface::retire()
     }
   }
 
-  if (bsdPollTimer_) {
-    bsdPollTimer_->cancelTimeout();
-    if (bsdPollAdded_ && loop_) loop_->removeEventSource(bsdPollTimer_);
-    bsdPollAdded_ = false;
-    bsdPollTimer_->release();
-    bsdPollTimer_ = nullptr;
-  }
-  if (rxWake_) {
-    if (rxWakeAdded_ && loop_) loop_->removeEventSource(rxWake_);
-    rxWakeAdded_ = false;
-    rxWake_->release();
-    rxWake_ = nullptr;
-  }
-
-  releaseRxResources();
   queues_.quiesce();
 
+  // Stop the Apple virtual interface (terminating IOSkywalkNetworkBSDClient) before releasing
+  // rxWake_ / rxLock_, so any concurrent enable()/disable()/configureIfnet() callback cannot UAF them.
   if (started_) {
     IO80211VirtualInterface::stop(controller_);
     started_ = false;
@@ -280,6 +279,14 @@ void Sm8750AirLinkInterface::retire()
     registered_ = false;
   }
 
+  if (rxWake_) {
+    if (rxWakeAdded_ && loop_) loop_->removeEventSource(rxWake_);
+    rxWakeAdded_ = false;
+    rxWake_->release();
+    rxWake_ = nullptr;
+  }
+
+  releaseRxResources();
   queues_.close();
 
   if (controller_ && controller_->isOpen(this)) controller_->close(this);
@@ -390,6 +397,7 @@ void Sm8750AirLinkInterface::onRxDrain(OSObject *owner, IOInterruptEventSource *
   auto *self = static_cast<Sm8750AirLinkInterface *>(owner);
   if (!self || __atomic_load_n(&self->retiring_, __ATOMIC_ACQUIRE)) return;
 
+  const bool syncReq = __atomic_exchange_n(&self->syncNeeded_, false, __ATOMIC_ACQ_REL);
   const uint32_t radioEv = __atomic_exchange_n(&self->pendingRadioEvent_, 0u, __ATOMIC_ACQ_REL);
   if (radioEv == 1u) {
     // Radio went down (e.g. s2idle suspend): clear transient peers and report link down.
@@ -398,10 +406,7 @@ void Sm8750AirLinkInterface::onRxDrain(OSObject *owner, IOInterruptEventSource *
       self->state_.peers.clear();
       IOLockUnlock(self->rxLock_);
     }
-    if (self->linkReportedUp_) {
-      (void)appleReportLinkStatus(self, IFM_AVALID, sm8750_airlink::kMediaWifiAuto);
-      self->linkReportedUp_ = false;
-    }
+    self->syncQueuesAndLink();
     self->publishDiagnostics();
   } else if (radioEv == 2u) {
     // Radio came back up (e.g. s2idle resume): re-push active config and saved PSF/MIF templates.
@@ -412,16 +417,17 @@ void Sm8750AirLinkInterface::onRxDrain(OSObject *owner, IOInterruptEventSource *
     }
     self->syncQueuesAndLink();
     self->publishDiagnostics();
+  } else if (syncReq) {
+    self->syncQueuesAndLink();
+    self->publishDiagnostics();
   }
 
   if (!self->rxLock_ || !self->rxRing_) return;
-  bool drained = false;
   for (;;) {
     IOLockLock(self->rxLock_);
     const bool got = self->rxRing_->pop(self->rxRing_->drainScratch);
     IOLockUnlock(self->rxLock_);
     if (!got) break;
-    drained = true;
 
     auto &slot = self->rxRing_->drainScratch;
     // Register newly discovered unicast AWDL peer (<= 8 cap) with Sm8750Wifi.
@@ -449,59 +455,29 @@ void Sm8750AirLinkInterface::onRxDrain(OSObject *owner, IOInterruptEventSource *
       ++self->rxMbufFail_;
     }
   }
-
-  if (drained && (!self->queuesEnabled_ || !self->linkReportedUp_)) {
-    self->syncQueuesAndLink();
-    self->publishDiagnostics();
-  }
 }
 
-void Sm8750AirLinkInterface::onBsdPoll(OSObject *owner, IOTimerEventSource *timer)
+void Sm8750AirLinkInterface::requestDatapathSync()
 {
-  auto *self = static_cast<Sm8750AirLinkInterface *>(owner);
-  if (!self || __atomic_load_n(&self->retiring_, __ATOMIC_ACQUIRE)) return;
-
-  if (self->bsdUp_) {
-    if (self->queues_.hasPendingTransmit()) self->queues_.pokeTransmit();
-    self->syncQueuesAndLink();
-    self->publishDiagnostics();
-    const bool settling = ((!self->queuesEnabled_ || !self->linkReportedUp_) && (++self->linkPolls_ < kFastBsdAttachPolls)) ||
-                          self->queues_.hasPendingTransmit();
-    timer->setTimeoutMS(settling ? kBsdPollFastMs : kBsdPollSlowMs);
+  if (__atomic_load_n(&retiring_, __ATOMIC_ACQUIRE)) return;
+  if (loop_ && loop_->inGate()) {
+    syncQueuesAndLink();
+    publishDiagnostics();
     return;
   }
-
-  ifnet_t foundIfp = nullptr;
-  const bool found = (ifnet_find_by_name("awdl0", &foundIfp) == 0 && foundIfp != nullptr);
-  const auto stockIfp = static_cast<ifnet_t>(appleBSDInterface(self));
-  const bool matches = found && (foundIfp == stockIfp);
-
-  if (matches) {
-    self->bsdUp_ = true;
-    configureAwdlIfnet(foundIfp);
-    ifnet_release(foundIfp);
-    self->setProperty("Sm8750AirLinkBSD", "awdl0-attached");
-    self->syncQueuesAndLink();
-    self->publishDiagnostics();
-    timer->setTimeoutMS((!self->queuesEnabled_ || !self->linkReportedUp_) ? kBsdPollFastMs : kBsdPollSlowMs);
-    return;
-  }
-  if (foundIfp) ifnet_release(foundIfp);
-
-  const bool fast = (++self->bsdChecks_ < kFastBsdAttachPolls);
-  if (!fast) {
-    self->setProperty("Sm8750AirLinkBSD", !stockIfp ? "stock-client-waiting"
-                                                   : !found ? "awdl0-not-registered" : "awdl0-object-mismatch");
-  }
-  (void)timer->setTimeoutMS(fast ? kBsdPollFastMs : kBsdPollSlowMs);
+  __atomic_store_n(&syncNeeded_, true, __ATOMIC_RELEASE);
+  if (rxWake_) rxWake_->interruptOccurred(nullptr, nullptr, 0);
 }
 
 void Sm8750AirLinkInterface::syncQueuesAndLink()
 {
-  if (!bsdUp_ || __atomic_load_n(&retiring_, __ATOMIC_ACQUIRE)) return;
+  if (!__atomic_load_n(&bsdUp_, __ATOMIC_ACQUIRE) || __atomic_load_n(&retiring_, __ATOMIC_ACQUIRE)) return;
+
+  const bool enabled = appleInterfaceIsEnabled(this);
+  const bool radioOk = __atomic_load_n(&radioReady_, __ATOMIC_ACQUIRE);
 
   ether_addr hw{};
-  if (getHardwareAddress(&hw) == kIOReturnSuccess && sm8750_airlink::isNonZeroMac(hw.octet) &&
+  if (enabled && getHardwareAddress(&hw) == kIOReturnSuccess && sm8750_airlink::isNonZeroMac(hw.octet) &&
       memcmp(&hw, &mac_, sizeof(mac_)) != 0) {
     mac_ = hw;
     pushRadioConfig(true);
@@ -509,38 +485,29 @@ void Sm8750AirLinkInterface::syncQueuesAndLink()
     pushMifFrame();
   }
 
-  const bool enabled = appleInterfaceIsEnabled(this);
-  const bool radioOk = __atomic_load_n(&radioReady_, __ATOMIC_ACQUIRE);
-
-  if (enabled && !queuesEnabled_) {
+  const auto act = sm8750_airlink::planDatapathSync(enabled, radioOk, queuesEnabled_, linkReportedUp_);
+  if (act.enableQueues) {
     queues_.enableQueues();
     queuesEnabled_ = true;
-  } else if (!enabled && queuesEnabled_) {
+  } else if (act.disableQueues) {
     queues_.disableQueues();
     queuesEnabled_ = false;
-    if (linkReportedUp_) {
-      (void)appleReportLinkStatus(this, IFM_AVALID, sm8750_airlink::kMediaWifiAuto);
-      linkReportedUp_ = false;
-    }
   }
 
   // Re-check MTU and offload flags after Skywalk netif/flowswitch attach or queue enable;
   // configureAwdlIfnet() is a no-op once MTU=1500 and offload/TSO/CSUM bits are already clear.
-  ifnet_t foundIfp = nullptr;
-  if (ifnet_find_by_name("awdl0", &foundIfp) == 0 && foundIfp != nullptr) {
-    if (foundIfp == static_cast<ifnet_t>(appleBSDInterface(this))) {
-      configureAwdlIfnet(foundIfp);
-    }
-    ifnet_release(foundIfp);
-  }
+  if (enabled) configureAwdlIfnet(static_cast<ifnet_t>(appleBSDInterface(this)));
 
-  if (enabled && radioOk && !linkReportedUp_) {
+  if (act.reportLinkUp) {
     const uint32_t link = IFM_AVALID | IFM_ACTIVE;
-    if (appleReportLinkStatus(this, link, sm8750_airlink::kMediaWifiAuto) == kIOReturnSuccess) {
+    const IOReturn rc = appleReportLinkStatus(this, link, sm8750_airlink::kMediaWifiAuto);
+    if (rc == kIOReturnSuccess) {
       linkReportedUp_ = true;
       (void)appleReportLinkQuality(this, kLqmGood);
+    } else {
+      erhai_log::logf("Sm8750AirLinkInterface: ", "reportLinkStatus(up) failed (0x%x)", unsigned(rc));
     }
-  } else if (!radioOk && linkReportedUp_) {
+  } else if (act.reportLinkDown) {
     (void)appleReportLinkStatus(this, IFM_AVALID, sm8750_airlink::kMediaWifiAuto);
     linkReportedUp_ = false;
   }
@@ -586,6 +553,7 @@ void Sm8750AirLinkInterface::pushMifFrame()
 
 void Sm8750AirLinkInterface::publishDiagnostics()
 {
+  if (__atomic_load_n(&retiring_, __ATOMIC_ACQUIRE)) return;
   char ctrlText[160]{};
   if (rxLock_) {
     IOLockLock(rxLock_);
@@ -600,7 +568,7 @@ void Sm8750AirLinkInterface::publishDiagnostics()
   char dpText[224]{};
   snprintf(dpText, sizeof(dpText),
            "bsd=%u q_en=%u lnk=%u radio=%u rch=%u cfg=%u tpl=%u mif=%u inj=%u mbuf_err=%u tx=%u/%u rx=%u/%u qtx=%u/%u qrx=%u/%u",
-           unsigned(bsdUp_), unsigned(queuesEnabled_), unsigned(linkReportedUp_),
+           unsigned(__atomic_load_n(&bsdUp_, __ATOMIC_ACQUIRE)), unsigned(queuesEnabled_), unsigned(linkReportedUp_),
            unsigned(radioAttached_ && __atomic_load_n(&radioReady_, __ATOMIC_ACQUIRE)),
            __atomic_load_n(&radioChannel_, __ATOMIC_ACQUIRE),
            radioCfgPushed_, radioTplPushed_, radioMifPushed_, rxInjected_, rxMbufFail_,
@@ -629,6 +597,7 @@ IOReturn Sm8750AirLinkInterface::setMacAddress(ether_addr &addr)
   pushRadioConfig(true);
   pushSyncFrame();
   pushMifFrame();
+  publishDiagnostics();
   return kIOReturnSuccess;
 }
 

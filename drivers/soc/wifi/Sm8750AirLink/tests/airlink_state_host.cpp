@@ -655,6 +655,60 @@ void testEthernetAndActionRxHelpers()
   assert(rcfg.master_channel == 6u && rcfg.bw_mhz == 20u);
 }
 
+void testDatapathEventTransitions()
+{
+  // After configureIfnet() before enable(): no queues or link.
+  DatapathAction act = planDatapathSync(false, true, false, false);
+  assert(!act.enableQueues && !act.disableQueues && !act.reportLinkUp && !act.reportLinkDown);
+
+  // enable() fires before radio is ready: enable queues only, hold link down until radio ready.
+  act = planDatapathSync(true, false, false, false);
+  assert(act.enableQueues && !act.disableQueues && !act.reportLinkUp && !act.reportLinkDown);
+
+  // Radio becomes ready after enable(): keep queues enabled and report link up.
+  act = planDatapathSync(true, true, true, false);
+  assert(!act.enableQueues && !act.disableQueues && act.reportLinkUp && !act.reportLinkDown);
+
+  // enable() fires when radio is already ready: enable queues and report link up in one transition.
+  act = planDatapathSync(true, true, false, false);
+  assert(act.enableQueues && !act.disableQueues && act.reportLinkUp && !act.reportLinkDown);
+
+  // Steady-state re-entry: complete no-op.
+  act = planDatapathSync(true, true, true, true);
+  assert(!act.enableQueues && !act.disableQueues && !act.reportLinkUp && !act.reportLinkDown);
+
+  // Radio drops (e.g. s2idle suspend) while interface remains enabled: report link down, keep queues enabled.
+  act = planDatapathSync(true, false, true, true);
+  assert(!act.enableQueues && !act.disableQueues && !act.reportLinkUp && act.reportLinkDown);
+
+  // Radio resumes while interface remained enabled: report link back up.
+  act = planDatapathSync(true, true, true, false);
+  assert(!act.enableQueues && !act.disableQueues && act.reportLinkUp && !act.reportLinkDown);
+
+  // disable() fires while enabled and link up: disable queues and report link down.
+  act = planDatapathSync(false, true, true, true);
+  assert(!act.enableQueues && act.disableQueues && !act.reportLinkUp && act.reportLinkDown);
+
+  // Duplicate disable() when already torn down: no-op.
+  act = planDatapathSync(false, true, false, false);
+  assert(!act.enableQueues && !act.disableQueues && !act.reportLinkUp && !act.reportLinkDown);
+
+  // Exhaustive invariant check across all 16 reachable post-BSD-attach boolean combinations.
+  for (unsigned mask = 0u; mask < 16u; ++mask) {
+    const bool ifaceEnabled = (mask & 1u) != 0u;
+    const bool radioReady = (mask & 2u) != 0u;
+    const bool queuesEnabled = (mask & 4u) != 0u;
+    const bool linkUp = (mask & 8u) != 0u;
+    act = planDatapathSync(ifaceEnabled, radioReady, queuesEnabled, linkUp);
+    assert(!(act.enableQueues && act.disableQueues));
+    assert(!(act.reportLinkUp && act.reportLinkDown));
+    const bool nextQueues = (queuesEnabled || act.enableQueues) && !act.disableQueues;
+    const bool nextLink = (linkUp || act.reportLinkUp) && !act.reportLinkDown;
+    assert(nextQueues == ifaceEnabled);
+    assert(nextLink == (ifaceEnabled && radioReady));
+  }
+}
+
 }  // namespace
 
 int main()
@@ -664,6 +718,7 @@ int main()
   testAwdlControlIoctlsAndSyncTemplate();
   testPeerCacheCap();
   testEthernetAndActionRxHelpers();
+  testDatapathEventTransitions();
   printf("airlink_state_host: PASS\n");
   return 0;
 }
