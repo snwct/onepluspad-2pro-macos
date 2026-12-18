@@ -124,6 +124,23 @@ static const char *prepareUfsContext(const UfsSmmuPlan &p, Read read, Write writ
   return nullptr;
 }
 
+// ARM SMMUv2 / Linux drivers/iommu/arm/arm-smmu/arm-smmu.c (arm_smmu_write_context_bank):
+// Stage 1 with stage-2 bypass MemAttr=0xf (Normal WB) and BPSHCFG=3 (NSH) so stage-1
+// Normal WB-RWA ISH PTEs are not overridden to Device-nGnRnE (bypass default MemAttr=0).
+static constexpr uint32_t kSmmuCbarS1Coherent = (1U << 16) | (0xfU << 12) | (3U << 8);
+
+template <class Read, class Write>
+static const char *prepareUfsCoherentCbar(const UfsSmmuPlan &p, Read read, Write write)
+{
+  if (p.error) return p.error;
+  const unsigned cb = (p.pages + p.bank) * 4096;
+  if (read(cb) & 1U) return "SMMU bank active before CBAR update";
+  write(0x1000 + 4 * p.bank, kSmmuCbarS1Coherent);
+  if (read(0x1000 + 4 * p.bank) != kSmmuCbarS1Coherent)
+    return "SMMU coherent CBAR readback";
+  return nullptr;
+}
+
 // Attach only after the new stage-1 table and context have been enabled.
 template <class Read, class Write>
 static const char *attachUfsStream(const UfsSmmuPlan &p, uint16_t stream, Read read, Write write)

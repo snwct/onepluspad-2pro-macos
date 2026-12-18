@@ -48,11 +48,8 @@
 #include <Sm8750SmmuLock.h>
 
 extern "C" {
-extern unsigned long gPhysBase, gPhysSize;
 int sm8750_cpuidle_latency_hold (uint32_t max_exit_us);
 void sm8750_cpuidle_latency_release (int handle);
-void dcache_incoherent_io_flush64 (addr64_t pa, unsigned int count, unsigned int remaining, unsigned int *res);
-void dcache_incoherent_io_store64 (addr64_t pa, unsigned int count, unsigned int remaining, unsigned int *res);
 }
 
 static UfsRootDiagnostics gRootDiagnostic;
@@ -249,6 +246,7 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
       __asm__ volatile ("dsb sy" ::: "memory");
     };
     const char *failure = prepareUfsContext (plan, readGr, writeGr);
+    if (!failure) failure = prepareUfsCoherentCbar (plan, readGr, writeGr);
     cbar = readGr (0x1000 + 4 * bank);
     sctlr = read32 (cb, 0);
     gRootDiagnostic.cbar = cbar;
@@ -257,8 +255,8 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
       gRootDiagnostic.stage = "SMMU readback";
       gRootDiagnostic.result = static_cast<uint32_t> (kIOReturnNotReady);
       rootDiagnosticFailure (failure);
-      panic ("NATIVE_UFS smmu: %s idx=%u bank=%u cba2r=%x", failure, index, bank,
-             gRootDiagnostic.cba2r);
+      panic ("NATIVE_UFS smmu: %s idx=%u bank=%u cbar=%x cba2r=%x", failure, index, bank,
+             cbar, gRootDiagnostic.cba2r);
     }
     unsigned ias = ufsSmmuAddressBits (read32 (smmu, 0x28) & 15);
     if (ias < 32 || ias > 39) {
@@ -356,26 +354,27 @@ static IOReturn recordTransport (IOReturn result, uint32_t ocs)
   return result;
 }
 
-static void cacheCivac (const void *start, size_t length)
+// SM8750 ufs_mem_hc@1d84000 declares dma-coherent in sm8750.dtsi and its SMMU stage-1
+// identity map uses Normal WB-RWA ISH, so hardware maintains DMA cache coherency.
+// Match Linux arm64 dma_wmb() / dma_rmb() (arch/arm64/include/asm/barrier.h):
+// outer-shareable barriers order CPU stores before ringing the doorbell and CPU loads
+// after observing completion without per-I/O cache maintenance.
+static inline void ufsDmaWmb (void)
 {
-  uintptr_t address = reinterpret_cast<uintptr_t> (start) & ~uintptr_t (63);
-  uintptr_t end = reinterpret_cast<uintptr_t> (start) + length;
-  for (; address < end; address += 64) {
-    __asm__ volatile ("dc civac, %0" :: "r" (address) : "memory");
-  }
-  __asm__ volatile ("dsb sy" ::: "memory");
+#if defined(__aarch64__)
+  __asm__ volatile ("dmb oshst" ::: "memory");
+#else
+  __atomic_thread_fence (__ATOMIC_RELEASE);
+#endif
 }
 
-// Device-owned cache lines must not be written back over DMA results. All
-// callers use complete 64-byte lines from the dedicated page-aligned buffer.
-static void cacheInvalidate (const void *start, size_t length)
+static inline void ufsDmaRmb (void)
 {
-  __asm__ volatile ("dsb sy" ::: "memory");
-  uintptr_t address = reinterpret_cast<uintptr_t> (start);
-  for (uintptr_t end = address + length; address < end; address += 64) {
-    __asm__ volatile ("dc ivac, %0" :: "r" (address) : "memory");
-  }
-  __asm__ volatile ("dsb sy" ::: "memory");
+#if defined(__aarch64__)
+  __asm__ volatile ("dmb oshld" ::: "memory");
+#else
+  __atomic_thread_fence (__ATOMIC_ACQUIRE);
+#endif
 }
 
 static void hostWrite (unsigned offset, uint32_t value)
@@ -387,7 +386,7 @@ static void hostWrite (unsigned offset, uint32_t value)
 
 #include "RootQueue.h"
 
-// Completion interrupt, async engine, DMA cache, and CPU QoS hooks of RootCommands.h / RootPower.h; defined after them.
+// Completion interrupt, async engine, and CPU QoS hooks of RootCommands.h / RootPower.h; defined after them.
 struct UfsSlot;
 struct UfsPrd;
 static uint64_t gDmaLimit = 0;
@@ -399,9 +398,6 @@ static void hostAsyncDisarmTimeout (void);
 static bool hostAsyncDown (void);
 static uint32_t hostOutstandingMask (void);
 static uint64_t hostDmaAddress (const void *va);
-static void hostDmaCleanPhys (const UfsPrd *prd, unsigned prds);
-static void hostDmaCivacPhys (const UfsPrd *prd, unsigned prds);
-static void hostDmaInvalPhys (const UfsPrd *prd, unsigned prds);
 static void hostCpuQosBegin (void);
 static void hostCpuQosEnd (void);
 static void hostCpuQosQuiesce (void);
@@ -524,7 +520,7 @@ struct XnuUfsMmio {
   uint32_t read32 (unsigned offset) {
     const uint32_t v = ::read32 (gHost.hc, offset);
     // Match Linux arm64 readl() / __iormb() (arch/arm64/include/asm/io.h):
-    // order subsequent Normal-NC UTRD OCS loads after Device-memory MMIO reads (UTRLDBR 0x58).
+    // order subsequent coherent UTRD OCS loads after Device-memory MMIO reads (UTRLDBR 0x58).
     __asm__ volatile ("dmb oshld" ::: "memory");
     return v;
   }
@@ -546,11 +542,7 @@ struct XnuUfsAsyncPort {
   uint64_t now () { return mach_absolute_time (); }
   uint32_t readOcs (unsigned slotIndex) {
     const UfsSlot &slot = gSlotGeom[slotIndex];
-    if (!gListUncached) {
-      cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);
-    } else {
-      __asm__ volatile ("dsb oshld" ::: "memory");
-    }
+    ufsDmaRmb ();
     return *reinterpret_cast<volatile uint32_t *> (slot.utrd + 8) & 0xff;
   }
   void wakeDirect (unsigned slotIndex, int status, uint32_t ocs, bool live) {
@@ -712,8 +704,7 @@ static bool hostRecoverRun (const char *reason)
   if (gSlotPool.count == 1) {
     memcpy (slot.utrd, saved, 32);
     memcpy (slot.ucd, saved + 32, kUcdStride);
-    if (!gListUncached) cacheCivac (slot.utrd, 32);
-    cacheCivac (slot.ucd, kUcdStride);
+    ufsDmaWmb ();
   }
   gRecoverOwner = nullptr;
   IOLockUnlock (gHost.lock);
@@ -776,43 +767,6 @@ static uint64_t hostDmaAddress (const void *va)
   const uint64_t address = ml_vtophys (reinterpret_cast<vm_offset_t> (va));
   return address && address < gDmaLimit && gDmaLimit - address >= 4096 ? address : 0;
 }
-// Direction-appropriate cache maintenance over physical PRD ranges: translates DRAM pages via the
-// kernel physical aperture (per 4 KiB page, never crossing a ptov_table boundary) with one final dsb sy,
-// falling back to dcache_incoherent_io_{store,flush}64 for addresses outside [gPhysBase, gPhysBase + gPhysSize).
-enum : unsigned { kDmaCacheClean = 0, kDmaCacheCivac = 1, kDmaCacheInval = 2 };
-static void hostDmaCachePhys (const UfsPrd *prd, unsigned prds, unsigned op)
-{
-  const uint64_t physBase = static_cast<uint64_t> (gPhysBase);
-  const uint64_t physSize = static_cast<uint64_t> (gPhysSize);
-  if (op == kDmaCacheInval) __asm__ volatile ("dsb sy" ::: "memory");
-  for (unsigned i = 0; i < prds; ++i) {
-    const uint64_t basePa = prd[i].addr;
-    const uint32_t len = prd[i].bytes;
-    if (physSize && basePa >= physBase && len <= physSize && basePa - physBase <= physSize - len) {
-      for (uint32_t off = 0; off < len; off += 4096) {
-        const vm_offset_t va = ml_static_ptovirt (static_cast<vm_offset_t> (basePa + off));
-        const uint32_t step = (len - off < 4096U) ? (len - off) : 4096U;
-        uintptr_t addr = static_cast<uintptr_t> (va) & ~uintptr_t (63);
-        const uintptr_t end = static_cast<uintptr_t> (va) + step;
-        if (op == kDmaCacheClean) {
-          for (; addr < end; addr += 64) __asm__ volatile ("dc cvac, %0" :: "r" (addr) : "memory");
-        } else if (op == kDmaCacheCivac) {
-          for (; addr < end; addr += 64) __asm__ volatile ("dc civac, %0" :: "r" (addr) : "memory");
-        } else {
-          for (; addr < end; addr += 64) __asm__ volatile ("dc ivac, %0" :: "r" (addr) : "memory");
-        }
-      }
-    } else {
-      unsigned int result = 0;
-      if (op == kDmaCacheClean) dcache_incoherent_io_store64 (basePa, len, 0, &result);
-      else dcache_incoherent_io_flush64 (basePa, len, 0, &result);
-    }
-  }
-  __asm__ volatile ("dsb sy" ::: "memory");
-}
-static void hostDmaCleanPhys (const UfsPrd *prd, unsigned prds) { hostDmaCachePhys (prd, prds, kDmaCacheClean); }
-static void hostDmaCivacPhys (const UfsPrd *prd, unsigned prds) { hostDmaCachePhys (prd, prds, kDmaCacheCivac); }
-static void hostDmaInvalPhys (const UfsPrd *prd, unsigned prds) { hostDmaCachePhys (prd, prds, kDmaCacheInval); }
 extern "C" void native_ufs_set_zero_copy (int on) { gZeroCopy = on != 0; }
 
 static void hostEnableInterrupt (void)
@@ -856,12 +810,11 @@ static void hostEnableInterrupt (void)
          kUfsIrq, kUfsIrqEnableMask, gSlotPool.poolCount (), kDeliveryWorkers, kUfsCpuQosLimitUs);
 }
 
-// The request list on a write-combined page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots use
-// entries 0..n-1. With 32 entries and region A's 16 slots, region B adds slots 16..31. Any refusal (allocation, address beyond the
-// stream's bypass width or 32 bits without 64-bit addressing, mapping) keeps region A's list and entries 0, 2, ...
-static OSSharedPtr<IOMemoryMap> gListMap;
+// The request list on a coherent cacheable page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots
+// use entries 0..n-1. With 32 entries and region A's 16 slots, region B adds slots 16..31. Any refusal (allocation, address beyond the
+// stream's bypass width or 32 bits without 64-bit addressing) keeps region A's list and entries 0, 2, ...
 static IOBufferMemoryDescriptor *gListDma, *gRegionB;
-extern "C" volatile uint32_t native_ufs_list_mode = 0;   // 0 list in region A (entry 2s), 1 own write-combined page, 2 also region B
+extern "C" volatile uint32_t native_ufs_list_mode = 0;   // 0 list in region A (entry 2s), 1 own page, 2 also region B
 static bool hostReachable (uint64_t phys, uint64_t bytes, bool wide)
 {
   if (!wide && phys + bytes > 0x100000000ULL) return false;
@@ -873,11 +826,11 @@ static bool hostReachable (uint64_t phys, uint64_t bytes, bool wide)
   }
   return true;
 }
-static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, IOOptionBits cache, bool wide, uint8_t **virt, uint64_t *phys)
+static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, bool wide, uint8_t **virt, uint64_t *phys)
 {
   IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone) | cache, bytes, 4096);
+    static_cast<IOOptionBits> (kIOMemoryMapperNone), bytes, 4096);
   if (!dma) return nullptr;
   IOByteCount contiguous = 0;
   *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());
@@ -887,30 +840,24 @@ static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, IOOptionBits ca
     return nullptr;
   }
   bzero (*virt, bytes);
-  cacheCivac (*virt, bytes);
+  ufsDmaWmb ();
   return dma;
 }
 static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
 {
   if (gListDma || regionSlots < 2 || entries < regionSlots) return;
-  uint8_t *cached = nullptr; uint64_t listPhys = 0;
-  IOBufferMemoryDescriptor *list = hostContiguous (4096, kIOMapWriteCombineCache, wide, &cached, &listPhys);
+  uint8_t *listVirt = nullptr; uint64_t listPhys = 0;
+  IOBufferMemoryDescriptor *list = hostContiguous (4096, wide, &listVirt, &listPhys);
   if (!list) return;
-  OSSharedPtr<IOMemoryMap> map (list->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
-  uint8_t *listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
-  if (!listVirt) { list->release (); return; }
-  for (unsigned i = 0; i < 4096; ++i) listVirt[i] = 0;
-  __asm__ volatile ("dsb sy" ::: "memory");
-  gListDma = list; gListMap = map; gUtrlPhys = listPhys;
+  gListDma = list; gUtrlPhys = listPhys;
   for (unsigned e = 0; e < 32; ++e) gEntrySlot[e] = -1;
   for (unsigned s = 0; s < regionSlots; ++s)
     hostSlotGeometry (s, listVirt + 32 * s, s, gHost.virt + ufsSlotUcdOffset (s), gHost.phys + ufsSlotUcdOffset (s),
                       gHost.virt + ufsSlotDataOffset (s), gHost.phys + ufsSlotDataOffset (s));
-  gListUncached = true;
   unsigned total = regionSlots;
   native_ufs_list_mode = 1;
   uint8_t *b = nullptr; uint64_t bPhys = 0;
-  if (regionSlots == kRegionSlots && entries >= kSlots && (gRegionB = hostContiguous (kRegionBBytes, 0, wide, &b, &bPhys))) {
+  if (regionSlots == kRegionSlots && entries >= kSlots && (gRegionB = hostContiguous (kRegionBBytes, wide, &b, &bPhys))) {
     for (unsigned k = 0; k < kRegionSlots; ++k)
       hostSlotGeometry (kRegionSlots + k, listVirt + 32 * (kRegionSlots + k), kRegionSlots + k, b + k * kUcdStride,
                         bPhys + k * kUcdStride, b + kRegionBDataOffset + k * kDataMax, bPhys + kRegionBDataOffset + k * kDataMax);
@@ -1016,9 +963,8 @@ static bool hostBringUp (const char **why)
   native_ufs_slots = gSlotPool.count;
   IOLog ("NativeUfs: slots initialised (%u)\n", gSlotPool.count);
   bzero (gHost.virt, gHost.dmaBytes);
+  ufsDmaWmb ();
   IOLog ("NativeUfs: DMA region cleared\n");
-  cacheCivac (gHost.virt, gHost.dmaBytes);
-  IOLog ("NativeUfs: DMA region cleaned to PoC\n");
   uint32_t report[3] = { 0, 0, 0 };
   rootStage ("SMMU and request list");
   if (!hostStopQueue (why)) return false;
