@@ -4,8 +4,16 @@
 #include <stddef.h>
 class IOService;
 namespace erhaiuart {
-bool setupPins();
+bool setupPins(IOService *owner);
 bool detected();
+void armDetect();
+void disarmDetect();
+bool consumeDetectIrq();
+unsigned detectIrqCount();
+void armHall();
+void disarmHall();
+bool consumeHallIrq();
+unsigned hallIrqCount();
 int hallOpen();
 bool start(IOService *owner);
 void power(bool enabled);

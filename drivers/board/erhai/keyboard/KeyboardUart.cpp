@@ -16,7 +16,7 @@
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <kern/clock.h>
-extern "C" IOReturn armcpu_spi_attach(uint32_t,bool,void (*)(void *),void *,uint32_t *,uint64_t *);
+#include <Sm8750Irq.h>
 extern "C" volatile uint32_t sm8750_gcc_vote_owner;
 namespace erhaiuart {
 using namespace geni;
@@ -62,8 +62,9 @@ struct Pin {
     }
 };
 Pin txPin,rxPin,direction,supply,detect,hall;
-unsigned savedClkSel,savedMClk,savedSClk,rcg[4],rxDepth,votesAdded,serialInterrupts;
-volatile uint32_t wakeGen;
+sm8750irq::tlmm::Pin detectPin{},hallPin{};
+unsigned savedClkSel,savedMClk,savedSClk,rcg[4],rxDepth,votesAdded,serialInterrupts,detectInterrupts,hallInterrupts;
+volatile uint32_t *wakeWord;
 bool clocked,originalClockSaved,programmedRcg,irqAttached,receiver,transmitting;
 IOSimpleLock *irqLock;
 RxIrqObservation observedRxIrqs;
@@ -162,26 +163,71 @@ bool cancel(unsigned active,unsigned ctl,unsigned status,unsigned clear) {
 }
 }
 uint64_t milliseconds(){return micros()/1000;}
-unsigned generation(){return __atomic_load_n(&wakeGen,__ATOMIC_ACQUIRE);}
-void notify(){__atomic_add_fetch(&wakeGen,1,__ATOMIC_RELEASE);thread_wakeup_prim((event_t)&wakeGen,FALSE,THREAD_AWAKENED);}
+unsigned generation(){return sm8750irq::generation(wakeWord);}
+void notify(){sm8750irq::kick(wakeWord);}
 unsigned irqCount(){return __atomic_load_n(&serialInterrupts,__ATOMIC_RELAXED);}
+unsigned detectIrqCount(){return __atomic_load_n(&detectInterrupts,__ATOMIC_RELAXED);}
+unsigned hallIrqCount(){return __atomic_load_n(&hallInterrupts,__ATOMIC_RELAXED);}
 RxIrqObservation rxIrqs(){return observedRxIrqs;}
 void wait(unsigned observed,unsigned timeoutMs) {
-    if(generation()!=observed)return;
-    uint64_t deadline;clock_interval_to_deadline(timeoutMs,kMillisecondScale,&deadline);
-    assert_wait_deadline((event_t)&wakeGen,THREAD_UNINT,deadline);
-    if(generation()==observed) thread_block(THREAD_CONTINUE_NULL);
-    else clear_wait(current_thread(),THREAD_AWAKENED);
+    sm8750irq::waitFor(wakeWord,observed,timeoutMs);
 }
-bool setupPins() {
+void armDetect(){detectPin.clear();detectPin.arm();}
+void disarmDetect(){detectPin.mask();detectPin.clear();}
+bool consumeDetectIrq() {
+    if(!detectPin.latched())return false;
+    detectPin.mask();
+    detectPin.clear();
+    __atomic_add_fetch(&detectInterrupts,1,__ATOMIC_RELAXED);
+    return true;
+}
+void armHall(){hallPin.clear();hallPin.arm();}
+void disarmHall(){hallPin.mask();hallPin.clear();}
+bool consumeHallIrq() {
+    if(!hallPin.latched())return false;
+    hallPin.mask();
+    hallPin.clear();
+    __atomic_add_fetch(&hallInterrupts,1,__ATOMIC_RELAXED);
+    return true;
+}
+bool setupPins(IOService *owner) {
     irqLock=IOSimpleLockAlloc();
     if(!irqLock)return false;
+    auto fail=[&](){IOSimpleLockFree(irqLock);irqLock=nullptr;return false;};
     if(!direction.open(erhaiboard::direction_pin)||!supply.open(erhaiboard::supply_pin)||
-       !detect.open(erhaiboard::detect_pin)||!txPin.open(erhaiboard::tx_pin)||!rxPin.open(erhaiboard::rx_pin))return false;
+       !detect.open(erhaiboard::detect_pin)||!txPin.open(erhaiboard::tx_pin)||
+       !rxPin.open(erhaiboard::rx_pin)||!hall.open(erhaiboard::hall_gpio))return fail();
     direction.requestOutput(false);
     supply.requestOutput(false);
     detect.config(0,0,3,false);
     txPin.config(0,3,0,false);rxPin.config(1,0,0,false);
+    char why[160]={};
+    // Falling-edge TLMM summary IRQ (sm8750-erhai.dts interrupts-extended = <&tlmm 96 IRQ_TYPE_EDGE_FALLING>);
+    // Sm8750Irq.h intrCfg always clears kCfgWakeupEnable so neither GPIO routes to PDC while awake.
+    if(!detectPin.open("ErhaiKeyboard",erhaiboard::detect_pin,detect.region.va,
+                       sm8750irq::tlmm::Trigger::falling,why,sizeof(why))) {
+        IOLog("ErhaiKeyboard: detect GPIO %u IRQ unavailable: %s\n",erhaiboard::detect_pin,why);
+        if(owner)owner->setProperty("DetectIrqError",why);
+        return fail();
+    }
+    // Both-edge TLMM summary IRQ on hall_gpio sharing detectPin's wake slot (sm8750-erhai.dts switch-lid gpio97);
+    // hall CTL is never touched so firmware mux, bias, and supply remain intact.
+    if(!hallPin.open("ErhaiKeyboard",erhaiboard::hall_gpio,hall.region.va,
+                     sm8750irq::tlmm::Trigger::both,why,sizeof(why),detectPin.slot)) {
+        detectPin.mask();
+        detectPin.clear();
+        __atomic_store_n(&detectPin.s->gpio1[detectPin.slot],0u,__ATOMIC_RELEASE);
+        __atomic_fetch_and(&detectPin.s->claimed,~(1u<<detectPin.slot),__ATOMIC_RELEASE);
+        detectPin.ok=false;
+        IOLog("ErhaiKeyboard: hall GPIO %u IRQ unavailable: %s\n",erhaiboard::hall_gpio,why);
+        if(owner)owner->setProperty("HallIrqError",why);
+        return fail();
+    }
+    wakeWord=&detectPin.s->gen[detectPin.slot];
+    if(owner){
+        owner->setProperty("DetectIrqAttached",kOSBooleanTrue);
+        owner->setProperty("HallIrqAttached",kOSBooleanTrue);
+    }
     return true;
 }
 int hallOpen(){

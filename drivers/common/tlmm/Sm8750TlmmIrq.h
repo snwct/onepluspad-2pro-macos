@@ -202,13 +202,13 @@ inline sm8750irq::tlmm::Shared *shared(const char *who, char *why, size_t whySiz
 
 struct Pin {
     sm8750irq::tlmm::Shared *s;
-    unsigned slot, gpio;
+    unsigned slot, wakeSlot, gpio;
     uintptr_t page;
     uint32_t armed, masked;
     bool ok;
 
     bool live() const { return ok && s->state == sm8750irq::tlmm::kStateUp; }
-    uint32_t gen() const { return ok ? sm8750irq::generation(&s->gen[slot]) : 0; }
+    uint32_t gen() const { return ok ? sm8750irq::generation(&s->gen[wakeSlot]) : 0; }
     bool latched() const { return sm8750irq::rd32(page + sm8750irq::tlmm::kIntrStatus) & 1; }
     void clear()
     {
@@ -225,7 +225,7 @@ struct Pin {
         sm8750irq::wr32(page + sm8750irq::tlmm::kIntrCfg, masked);
         sm8750irq::dsb();
     }
-    bool wait(uint32_t seen, uint32_t ms) { return ok && sm8750irq::waitFor(&s->gen[slot], seen, ms); }
+    bool wait(uint32_t seen, uint32_t ms) { return ok && sm8750irq::waitFor(&s->gen[wakeSlot], seen, ms); }
     void latchOnly(uintptr_t pageVa, Trigger t, bool wakeupEnable = false)
     {
         page = pageVa;
@@ -236,7 +236,7 @@ struct Pin {
         clear();
     }
     bool open(const char *who, unsigned gpioValue, uintptr_t pageVa, Trigger t, char *why, size_t whySize,
-              bool wakeupEnable = false)
+              bool wakeupEnable = false, unsigned sharedWakeSlot = sm8750irq::tlmm::kSlots)
     {
         using namespace sm8750irq::tlmm;
         ok = false;
@@ -262,7 +262,9 @@ struct Pin {
             const uint32_t bit = 1u << i, before = __atomic_fetch_or(&s->claimed, bit, __ATOMIC_ACQ_REL);
             if (before & bit) continue;
             slot = i;
+            wakeSlot = resolveWakeSlot(i, sharedWakeSlot, kSlots);
             s->masked[i] = masked;
+            s->wakeSlot[i] = wakeSlot;
             __atomic_store_n(&s->gpio1[i], gpio + 1, __ATOMIC_RELEASE);
             ok = true;
             return true;

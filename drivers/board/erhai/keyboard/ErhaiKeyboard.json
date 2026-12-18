@@ -22,9 +22,10 @@
     "ErhaiKeyboard": {
       "CFBundleIdentifier": "org.erhai.driver.ErhaiKeyboard",
       "IOClass": "ErhaiKeyboard",
-      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProviderClass": "IOResources",
       "IOProbeScore": 100,
-      "IOMatchCategory": "ErhaiKeyboard"
+      "IOMatchCategory": "ErhaiKeyboard",
+      "IOResourceMatch": "Sm8750TlmmIrq"
     },
     "ErhaiBleCover": {
       "CFBundleIdentifier": "org.erhai.driver.ErhaiKeyboard",
