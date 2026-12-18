@@ -109,6 +109,11 @@ constexpr bool targetsKpss(uint32_t cfg) { return ((cfg & kCfgTargetMask) >> kCf
 constexpr bool reserved(unsigned gpio) { return (gpio >= 36 && gpio < 40) || (gpio >= 48 && gpio < 52) || gpio == 74; }
 // A GPIO whose interrupt, if enabled to the apps processor, would hold the summary line up for a driver that does not own it.
 constexpr bool foreignEnabled(uint32_t cfg) { return (cfg & kCfgEnable) && targetsKpss(cfg); }
+// Resolve a slot's wake-word index: a valid wakeSlot shares another slot's gen[] word; out-of-range defaults to slot.
+constexpr unsigned resolveWakeSlot(unsigned slot, uint32_t wakeSlot, unsigned maxSlots)
+{
+  return wakeSlot < maxSlots ? wakeSlot : slot;
+}
 }  // namespace tlmm
 
 // -------------------------------------------------------------------------------------------------- the pure state machines
@@ -371,7 +376,7 @@ inline IOInterruptEventSource *workLoopSource(OSObject *owner, IOWorkLoop *loop,
 // Before attaching, the owner reads INTR_CFG of every GPIO the HLOS may touch: one enabled to the apps processor that no client
 // owns would hold the line, so then nothing is attached (logged; the clients poll).
 namespace tlmm {
-constexpr uint32_t kMagic = 0x50544951u /* 'PTIQ' */, kVersion = 1;
+constexpr uint32_t kMagic = 0x50544951u /* 'PTIQ' */, kVersion = 2;
 constexpr unsigned kSlots = 8;
 constexpr const char *kResource = "Sm8750TlmmIrq";
 enum : uint32_t { kStateNone = 0, kStateUp = 1, kStateStorm = 2, kStateRefused = 3 };
@@ -381,6 +386,7 @@ struct Shared {
   volatile uint32_t claimed;            // slot bitmap
   volatile uint32_t gpio1[kSlots];      // the slot's GPIO + 1 once it is set up (0: free)
   volatile uint32_t masked[kSlots];     // its INTR_CFG with the enable bit off, written by the handler
+  volatile uint32_t wakeSlot[kSlots];   // gen[] index kicked by summaryHandler (default: own slot)
   volatile uint32_t gen[kSlots];        // its wake-up word: handler entries that found it pending
   volatile uint64_t entries, strays;
   char owner[16];
@@ -410,7 +416,7 @@ inline void summaryHandler(void *context)
     if (!(rd32(page + kIntrCfg) & kCfgEnable) || !(rd32(page + kIntrStatus) & 1)) continue;
     wr32(page + kIntrCfg, s->masked[i]);
     ours = true;
-    kick(&s->gen[i]);
+    kick(&s->gen[resolveWakeSlot(i, s->wakeSlot[i], kSlots)]);
   }
   dsb();
   if (ours) return;
@@ -493,13 +499,13 @@ inline Shared *shared(const char *who, char *why, size_t whySize)
 // INTR_CFG to latched-not-enabled (what the polled drivers did) and claims a slot; arm() enables it, the handler masks it again.
 struct Pin {
   Shared *s;
-  unsigned slot, gpio;
+  unsigned slot, wakeSlot, gpio;
   uintptr_t page;
   uint32_t armed, masked;
   bool ok;
 
   bool live() const { return ok && s->state == kStateUp; }
-  uint32_t gen() const { return ok ? generation(&s->gen[slot]) : 0; }
+  uint32_t gen() const { return ok ? generation(&s->gen[wakeSlot]) : 0; }
   bool latched() const { return rd32(page + kIntrStatus) & 1; }
   void clear()
   {
@@ -517,7 +523,7 @@ struct Pin {
     dsb();
   }
   // True: the handler fired for this pin (or the line went away: live() then says which).
-  bool wait(uint32_t seen, uint32_t ms) { return ok && waitFor(&s->gen[slot], seen, ms); }
+  bool wait(uint32_t seen, uint32_t ms) { return ok && waitFor(&s->gen[wakeSlot], seen, ms); }
   // Latched, not enabled, as before, also without the interrupt path.
   void latchOnly(uintptr_t pageVa, Trigger t)
   {
@@ -528,7 +534,8 @@ struct Pin {
     clear();
   }
   // false: no interrupt (why says it); the pin is then still latched-not-enabled, for polling.
-  bool open(const char *who, unsigned gpioValue, uintptr_t pageVa, Trigger t, char *why, size_t whySize)
+  bool open(const char *who, unsigned gpioValue, uintptr_t pageVa, Trigger t, char *why, size_t whySize,
+            unsigned sharedWakeSlot = kSlots)
   {
     ok = false;
     gpio = gpioValue;
@@ -549,7 +556,9 @@ struct Pin {
       const uint32_t bit = 1u << i, before = __atomic_fetch_or(&s->claimed, bit, __ATOMIC_ACQ_REL);
       if (before & bit) continue;
       slot = i;
+      wakeSlot = resolveWakeSlot(i, sharedWakeSlot, kSlots);
       s->masked[i] = masked;
+      s->wakeSlot[i] = wakeSlot;
       __atomic_store_n(&s->gpio1[i], gpio + 1, __ATOMIC_RELEASE);
       ok = true;
       return true;

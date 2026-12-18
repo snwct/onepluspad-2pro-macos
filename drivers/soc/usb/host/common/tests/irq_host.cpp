@@ -50,6 +50,12 @@ static void testIntrCfg()
   CHECK(reservedCount == 9);
   CHECK(reserved(36) && reserved(39) && !reserved(40) && reserved(48) && reserved(51) && !reserved(52) && reserved(74) && !reserved(75));
   CHECK(!reserved(97) && !reserved(162) && !reserved(80));
+  // Shared TLMM wake-slot resolution: valid wakeSlot shares another slot's gen[]; out-of-range defaults to own slot.
+  CHECK(resolveWakeSlot(3, 8, 8) == 3);
+  CHECK(resolveWakeSlot(4, 3, 8) == 3);
+  CHECK(resolveWakeSlot(4, 0, 8) == 0);
+  CHECK(resolveWakeSlot(4, 7, 8) == 7);
+  CHECK(resolveWakeSlot(4, 99, 8) == 4);
   // Register offsets.
   CHECK(kBase + 162 * kStride + kIntrStatus == 0x0f1a200cull);
   CHECK(kGpios * kStride <= kBytes);

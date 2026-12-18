@@ -102,22 +102,67 @@ int main() {
     policy.onDisconnect();
     assert(!policy.userDisabled && policy.shouldAutoEnable(true, false));
 
-    // Attach: six low samples 20 ms apart. A UART start that fails waits for new evidence, not for a reboot.
+    // Idle / detect / recheck state machine matching oneplus-pogo-keyboard.c:
+    // - Detached idle stays armed on the detect falling-edge IRQ without polling.
+    // - Already-attached low in idle (or a falling edge) enters 20 ms DETECT debounce (6 lows / 3 highs).
+    // - Power-down enters 50 ms RECHECK (12 lows / 20 highs); 20 highs return to idle.
+    // - Failed UART start blocks retries and returns to idle after 12 lows until a new physical edge, detach, or hall change.
     using Sense = erhaiwire::AttachSense;
     Sense sense;
     auto feedSense = [&](bool low, unsigned n) { Sense::Event e = Sense::none; for (unsigned i = 0; i < n; ++i) e = sense.sample(low); return e; };
-    assert(sense.periodMs() == 20 && feedSense(true, 5) == Sense::none && sense.sample(true) == Sense::attach);
+    assert(sense.isIdle() && !sense.idleCheck(false) && sense.isIdle());
+    assert(sense.sample(true) == Sense::none && sense.isIdle());
+    // Already attached on idle entry: mask IRQ and enter 20 ms DETECT debounce (6 lows -> attach).
+    assert(sense.idleCheck(true) && !sense.isIdle() && sense.periodMs() == 20);
+    assert(feedSense(true, 5) == Sense::none && sense.sample(true) == Sense::attach);
+    // Falling edge in idle: debounce, then 3 highs abort back to idle.
+    sense.reset();
+    assert(sense.isIdle());
+    sense.edge();
+    assert(!sense.isIdle() && sense.periodMs() == 20);
+    assert(feedSense(false, 2) == Sense::none && sense.sample(false) == Sense::detach && sense.isIdle());
+    // UART start failed while attached: 12 lows in RECHECK settle back into blocked idle (no infinite 50 ms polling).
     sense.failed();
-    assert(sense.periodMs() == 50 && feedSense(true, 100) == Sense::none);   // still attached: nothing new
-    assert(feedSense(false, 19) == Sense::none && sense.sample(false) == Sense::detach);   // taken off
-    assert(feedSense(true, 5) == Sense::none && sense.sample(true) == Sense::attach);     // put back: tried again
+    assert(!sense.isIdle() && sense.periodMs() == 50);
+    assert(feedSense(true, 11) == Sense::none && !sense.isIdle());
+    assert(sense.sample(true) == Sense::none && sense.isIdle());
+    assert(!sense.idleCheck(true) && sense.isIdle());                                     // still attached: stays blocked in idle
+    // A new physical falling edge clears the block and enters 20 ms DETECT debounce.
+    sense.edge();
+    assert(!sense.isIdle() && sense.periodMs() == 20);
+    assert(feedSense(true, 5) == Sense::none && sense.sample(true) == Sense::attach);
+    // Taking the cover off during RECHECK (20 highs) clears the block and returns to idle.
     sense.failed();
-    assert(feedSense(true, 30) == Sense::none);
-    sense.evidence();                                                                     // the hall sensor changed
+    assert(feedSense(false, 19) == Sense::none && sense.sample(false) == Sense::detach && sense.isIdle());
+    assert(sense.idleCheck(true) && feedSense(true, 5) == Sense::none && sense.sample(true) == Sense::attach);
+    // Taking the cover off while parked in blocked idle (high level observed) also clears the block.
+    sense.failed();
+    assert(feedSense(true, 12) == Sense::none && sense.isIdle());
+    assert(!sense.idleCheck(false) && sense.isIdle());
+    assert(sense.idleCheck(true) && feedSense(true, 5) == Sense::none && sense.sample(true) == Sense::attach);
+    // Hall sensor change while parked in blocked idle allows immediate re-entry to DETECT.
+    sense.failed();
+    assert(feedSense(true, 12) == Sense::none && sense.isIdle() && !sense.idleCheck(true));
+    sense.evidence();
+    assert(sense.idleCheck(true) && feedSense(true, 5) == Sense::none && sense.sample(true) == Sense::attach);
+    // Hall sensor change during RECHECK also unblocks attach at 12 lows.
+    sense.failed();
+    assert(feedSense(true, 11) == Sense::none && !sense.isIdle());
+    sense.evidence();
     assert(sense.sample(true) == Sense::attach);
-    // A powered cover that went silent is sensed again at the recheck rate.
+    // A powered cover that went silent is sensed again at the recheck rate (12 lows attach / 20 highs return to idle).
     sense.poweredOff();
-    assert(sense.periodMs() == 50 && feedSense(true, 11) == Sense::none && sense.sample(true) == Sense::attach);
+    assert(!sense.isIdle() && sense.periodMs() == 50 && feedSense(true, 11) == Sense::none && sense.sample(true) == Sense::attach);
+    sense.poweredOff();
+    assert(feedSense(false, 19) == Sense::none && sense.sample(false) == Sense::detach && sense.isIdle());
+    // Sleep while online resets into DETECT so a cover removed during sleep still emits detach and drops stale HIDs.
+    sense.reset(true);
+    assert(!sense.isIdle() && sense.periodMs() == 20);
+    assert(feedSense(false, 2) == Sense::none && sense.sample(false) == Sense::detach && sense.isIdle());
+    // Sleep while offline resets cleanly into idle with any prior block cleared.
+    sense.failed();
+    sense.reset(false);
+    assert(sense.isIdle() && sense.idleCheck(true));
 
     puts("cover state PASS");
 }

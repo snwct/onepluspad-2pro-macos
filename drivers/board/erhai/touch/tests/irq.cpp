@@ -64,5 +64,14 @@ int main() {
     const uint32_t wakeArmed = sm8750tlmm::intrCfg(0xffffffff, Trigger::falling, true, true);
     assert(!(wakeMasked & kCfgEnable) && !(wakeMasked & kCfgWakeupEnable));
     assert((wakeArmed & kCfgEnable) && (wakeArmed & kCfgWakeupEnable));
+    // Shared TLMM wake-slot resolution: valid wakeSlot redirects to that slot; out-of-range defaults to own slot.
+    static_assert(resolveWakeSlot(3, 8, 8) == 3);
+    static_assert(resolveWakeSlot(4, 3, 8) == 3);
+    static_assert(resolveWakeSlot(4, 0, 8) == 0);
+    static_assert(resolveWakeSlot(4, 7, 8) == 7);
+    static_assert(resolveWakeSlot(4, 99, 8) == 4);
+    assert(resolveWakeSlot(3, 8, 8) == 3);
+    assert(resolveWakeSlot(4, 3, 8) == 3);
+    assert(resolveWakeSlot(4, 99, 8) == 4);
     return 0;
 }
