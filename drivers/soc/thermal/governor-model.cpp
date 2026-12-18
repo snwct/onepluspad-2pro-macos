@@ -167,14 +167,7 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
       running[c] = next[c];
       if (policy == Policy::task && sched[d].shouldUpdate(now)) {
         const uint32_t reqKhz = tracker.domainDemandKhz(domainMask[d], now, curKhz, maxKhz);
-        unsigned target = scmi::slowestAtLeast(dom[d], reqKhz);
-        const uint32_t curTarget = sched[d].nextLevel;
-        const uint32_t idleNow = tracker.idleCount(c);
-        if (target < curTarget) {
-          if (sched[d].holdFreq(c, idleNow)) target = curTarget;
-        } else {
-          sched[d].savedIdle[c] = idleNow;
-        }
+        const unsigned target = scmi::slowestAtLeast(dom[d], reqKhz);
         switchLevel(d, now, target);
       }
     }

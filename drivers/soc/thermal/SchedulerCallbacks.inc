@@ -46,14 +46,20 @@ governor::ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread) {
     return thread && thread->perfctl_class != PERFCONTROL_CLASS_IDLE ?
         static_cast<governor::ThreadLoad *>(thread->perfctl_state) : nullptr;
 }
+bool interactiveFloorEligible(const struct perfcontrol_thread_data *thread) {
+    return thread &&
+           thread->perfctl_class != PERFCONTROL_CLASS_IDLE &&
+           thread->perfctl_class != PERFCONTROL_CLASS_BACKGROUND &&
+           thread->perfctl_class != PERFCONTROL_CLASS_UTILITY;
+}
 void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
-                     governor::ThreadLoad *off, governor::ThreadLoad *on) {
+                     governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible) {
     const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
     const uint32_t curKhz = d >= 0 ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
     const uint32_t maxKhz = d >= 0 ? schedState.maxKhz[d] : 0;
     const bool quantum = event == QUANTUM_EXPIRY;
     // A quantum continues the same run. liveKhz() projects it from the last real switch.
-    if (!quantum) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz);
+    if (!quantum) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz, floorEligible);
     if (d < 0 || !schedState.domains[d].count ||
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
@@ -67,14 +73,6 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
         tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d));
     unsigned target = scmi::slowestAtLeast(schedState.domains[d], reqKhz);
     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
-    if (!quantum) {
-        const uint32_t idleNow = tracker.idleCount(cpu);
-        if (target < curTarget) {
-            if (ds.holdFreq(cpu, idleNow)) target = curTarget;
-        } else {
-            __atomic_store_n(&ds.savedIdle[cpu], idleNow, __ATOMIC_RELAXED);
-        }
-    }
     target = ds.clampLevel(target);
     const bool rising = target > curTarget;
     if (target == curTarget || (quantum && !rising) || !ds.shouldUpdate(now, rising)) return;
@@ -107,14 +105,15 @@ void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, ui
                    struct perfcontrol_cpu_counters *, uint64_t *) {
     CallbackScope scope;
     if (!scope.accepts(timestamp)) return;
-    updateFrequency(event, cpu, timestamp, threadLoad(offcore), threadLoad(oncore));
+    updateFrequency(event, cpu, timestamp, threadLoad(offcore), threadLoad(oncore),
+                    interactiveFloorEligible(oncore));
 }
 void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint32_t,
                  struct perfcontrol_thread_data *thread, uint64_t *) {
     CallbackScope scope;
     if (!scope.accepts(timestamp)) return;
     if (event == QUANTUM_EXPIRY && threadLoad(thread))
-        updateFrequency(event, cpu, timestamp, nullptr, nullptr);
+        updateFrequency(event, cpu, timestamp, nullptr, nullptr, false);
 }
 void boostInputNow() {
     CallbackScope scope;

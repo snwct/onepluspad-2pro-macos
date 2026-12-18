@@ -144,13 +144,12 @@ struct ThreadLoad {
 struct CoreLoad {
   uint64_t slot;
   uint64_t fiSlot;
-  uint64_t burstSlot;      // (stamp - base) << 12 | interactive burst score (0..1024)
+  uint64_t burstSlot;      // (stamp - base) << 12 | floorEligible << 11 | interactive burst score (0..1024)
   uint64_t rqStamp;        // single-writer (core csw): last runqueue busy update
   uint64_t lastIdleStamp;  // single-writer (core csw): timestamp when core entered idle
   uint32_t rqUtil;         // single-writer (core csw): decaying per-CPU busy wall util (kUtilOne)
   uint32_t rqFiUtil;       // single-writer (core csw): decaying per-CPU busy freq-invariant util (kUtilOne)
   uint32_t peak;           // kSlotOne units
-  uint32_t idleCalls;      // incremented when entering idle (sugov_hold_freq)
   bool rqRunning;          // single-writer (core csw): whether a non-idle thread was running
 };
 
@@ -182,7 +181,7 @@ class Tracker {
 
   // A switch on core `cpu` at `now`; nullptr for the idle thread.
   void contextSwitch(unsigned cpu, uint64_t now, ThreadLoad *off, ThreadLoad *on,
-                     uint32_t curKhz = 0, uint32_t maxKhz = 0)
+                     uint32_t curKhz = 0, uint32_t maxKhz = 0, bool floorEligible = true)
   {
     if (cpu >= kCores) return;
     CoreLoad &core = cores[cpu];
@@ -242,14 +241,17 @@ class Tracker {
     } else if (halfLife && now > bStamp) {
       burst = fade(burst, remains(now - bStamp, halfLife >> 2));
     }
-    if (off && on) {
-      burst += kHandoffBoost;
-    } else if (!off && on && halfLife && core.lastIdleStamp && now >= core.lastIdleStamp &&
-               (now - core.lastIdleStamp) < (halfLife >> 5)) {
-      burst += kRapidWakeBoost;
+    if (on && floorEligible) {
+      if (off) {
+        burst += kHandoffBoost;
+      } else if (halfLife && core.lastIdleStamp && now >= core.lastIdleStamp &&
+                 (now - core.lastIdleStamp) < (halfLife >> 5)) {
+        burst += kRapidWakeBoost;
+      }
     }
     if (burst > kInteractiveMax) burst = kInteractiveMax;
-    __atomic_store_n(&core.burstSlot, (since << 12) | burst, __ATOMIC_RELAXED);
+    const uint64_t burstActive = (on && floorEligible) ? (1u << 11) : 0u;
+    __atomic_store_n(&core.burstSlot, (since << 12) | burstActive | burst, __ATOMIC_RELAXED);
 
     const uint32_t idleWall = rqWallSlot > leftWall ? rqWallSlot : leftWall;
     const uint32_t idleFi = rqFiSlot > leftFi ? rqFiSlot : leftFi;
@@ -270,21 +272,15 @@ class Tracker {
       const uint32_t activeFi = on->fiEst > on->fiUtil ? on->fiEst : on->fiUtil;
       const uint32_t inWallSlot = on->util >> 10;
       const uint32_t inFiSlot = activeFi >> 10;
-      const uint32_t effWall = rqWallSlot > inWallSlot ? rqWallSlot : inWallSlot;
-      const uint32_t effFi = rqFiSlot > inFiSlot ? rqFiSlot : inFiSlot;
+      const uint32_t effWall = idleWall > inWallSlot ? idleWall : inWallSlot;
+      const uint32_t effFi = idleFi > inFiSlot ? idleFi : inFiSlot;
       slot = since << 12 | 1u << 11 | effWall;
       fiSlot = since << 12 | 1u << 11 | effFi;
     } else {
       core.lastIdleStamp = now;
-      __atomic_fetch_add(&core.idleCalls, 1u, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&core.slot, slot, __ATOMIC_RELAXED);
     __atomic_store_n(&core.fiSlot, fiSlot, __ATOMIC_RELAXED);
-  }
-
-  uint32_t idleCount(unsigned cpu) const
-  {
-    return cpu < kCores ? __atomic_load_n(&cores[cpu].idleCalls, __ATOMIC_RELAXED) : 0;
   }
 
   // The core's task demand at `now`, kSlotOne units; starts the next peak window.
@@ -344,6 +340,7 @@ class Tracker {
     const uint64_t slot = __atomic_load_n(&cores[cpu].slot, __ATOMIC_RELAXED);
     if (!(slot >> 11 & 1)) return 0u;
     const uint64_t bSlot = __atomic_load_n(&cores[cpu].burstSlot, __ATOMIC_RELAXED);
+    if (!(bSlot >> 11 & 1)) return 0u;
     uint32_t burst = uint32_t(bSlot & 2047u);
     if (!burst) return 0;
     const uint64_t bStamp = base + (bSlot >> 12);
@@ -397,7 +394,6 @@ struct SchedutilDomain {
   uint64_t lastUpdate = 0;
   uint32_t nextLevel = 0;
   uint32_t maxLevel = 0;   // atomic upper OPP ceiling (thermal / cap* / fixed* / mode 0/1)
-  uint32_t savedIdle[Tracker::kCores]{};
 
   bool shouldUpdate(uint64_t now, bool rising = true) const
   {
@@ -410,14 +406,6 @@ struct SchedutilDomain {
   {
     const uint32_t cap = __atomic_load_n(&maxLevel, __ATOMIC_ACQUIRE);
     return target > cap ? cap : target;
-  }
-
-  // sugov_hold_freq: maintain current OPP when reducing frequency without an intervening idle.
-  bool holdFreq(unsigned cpu, uint32_t idleNow)
-  {
-    if (cpu >= Tracker::kCores) return false;
-    const uint32_t prev = __atomic_exchange_n(&savedIdle[cpu], idleNow, __ATOMIC_RELAXED);
-    return idleNow == prev;
   }
 
   // Caller holds the domain lock. Measure the firmware interval from the completed

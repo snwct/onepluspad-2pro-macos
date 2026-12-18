@@ -3,7 +3,17 @@
 namespace registered_callbacks {
 
 enum perfcontrol_event { CONTEXT_SWITCH, QUANTUM_EXPIRY, THREAD_GROUP_UPDATE, PERFCONTROL_ATTR_UPDATE };
-enum { PERFCONTROL_CLASS_IDLE = 1, PERFCONTROL_CLASS_NONUI = 6, SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5 };
+enum {
+    PERFCONTROL_CLASS_IDLE = 1,
+    PERFCONTROL_CLASS_KERNEL = 2,
+    PERFCONTROL_CLASS_REALTIME = 3,
+    PERFCONTROL_CLASS_BACKGROUND = 4,
+    PERFCONTROL_CLASS_UTILITY = 5,
+    PERFCONTROL_CLASS_NONUI = 6,
+    PERFCONTROL_CLASS_UI = 7,
+    PERFCONTROL_CLASS_ABOVEUI = 8,
+    SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5,
+};
 struct perfcontrol_thread_data { int perfctl_class; void *perfctl_state; };
 struct perfcontrol_cpu_counters {};
 struct sched_perfcontrol_callbacks {
@@ -280,6 +290,95 @@ void testInputBoost()
     CHECK(hw.mmio == perf.levels[3].key);
     CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], perf.levels[3].khz, 0) ==
           perf.levels[3].khz);
+}
+
+void testDropWithoutIdleAndBackgroundFloorExclusion()
+{
+    TestDomain hw;
+    const auto &perf = schedState.domains[0];
+
+    // 1. Dropping demand lowers OPP on a thread->thread switch without an intervening idle.
+    const unsigned boostLevel = scmi::slowestAtLeast(perf, governor::kInputBoostFloorPerfKhz);
+    schedState.inputBoostDurationAbs = 500;
+    schedState.sched[0].downRateLimitAbs = 1000;
+    governor::ThreadLoad bg1{100000, governor::kUtilOne / 16, governor::kUtilOne / 16, 0, 0};
+    governor::ThreadLoad bg2{100000, governor::kUtilOne / 16, governor::kUtilOne / 16, 0, 0};
+    perfcontrol_thread_data bgT{PERFCONTROL_CLASS_BACKGROUND, &bg1};
+    perfcontrol_thread_data bg2T{PERFCONTROL_CLASS_BACKGROUND, &bg2};
+    clockNow = 900000;
+    boostInputNow();
+    CHECK(schedState.sched[0].nextLevel == boostLevel);
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, nullptr, &bgT, nullptr, nullptr);
+    clockNow += 1000;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &bgT, &bg2T, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel < boostLevel);
+    CHECK(hw.mmio == perf.levels[schedState.sched[0].nextLevel].key);
+
+    // 2. BACKGROUND and UTILITY handoffs/rapid wakes never build burst or request the 1.69 GHz interactive floor.
+    governor::ThreadLoad bgA{100000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    governor::ThreadLoad bgB{100000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    perfcontrol_thread_data bgAT{PERFCONTROL_CLASS_BACKGROUND, &bgA};
+    perfcontrol_thread_data utilBT{PERFCONTROL_CLASS_UTILITY, &bgB};
+    perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, nullptr};
+    clockNow += 500000;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &bg2T, &idleT, nullptr, nullptr);
+    clockNow += 200;  // rapid wake (< 1 ms)
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &bgAT, nullptr, nullptr);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &bgAT, &utilBT, nullptr, nullptr);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &utilBT, &bgAT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == 0u);
+    CHECK((tracker.cores[0].burstSlot & 2047u) == 0u);
+
+    // 3. NONUI, KERNEL, and REALTIME remain floor-eligible; switching to BACKGROUND/UTILITY drops the floor immediately.
+    governor::ThreadLoad uiA{100000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    governor::ThreadLoad uiB{100000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    governor::ThreadLoad kernA{100000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    governor::ThreadLoad rtA{100000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    perfcontrol_thread_data uiAT{PERFCONTROL_CLASS_NONUI, &uiA};
+    perfcontrol_thread_data uiBT{PERFCONTROL_CLASS_NONUI, &uiB};
+    perfcontrol_thread_data kernT{PERFCONTROL_CLASS_KERNEL, &kernA};
+    perfcontrol_thread_data rtT{PERFCONTROL_CLASS_REALTIME, &rtA};
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &bgAT, &uiAT, nullptr, nullptr);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiAT, &uiBT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == governor::kInteractiveFloorKhz);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiBT, &kernT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == governor::kInteractiveFloorKhz);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &kernT, &rtT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == governor::kInteractiveFloorKhz);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &rtT, &utilBT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == 0u);
+
+    // 4. Preempting a migrated high-util thread on a cold core must not dip below going idle,
+    //    and demand must fall cleanly once the low-util preemptor switches out.
+    clockNow += 500000;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &utilBT, &idleT, nullptr, nullptr);
+    clockNow += 500000;
+    governor::ThreadLoad heavy{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+    governor::ThreadLoad lightA{clockNow, governor::kUtilOne / 16, governor::kUtilOne / 16, 0, 0};
+    governor::ThreadLoad lightB{clockNow, governor::kUtilOne / 16, governor::kUtilOne / 16, 0, 0};
+    perfcontrol_thread_data heavyT{PERFCONTROL_CLASS_NONUI, &heavy};
+    perfcontrol_thread_data lightAT{PERFCONTROL_CLASS_BACKGROUND, &lightA};
+    perfcontrol_thread_data lightBT{PERFCONTROL_CLASS_BACKGROUND, &lightB};
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &heavyT, nullptr, nullptr);
+    const uint32_t busyKhz =
+        tracker.domainDemandKhz(1, clockNow, kPerfOpps[15], kPerfOpps[15], 0, 0);
+    CHECK(busyKhz == kPerfOpps[15]);
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &heavyT, &lightAT, nullptr, nullptr);
+    CHECK((tracker.cores[0].slot & 2047u) >= governor::kSlotOne * 9 / 10);
+    CHECK((tracker.cores[0].fiSlot & 2047u) >= governor::kSlotOne * 9 / 10);
+    CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[15], kPerfOpps[15], 0, 0) == kPerfOpps[15]);
+    clockNow += 2000;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &lightAT, &lightBT, nullptr, nullptr);
+    CHECK((tracker.cores[0].slot & 2047u) < governor::kSlotOne / 2);
+    CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[15], kPerfOpps[15], 0, 0) < kPerfOpps[15] / 2);
 }
 
 }  // namespace registered_callbacks
