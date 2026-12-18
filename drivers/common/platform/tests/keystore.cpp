@@ -1338,9 +1338,57 @@ int main()
         assert(verifyUser(apfsClient, pwA, verifierA, boundToken, 0) == kIOReturnSuccess);
         assert(verifyUser(apfsClient, pwA, verifierA, boundToken, 2) == kIOReturnNotPermitted);
         assert(verifyUser(authdClient, pwA, verifierA, boundToken, 2) == kIOReturnNotPermitted);
-        // Non-empty ACM context is refused even on a blank-password verifier (no SEP to validate ACM).
-        assert(verifyUser(od, pwA, verifierA, boundToken, 2, {1, 2, 3, 4}) == kIOReturnNotPermitted);
-        assert(verifyUser(od, {}, verifierEmpty, emptyBoundToken, 2, {1, 2, 3, 4}) == kIOReturnNotPermitted);
+        // Non-empty ACM handle: reject invalid lengths, never call ACM on wrong password, inject verified
+        // passphrase credential into AppleCredentialManager on success, and propagate ACM errors cleanly.
+        {
+            const std::vector<uint8_t> acmHandle{0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+                                                 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f};
+            gAcmCalls.clear();
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, {1, 2, 3, 4}) == kIOReturnBadArgument);
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, std::vector<uint8_t>(17, 0xaa)) == kIOReturnBadArgument);
+            assert(verifyUser(od, pwWrong, verifierA, boundToken, 2, acmHandle) == kIOReturnNotReadable);
+            assert(verifyUser(od, pwA, verifierA, unboundToken, 2, acmHandle) == kIOReturnNotReadable);
+            assert(gAcmCalls.empty());
+
+            // Undersized output buffer must fail before calling ACM (no credential side effect).
+            {
+                const std::vector<uint8_t> inDer = fvSeq({noParams, pwA, verifierA, boundToken, acmHandle});
+                uint64_t sIn[3] = {reinterpret_cast<uintptr_t>(inDer.data()), inDer.size(), 2};
+                uint8_t tiny[1]{};
+                IOExternalMethodArguments a{sIn, 3, nullptr, 0, tiny, sizeof(tiny)};
+                assert(od->externalMethod(75, &a) == kIOReturnNoSpace);
+                assert(gAcmCalls.empty());
+            }
+
+            gAcmReturn = kIOReturnSuccess;
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, acmHandle) == kIOReturnSuccess);
+            assert(gAcmCalls.size() == 1 && gMockAcmService.refs == 1);
+            const MockAcmCall &c = gAcmCalls[0];
+            assert(c.functionName == "performCommandV3" && c.wait && c.outDescNull && c.outLen == 0);
+            assert(c.inDirection == kIODirectionOut && c.inBytes.size() == 60);
+            assert(getLe32(c.inBytes.data()) == 0x53435244u);  // "DRCS"
+            assert(c.inBytes[4] == 5 && c.inBytes[5] == 0 && c.inBytes[6] == 0 && c.inBytes[7] == 2);
+            assert(std::memcmp(c.inBytes.data() + 8, acmHandle.data(), 16) == 0);
+            assert(getLe32(c.inBytes.data() + 24) == 1 && getLe32(c.inBytes.data() + 28) == 1);
+            assert(getLe32(c.inBytes.data() + 32) == 0 && getLe32(c.inBytes.data() + 36) == 0xffffffffu);
+            assert(getLe32(c.inBytes.data() + 52) == 0 && getLe32(c.inBytes.data() + 56) == 1);
+            int32_t pid = 0;
+            uint64_t taskPtr = 1;
+            std::memcpy(&pid, c.ctxBytes.data(), 4);
+            std::memcpy(&taskPtr, c.ctxBytes.data() + 4, 8);
+            assert(pid == -2 && taskPtr == 0 && c.ctxBytes[12] == 5);
+
+            // ACM error or missing AppleCredentialManager must fail closed with kAksError without leaking refs.
+            gAcmReturn = -6;
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, acmHandle) == kAksError);
+            assert(gMockAcmService.refs == 1);
+            gAcmReturn = kIOReturnSuccess;
+            gAcmPresent = false;
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, acmHandle) == kAksError);
+            assert(gMockAcmService.refs == 1);
+            gAcmPresent = true;
+            gAcmCalls.clear();
+        }
         assert(verifyUser(od, pwWrong, verifierA, boundToken) == kIOReturnNotReadable);
         assert(verifyUser(od, pwA, verifierA, unboundToken) == kIOReturnNotReadable);
         assert(verifyUser(od, {}, verifierEmpty, boundToken) == kIOReturnNotReadable);  // unrelated KEK

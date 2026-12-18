@@ -240,14 +240,38 @@ public:
     }
 };
 
-class OSDictionary : public OSObject {};
+class OSDictionary : public OSObject {
+public:
+    std::string matchName;
+};
+
+class OSIterator : public OSObject {
+public:
+    std::vector<OSObject *> items;
+    size_t index = 0;
+    OSObject *getNextObject() { return index < items.size() ? items[index++] : nullptr; }
+};
+
+using IODirection = uint32_t;
+constexpr IODirection kIODirectionOut = 2;
 
 class IOMemoryDescriptor : public OSObject {
 public:
     uint8_t bytes[512]{};
     size_t length = sizeof(bytes);
+    IODirection direction = 0;
     unsigned prepared = 0, completed = 0;
     IOReturn prepareResult = kIOReturnSuccess;
+    static IOMemoryDescriptor *withAddress(void *address, IOByteCount withLength, IODirection withDirection)
+    {
+        if (!address || withLength > sizeof(bytes))
+            return nullptr;
+        auto *d = new IOMemoryDescriptor;
+        std::memcpy(d->bytes, address, withLength);
+        d->length = withLength;
+        d->direction = withDirection;
+        return d;
+    }
     size_t getLength() const { return length; }
     IOReturn prepare() { ++prepared; return prepareResult; }
     IOReturn complete() { ++completed; return kIOReturnSuccess; }
@@ -310,10 +334,40 @@ public:
 #define OSDeclareDefaultStructors(name)
 #define OSDefineMetaClassAndStructors(name, base)
 
+struct MockAcmCall {
+    std::string functionName;
+    bool wait = false;
+    IODirection inDirection = 0;
+    std::vector<uint8_t> inBytes;
+    bool outDescNull = false;
+    uint32_t outLen = 0;
+    std::vector<uint8_t> ctxBytes;
+};
+inline std::vector<MockAcmCall> gAcmCalls;
+inline IOReturn gAcmReturn = kIOReturnSuccess;
+inline bool gAcmPresent = true;
+
 class IOService : public OSObject {
 public:
     unsigned publications = 0, stops = 0;
     std::vector<std::pair<UInt32, int32_t>> messages;  // interest messages with a 4-byte argument
+    static OSDictionary *serviceMatching(const char *name)
+    {
+        auto *d = new OSDictionary;
+        d->matchName = name ? name : "";
+        return d;
+    }
+    static OSIterator *getMatchingServices(OSDictionary *matching);
+    virtual IOReturn callPlatformFunction(const char *functionName, bool wait, void *p1, void *p2, void *p3, void *p4)
+    {
+        (void)functionName;
+        (void)wait;
+        (void)p1;
+        (void)p2;
+        (void)p3;
+        (void)p4;
+        return kIOReturnUnsupportedMode;
+    }
     virtual IOReturn messageClients(UInt32 type, void *argument = nullptr, size_t argSize = 0)
     {
         int32_t value = 0;
@@ -329,9 +383,43 @@ public:
     void setName(const char *) {}
     bool setProperty(const char *, bool) { return true; }
     void registerService() { ++publications; }
-    virtual IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) = 0;
-    virtual IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **) = 0;
+    virtual IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) { return kIOReturnUnsupportedMode; }
+    virtual IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **) { return kIOReturnUnsupportedMode; }
 };
+
+class MockAcmService final : public IOService {
+public:
+    void release() override { if (refs > 0) --refs; }
+    IOReturn callPlatformFunction(const char *functionName, bool wait, void *p1, void *p2, void *p3, void *p4) override
+    {
+        MockAcmCall call;
+        call.functionName = functionName ? functionName : "";
+        call.wait = wait;
+        auto *desc = static_cast<IOMemoryDescriptor *>(p1);
+        if (desc) {
+            call.inDirection = desc->direction;
+            call.inBytes.assign(desc->bytes, desc->bytes + desc->length);
+        }
+        call.outDescNull = (p2 == nullptr);
+        if (p3)
+            call.outLen = *static_cast<uint32_t *>(p3);
+        if (p4) {
+            const auto *raw = static_cast<const uint8_t *>(p4);
+            call.ctxBytes.assign(raw, raw + 32);
+        }
+        gAcmCalls.push_back(std::move(call));
+        return gAcmReturn;
+    }
+};
+inline MockAcmService gMockAcmService;
+
+inline OSIterator *IOService::getMatchingServices(OSDictionary *matching)
+{
+    auto *it = new OSIterator;
+    if (matching && matching->matchName == "AppleCredentialManager" && gAcmPresent)
+        it->items.push_back(&gMockAcmService);
+    return it;
+}
 
 constexpr size_t SHA256_DIGEST_LENGTH = 32;
 struct SHA256_CTX {
