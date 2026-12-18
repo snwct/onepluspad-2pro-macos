@@ -1984,6 +1984,71 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "kernel-launch-constraint-facts"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/k27-launch-constraint-data-caller-facts.patch",
+  "tests/kernel/test_launch_constraint_facts.c",
+]
+run = '''
+python3 - "$OUT" <<'PY'
+import sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+patch = Path("kernel/patches/xnu-12377.121.6/local/k27-launch-constraint-data-caller-facts.patch").read_text()
+
+def section(path):
+    start = patch.index(f"diff --git a/{path} b/{path}")
+    nxt = patch.find("\ndiff --git ", start + 1)
+    return patch[start:nxt if nxt > 0 else len(patch)]
+
+abi = []
+abi.append("struct launch_constraint_data {")
+abi.append("\tcs_launch_type_t launch_type;")
+for line in section("osfmk/kern/cs_blobs.h").splitlines():
+    if line.startswith("+") and not line.startswith("+++"):
+        abi.append(line[1:])
+abi.append("};")
+abi.append("typedef struct launch_constraint_data *launch_constraint_data_t;")
+for line in section("bsd/sys/imgact.h").splitlines():
+    if line.startswith("+#define IMGPF2_"):
+        abi.append(line[1:])
+(out / "lcd_abi.h").write_text("\n".join(abi) + "\n")
+
+impl = []
+for line in section("bsd/kern/kern_cs.c").splitlines():
+    if line.startswith("+") and not line.startswith("+++"):
+        impl.append(line[1:])
+in_helper = False
+for line in section("bsd/kern/kern_exec.c").splitlines():
+    if line == "+static void":
+        in_helper = True
+    if in_helper:
+        if line.startswith("+") and not line.startswith("+++"):
+            impl.append(line[1:])
+            if line == "+}":
+                in_helper = False
+(out / "lcd_impl.h").write_text("\n".join(impl) + "\n")
+
+init_lines = []
+in_init = False
+for line in section("security/mac_process.c").splitlines():
+    if "struct launch_constraint_data lcd = {" in line and line.startswith("+"):
+        in_init = True
+    if in_init:
+        if line.startswith("+") and not line.startswith("+++"):
+            init_lines.append(line[1:])
+            if line.strip().endswith("};"):
+                in_init = False
+assert init_lines, "missing struct launch_constraint_data lcd initializer in security/mac_process.c"
+(out / "lcd_init.h").write_text("\n".join(init_lines) + "\n")
+PY
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" tests/kernel/test_launch_constraint_facts.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "kernel-vm-compressor-kva"
 paths = [
   "kernel/patches/xnu-12377.121.6/local/vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch",
