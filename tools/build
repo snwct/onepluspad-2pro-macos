@@ -986,7 +986,8 @@ def firmware_version(esp, board_config=None):
     files += ['firmware/boot-manager/generated/PickerAssets.h']
     files += ['boot/darwin/DarwinBoot/' + name for name in ('Entry.S', 'BootArgs.h', 'WindowSize.h', 'DarwinBoot.c')]
     if esp:
-        files += ['tools/uefi-ufs-stage.py', 'drivers/soc/ufs/Erhai.h', 'drivers/soc/ufs/SmmuTakeover.h']
+        files += ['tools/uefi-ufs-stage.py', 'drivers/soc/ufs/Erhai.h', 'drivers/soc/ufs/SmmuTakeover.h',
+                  'drivers/common/smmu/SmmuAsid.h']
         files += [p.relative_to(REPO).as_posix() for p in sources(REPO / 'firmware/ufs-loader', recursive=False)
                   if p.suffix in ('.c', '.cpp', '.h', '.inf')]
     for name in files:

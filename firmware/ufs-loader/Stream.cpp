@@ -60,8 +60,8 @@ extern "C" const char *UfsAttachStream(uint64_t *tables, uint64_t dma, unsigned 
     if (err) return err;
     auto put = [cb](unsigned reg, uint32_t v) { writeReg(cb + reg, v); };
     put(0x10, ((id >> 4) & 7) | (7U << 15));
-    put(0x20, uint32_t(table)); put(0x24, uint32_t(table >> 32));
-    put(0x28, 0); put(0x2c, 0);
+    put(0x20, uint32_t(table)); put(0x24, ufsSmmuTtbr0Hi(table, plan.bank));
+    put(0x28, 0); put(0x2c, ufsSmmuTtbr1Hi(plan.bank));
     put(0x30, (64-inputBits) | (1U<<8) | (1U<<10) | (3U<<12) | (1U<<23));
     put(0x34, 0); put(0x38, 0x0444ff); put(0x3c, 0);
     put(0x58, readReg(cb + 0x58));

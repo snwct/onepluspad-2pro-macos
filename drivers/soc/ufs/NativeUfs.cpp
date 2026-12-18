@@ -272,10 +272,13 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
     // TCR2: PASize = IDR2.OAS, SEP = upstream (7). Hardware 2026-10-23: with SEP=0 (sign bit 31)
     // the DMA address 0x8c806a000 was taken as a TTBR1 address and faulted at level 0 (EPD1).
     put (0x10, ((read32 (smmu, 0x28) >> 4) & 7) | (7U << 15));
-    put (0x20, static_cast<uint32_t> (tablePhys));        // TTBR0, ASID 0
-    put (0x24, static_cast<uint32_t> (tablePhys >> 32));
+    const uint32_t ttbr0Lo = static_cast<uint32_t> (tablePhys);
+    const uint32_t ttbr0Hi = ufsSmmuTtbr0Hi (tablePhys, bank);
+    const uint32_t ttbr1Hi = ufsSmmuTtbr1Hi (bank);
+    put (0x20, ttbr0Lo);                                  // TTBR0, 8-bit ASID = bank (TCR2.AS=0)
+    put (0x24, ttbr0Hi);
     put (0x28, 0);
-    put (0x2c, 0);
+    put (0x2c, ttbr1Hi);
     uint32_t tcr = (64 - ias) | (1U << 8) | (1U << 10) | (3U << 12) | (1U << 23);  // T0SZ, WB walks, IS, 4K, EPD1
     put (0x30, tcr);
     put (0x34, 0);
@@ -288,8 +291,10 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
     if (read32 (cb, 0x7f4) & 1) panic ("NATIVE_UFS: context TLB sync timeout");
     put (0x0, 0x67);                                      // M | TRE | AFE | CFRE | CFIE, faults terminate
     sctlr = read32 (cb, 0x0);
-    if (sctlr != 0x67 || read32 (cb, 0x30) != tcr) {
-      panic ("NATIVE_UFS smmu: identity context readback sctlr=%x tcr=%x ttbr0=%x", sctlr, read32 (cb, 0x30), read32 (cb, 0x20));
+    if (sctlr != 0x67 || read32 (cb, 0x30) != tcr || read32 (cb, 0x20) != ttbr0Lo ||
+        read32 (cb, 0x24) != ttbr0Hi || read32 (cb, 0x2c) != ttbr1Hi) {
+      panic ("NATIVE_UFS smmu: identity context readback sctlr=%x tcr=%x ttbr0=%x/%x ttbr1hi=%x",
+             sctlr, read32 (cb, 0x30), read32 (cb, 0x20), read32 (cb, 0x24), read32 (cb, 0x2c));
     }
     gRootDiagnostic.sctlr = sctlr;
     failure = attachUfsStream (plan, stream, readGr, writeGr);
@@ -305,7 +310,7 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
     gRootDiagnostic.smr = readGr (0x800 + 4 * index);
     gRootDiagnostic.s2cr = readGr (0xc00 + 4 * index);
   }
-  IOLog ("NativeUfs: stage-1 active SID=%x slot=%u bank=%u sctlr=%x\n", stream, index, bank, sctlr);
+  IOLog ("NativeUfs: stage-1 active SID=%x slot=%u bank=%u asid=%u sctlr=%x\n", stream, index, bank, ufsSmmuAsid (bank), sctlr);
   report[0] = index | (bank << 16);
   report[1] = cbar;
   report[2] = sctlr;
