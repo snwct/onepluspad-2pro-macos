@@ -1057,11 +1057,12 @@ extern "C" int sm8750_video_native_open(uint32_t *sessionId)
   return rc;
 }
 
-extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *format)
+extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *format, bool externalRaw)
 {
   // All work here depends on the validated format, not an access unit. VT's
   // synchronous StartSession must finish it before item/window eligibility.
-  if (!sm8750_video_native_ready() || !format || !codec::nativeAdmitted(*format)) return -22;
+  if (!sm8750_video_native_ready() || !format || !codec::nativeAdmitted(*format) ||
+      (externalRaw && (format->s.left || format->s.top))) return -22;
   CoreHold hold;
   const int index = gSessions.index(sid);
   if (index < 0 || gDecoders[index] || gEncoders[index]) return -22;
@@ -1079,7 +1080,7 @@ extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *fo
   owner->tx.timeoutObserver=nativeTimeoutSnapshot;owner->tx.observerContext=owner;
   owner->tx.history=&owner->history;owner->tx.streaming=true;
   owner->tx.sessionId=sid;owner->tx.checkGolden=false;
-  owner->tx.initialRawCount=0;
+  owner->tx.initialRawCount=externalRaw?0u:~0u;
   owner->tx.accessUnit=nullptr;owner->tx.accessUnitBytes=0;
   const uint32_t align = format->codecAlign();
   const uint32_t codedWidth = caps::codedAlignUp(format->s.codedWidth, align);
@@ -1091,7 +1092,7 @@ extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *fo
   d.mbpf = vload::mbpf(codedWidth, codedHeight);
   d.fps = vload::kMaximumFps;
   d.decoder = true;
-  int rc = owner->lease.layout.initCodec(format->codec(), codedWidth, codedHeight, format->depth, format->dpbFrames())
+  int rc = owner->lease.layout.initCodec(format->codec(), codedWidth, codedHeight, format->depth, format->dpbFrames(), externalRaw)
                ? kOk : kErrNoMemory;
   if (!rc) {
     owner->tx.activeWidth = format->s.width;
@@ -1103,9 +1104,9 @@ extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *fo
   owner->prepared = rc == 0;
   auto &core = gBringup;
   if (!rc) {
-    note("V11 session arena leased session %08x codec %08x iova %08x layout %u dpb %u raw %u sessions %u",
+    note("V11 session arena leased session %08x codec %08x iova %08x layout %u dpb %u raw %u external-raw %u sessions %u",
          sid, format->format(), owner->lease.layout.iovaBase, owner->lease.layout.arenaBytes(),
-         owner->lease.layout.dpbCount, owner->lease.layout.rawCount, core.leaseCount());
+         owner->lease.layout.dpbCount, owner->lease.layout.rawCount, unsigned(owner->lease.layout.externalRaw), core.leaseCount());
     owner->tx.expectedPoc = format->s.pocType;
     owner->tx.expectedProfile = format->hfiProfile();
     owner->tx.expectedLevel = format->hfiLevel();
@@ -1202,9 +1203,9 @@ extern "C" int sm8750_video_native_poll(uint32_t sid,native::Frame *frame)
     return 0;
   }
   auto *b=o.lease.layout.find(session::Raw,f.index);
-  if(!b||b->queued||b->pendingRelease||b->readonly||o.loanActive[f.index])return kErrHfi;
+  if(!b||b->queued||b->pendingRelease||b->readonly||o.loanActive[f.index]||(f.zeroCopySlot>=0)!=o.lease.layout.externalRaw)return kErrHfi;
   IOMemoryDescriptor *loan = nullptr;
-  if (f.zeroCopySlot < 0) {
+  if (!o.lease.layout.externalRaw) {
     loan=IOSubMemoryDescriptor::withSubRange(gHw.arenaMemory(o.lease.arena),b->off,b->size,kIODirectionInOut);
     if(!loan)return kErrNoMemory;
   }
@@ -1265,16 +1266,6 @@ extern "C" bool sm8750_video_native_layout(uint32_t sid, native::Layout *out)
   out->rawCount = o.tx.rawQueueCount();
   return true;
 }
-// A session whose window the bank's IOVA space cannot hold copies its frames ("slots-full").
-extern "C" bool sm8750_video_native_zerocopy_init(uint32_t sid)
-{
-  if (!gCoreLock) return false;
-  CoreHold hold;
-  NativeOwner *o = decoder(sid);
-  if (!o || !o->tx.rawStarted || gSystemSleeping || gBringup.residentCollapsed) return false;
-  (void)gBringup.configureExternalBuffers(o->lease, o->lease.layout.rawBytes(), o->tx.rawQueueCount() + stream::Credits);
-  return true;
-}
 extern "C" int sm8750_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescriptor *md, uint64_t offset,
                                                 uint32_t bytes, uint32_t *outIova, int *outSlot)
 {
@@ -1283,7 +1274,7 @@ extern "C" int sm8750_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescripto
   {
     CoreHold hold;
     NativeOwner *o = decoder(sid);
-    if (!o) return -22;
+    if (!o || !o->lease.layout.externalRaw) return -22;
     if (gSystemSleeping || gBringup.residentCollapsed) return kErrNoMemory;
     const int hitRc = gBringup.tryExternalBufferHit(o->lease, md, offset, bytes, outIova, outSlot);
     if (hitRc == kOk) return 0;
@@ -1326,7 +1317,7 @@ extern "C" int sm8750_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescripto
   {
     CoreHold hold;
     NativeOwner *o = decoder(sid);
-    if (!o) rc = -22;
+    if (!o || !o->lease.layout.externalRaw) rc = -22;
     else if (!gSystemSleeping && !gBringup.residentCollapsed)
       rc = gBringup.importExternalBuffer(o->lease, md, offset, bytes, pages, pageCount, pin,
                                          outIova, outSlot, freeZeroCopyPin, &handleOwned);

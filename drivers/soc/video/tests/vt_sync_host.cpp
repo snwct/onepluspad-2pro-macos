@@ -201,4 +201,73 @@ static void tiles() {
   {stream::Record f;f.phase=stream::Phase::Submitted;f.completion.begin(0,9,0);assert(!stream::exitEmit(f,false,false));}
   {stream::Record f;f.phase=stream::Phase::Submitted;f.completion.begin(1,9,0);assert(!stream::exitEmit(f,false,true)&&stream::exitEmit(f,false,false));}
 }
-int main(){success(0);success(2);failures();asynchronousRegression();tiles();std::puts("V9 sync host PASS selector-release reentry ACK-before-reply single-owner cancel send-failure deadline async-window4 one-TDem-per-dtil");}
+static void externalRawDbufScheduling() {
+  auto pick = [](const stream::Ledger &l, const bool (&sent)[stream::Credits], const bool (&dropped)[stream::Credits], unsigned active) {
+    return stream::nextExternalDbufFrame(l.frames, sent, [&](unsigned i) { return dropped[i]; }, active);
+  };
+  // 1. Visible frames demand 1 surface each in serial order, skipping Admitting and dropped RASL frames.
+  {
+    stream::Ledger l;
+    bool sent[stream::Credits] = {}, dropped[stream::Credits] = {};
+    auto *f0 = l.accept(10, 1, true); auto *f1 = l.accept(11, 1, true);
+    auto *f2 = l.accept(12, 1, false); // Admitting: must not trigger Dbuf before publication
+    assert(f0 && f1 && f2 && f2->phase == stream::Phase::Admitting);
+    dropped[unsigned(f0 - l.frames)] = true; // dropped RASL never asks for Dbuf
+    const int p1 = pick(l, sent, dropped, 0);
+    assert(p1 == int(f1 - l.frames));
+    sent[p1] = true;
+    assert(pick(l, sent, dropped, 1) == -1);
+  }
+  // 2. Scrubbing/seeking with DoNotOutputFrame (flags & 2, sync or async): requests 1 external Dbuf surface,
+  //    releases+parks it unlocked on each completion (so activeRaw==0 at idle -> VPU power collapse works),
+  //    rebinds the parked spare across 30 consecutive DoNotOutputFrame frames and onto the next visible frame
+  //    with 0 extra Dbufs (dbufCount==1).
+  {
+    stream::Ledger l;
+    bool sent[stream::Credits] = {}, dropped[stream::Credits] = {};
+    unsigned activeRaw = 0, spareCount = 0, dbufCount = 0, spareBinds = 0;
+    for (uint64_t tok = 1; tok <= 30; ++tok) {
+      auto *f = l.accept(tok, tok == 1 ? 2u : 3u, true);
+      assert(f);
+      const unsigned idx = unsigned(f - l.frames);
+      sent[idx] = false; dropped[idx] = false;
+      const int p = pick(l, sent, dropped, activeRaw);
+      assert(p == int(idx));
+      if (spareCount) { --spareCount; ++spareBinds; ++activeRaw; }
+      else { sent[p] = true; ++dbufCount; ++activeRaw; }
+      assert(pick(l, sent, dropped, activeRaw) == -1);
+      // DoNotOutputFrame completes: release requeue=false (activeRaw->0) and park unlocked surface in spare.
+      --activeRaw; ++spareCount;
+      assert(l.retire(tok) && activeRaw == 0 && spareCount == 1);
+    }
+    // Idle after seek (pending==0): activeRaw==0 (anyInFlight()==false) so suspendResident() succeeds.
+    assert(l.pending == 0 && dbufCount == 1 && spareBinds == 29 && activeRaw == 0 && spareCount == 1);
+    // Target visible frame arrives (e.g. after sleep/wake): pops parked spare with 0 extra Dbufs.
+    auto *vis1 = l.accept(31, 1, true); assert(vis1);
+    sent[unsigned(vis1 - l.frames)] = false;
+    const int pv1 = pick(l, sent, dropped, activeRaw);
+    assert(pv1 == int(vis1 - l.frames) && spareCount == 1);
+    --spareCount; ++spareBinds; ++activeRaw;
+    assert(pick(l, sent, dropped, activeRaw) == -1 && dbufCount == 1 && activeRaw == 1 && spareCount == 0);
+    // A second pipelined visible frame demands a 2nd surface via Dbuf on vis1's token (spare is empty).
+    auto *vis2 = l.accept(32, 1, true); assert(vis2);
+    sent[unsigned(vis2 - l.frames)] = false;
+    const int p2 = pick(l, sent, dropped, activeRaw);
+    assert(p2 == int(vis1 - l.frames) && spareCount == 0);
+    sent[p2] = true; ++dbufCount; ++activeRaw;
+    assert(pick(l, sent, dropped, activeRaw) == -1 && dbufCount == 2 && activeRaw == 2);
+  }
+  // 3. Mixed DoNotOutputFrame + visible pending together with activeRaw==0 prefers the visible frame's token.
+  {
+    stream::Ledger l;
+    bool sent[stream::Credits] = {}, dropped[stream::Credits] = {};
+    auto *noOut = l.accept(100, 3, true);
+    auto *vis = l.accept(101, 1, true);
+    assert(noOut && vis);
+    assert(pick(l, sent, dropped, 0) == int(vis - l.frames));
+    sent[unsigned(vis - l.frames)] = true;
+    // Defensive fallback if all remaining visible frames already have sent==true while activeRaw < visible.
+    assert(pick(l, sent, dropped, 0) == int(vis - l.frames));
+  }
+}
+int main(){success(0);success(2);failures();asynchronousRegression();tiles();externalRawDbufScheduling();std::puts("V9 sync host PASS selector-release reentry ACK-before-reply single-owner cancel send-failure deadline async-window4 one-TDem-per-dtil external-raw-dbuf");}

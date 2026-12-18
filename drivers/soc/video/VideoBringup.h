@@ -633,13 +633,13 @@ class Bringup {
   }
   // The session's zero-copy window: a slot for every frame it can hold at once, the RAW buffers queued to the firmware and the
   // decoded frames the caller holds (stream::Credits), at most zerocopy::kMaxSlots, from what the other sessions leave.
-  bool configureExternalBuffers(Lease &l, uint32_t bufferBytes, unsigned frames)
+  bool configureExternalBuffers(Lease &l, uint32_t bufferBytes, unsigned frames, unsigned minFrames = 1)
   {
-    if (l.extSlots.window.count) return true;
+    if (l.extSlots.window.count) return l.extSlots.window.count >= minFrames;
     const uint64_t stride = (uint64_t(bufferBytes) + 4095ull) & ~4095ull;
-    if (!bufferBytes || stride > vsmmu::kZeroCopyBytes) return false;
+    if (!bufferBytes || !minFrames || stride > vsmmu::kZeroCopyBytes) return false;
     unsigned want = frames < zerocopy::kMaxSlots ? frames : zerocopy::kMaxSlots;
-    for (; want; --want) {
+    for (; want >= minFrames; --want) {
       const uint64_t bytes = stride * want;
       const uint32_t base = bytes <= vsmmu::kZeroCopyBytes ? zcIova.take(uint32_t(bytes)) : 0;
       if (!base) continue;
@@ -818,8 +818,13 @@ class Bringup {
     if (watchdogSeen) return kErrWatchdog;
     if (const int rc = checkFault()) return rc;
     if (!l.layout.arenaBytes()) return kErrNoMemory;
+    if (l.layout.externalRaw && !configureExternalBuffers(l, l.layout.rawBytes(), l.layout.rawCount + stream::Credits, l.layout.rawCount))
+      return kErrBusy;
     // The arena's IOVA or backing not available now: the core's budget, not a fault.
-    if (!mapArena(l)) { hw.barrier(); return kErrBusy; }
+    if (!mapArena(l)) {
+      if (l.extSlots.window.count) { zcIova.give(l.extSlots.window.base, l.extSlots.window.size); l.extSlots.window = zerocopy::Window{}; }
+      hw.barrier(); return kErrBusy;
+    }
     hw.barrier();
     // Stage-1 arena PTE updates invalidate only this context bank (Linux arm_smmu_tlb_sync_context).
     if (!vsmmu::tlbSync(ops, plan.cb())) return kErrSmmu;

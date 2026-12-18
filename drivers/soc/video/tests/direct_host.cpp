@@ -446,6 +446,20 @@ static void smmuAndLifecycleTests()
   b.residentCollapsed = false;
   b.quarantineReason = kOk;
   CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kOk && sPin.released);
+
+  // 8. Up-front minFrames reservation: refuses when fewer than minFrames slots fit in L1[1].
+  CHECK(b.releaseResidentSession(lease) == kOk && lease.extSlots.window.count == 0);
+  Lease tight;
+  tight.demand.mbpf = 1;
+  CHECK(b.admit(tight) == kOk);
+  constexpr uint32_t kBigFrame = 25067520u; // 4K10 P010 (~24 MiB)
+  const uint32_t filler = b.zcIova.take(vsmmu::kZeroCopyBytes - 64u * 1024u * 1024u); // leave 64 MiB (< 4 * 24 MiB)
+  CHECK(filler != 0);
+  CHECK(!b.configureExternalBuffers(tight, kBigFrame, 12, 4) && tight.extSlots.window.count == 0);
+  CHECK(b.configureExternalBuffers(tight, kBigFrame, 12, 2) && tight.extSlots.window.count == 2);
+  CHECK(!b.configureExternalBuffers(tight, kBigFrame, 12, 4)); // already configured with < 4 slots
+  b.zcIova.give(filler, vsmmu::kZeroCopyBytes - 64u * 1024u * 1024u);
+  CHECK(b.releaseResidentSession(tight) == kOk && tight.extSlots.window.count == 0);
 }
 
 int main()

@@ -823,11 +823,13 @@ static void hevcSPictureAndEmptyRawTests() {
   CHECK(tx.shutdown() == 0);
 }
 static void zeroCopySessionRoutingTests() {
+  // Arena-owned session (tiles / crop-origin / encode) uses arena RAW exclusively and rejects external IOVA.
   Peer p; p.hevc = true; p.depth = 8; p.hevcPicture = 1; p.firmwareMinimum = 4; p.expectedReleases = 5; p.allowExtRaw = true;
   p.expectedToken = 100;
   p.expectedInput.assign(kAccessUnit, kAccessUnit + sizeof kAccessUnit);
   CHECK(p.hg.configure(caps::CodecId::Hevc, 320, 256, 8));
-  Layout layout; CHECK(layout.initCodec(caps::CodecId::Hevc, 320, 256, 8));
+  Layout layout; CHECK(layout.initCodec(caps::CodecId::Hevc, 320, 256, 8, 0, false));
+  CHECK(!layout.externalRaw);
   p.expectedInputCap = layout.inputBytes();
   layout.cpu=p.arena.data();SelfTest<Peer> tx(p,layout);
   tx.streaming = true; tx.initialRawCount = 2;
@@ -840,7 +842,7 @@ static void zeroCopySessionRoutingTests() {
   CHECK(tx.nativeInput(0x5635cafe, kAccessUnit, sizeof kAccessUnit, 100));
   CHECK(tx.transaction() == 0);
   CHECK(p.raws.size() == 2 && tx.findFreeRaw() == 2);
-  // Deliver warmup frame 0 and release without requeue -> 1 arena RAW in VPU, slot 0 free.
+  // Deliver frame 0 from arena RAW and verify Drain + Resume re-queues arena RAW slots.
   auto *b0 = layout.find(Raw, 0);
   std::vector<uint32_t> fbd0 = {Raw, 0, b0->iova(), 0, 0, b0->size, 0, layout.rawBytes(), 100, 0, 0, 0, 0, 0, 0, 0};
   p.reply({Peer::packet(0x01000009, 0, 2, 5, fbd0), Peer::packet(0x03000162, 0, 2, 1, {1})}, tx.sessionId);
@@ -850,27 +852,15 @@ static void zeroCopySessionRoutingTests() {
   CHECK(tx.releaseOutput(out.index, out.token, 0, -1, false) == 0 && !b0->queued);
   CHECK(tx.findFreeRaw() == 0);
 
-  // Requeue slot 0 with L1[1] external IOVA/slot and verify FBD propagates zeroCopySlot, then Drain+Resume clears extIova.
-  const uint32_t zcIova = vsmmu::kZeroCopyBase;
-  CHECK(tx.requeueRaw(0, zcIova, 3) == 0 && b0->queued && b0->iova() == zcIova && b0->extSlot == 3);
-  CHECK(tx.ledger.accept(200) && tx.ledger.submit(200, 0));
-  std::vector<uint32_t> zcFbd = {Raw, 0, zcIova, 0, 0, b0->size, 0, layout.rawBytes(), 200, 0, 0, 0, 0, 0, 0, 0};
-  p.reply({Peer::packet(0x01000009, 0, 2, 5, zcFbd), Peer::packet(0x03000162, 0, 2, 1, {1})}, tx.sessionId);
-  CHECK(tx.pump() == 0);
-  CHECK(tx.popOutput(out) && out.token == 200 && out.index == 0 && out.zeroCopySlot == 3);
-  CHECK(tx.releaseOutput(out.index, out.token, 0, -1, false) == 0 && !b0->queued && b0->iova() == kArenaBase + b0->off);
-
-  // Drain + Resume must never re-queue stale external IOVAs.
   auto *b1 = layout.find(Raw, 1);
   CHECK(tx.ledger.accept(300) && tx.ledger.submit(300, 1));
   std::vector<uint32_t> fbd1 = {Raw, 1, b1->iova(), 0, 0, b1->size, 0, layout.rawBytes(), 300, 0, 0, 0, 0, 0, 0, 0};
   p.reply({Peer::packet(0x01000009, 0, 2, 5, fbd1), Peer::packet(0x03000162, 0, 2, 1, {1})}, tx.sessionId);
   CHECK(tx.pump() == 0 && tx.popOutput(out) && tx.releaseOutput(out.index, out.token, 0, -1, false) == 0);
-  CHECK(tx.ledger.ebd(0) && tx.ledger.ebd(1));
+  CHECK(tx.ledger.ebd(1));
   CHECK(tx.beginDrain() == 0);
   p.reply({Peer::packet(0x01000007, 1, 1, 0), Peer::packet(0x06000006, 0, 1, 0)}, tx.sessionId);
   CHECK(tx.pump() == 0 && tx.drainStatus() == 1);
-  CHECK(tx.requeueRaw(0, zcIova, 3) == 0); // drainAck && last skips buffer() while leaving extIova set until Resume clears it
   p.expectedToken = 400;
   CHECK(tx.streamSubmit(kAccessUnit, sizeof kAccessUnit, 400) == 0);
   for (unsigned i = 0; i < tx.rawQueueCount(); ++i) {
@@ -878,17 +868,23 @@ static void zeroCopySessionRoutingTests() {
     CHECK(br->queued && br->extIova == 0 && br->extSlot == -1 && br->iova() == kArenaBase + br->off);
   }
   CHECK(tx.pump() == 0 && tx.ledger.inputsEmpty());
+  // Single-owner fail-closed: queuing an external L1[1] IOVA on an arena-RAW session fails closed.
+  auto *bFree = layout.find(Raw, 0);
+  bFree->queued = false;
+  CHECK(tx.requeueRaw(0, vsmmu::kZeroCopyBase, 3) == kErrHfi && tx.r.error == kErrHfi && !bFree->queued);
   CHECK(tx.shutdown() == 0);
 }
 static void directZeroWarmupTests() {
+  // External-RAW session (dsta with zero crop origin): 0 arena RAW backing, exclusive L1[1] ownership.
   Peer p; p.hevc = true; p.depth = 8; p.hevcPicture = 1; p.firmwareMinimum = 4; p.expectedReleases = 5; p.allowExtRaw = true;
   p.expectedToken = 100;
   p.expectedInput.assign(kAccessUnit, kAccessUnit + sizeof kAccessUnit);
   CHECK(p.hg.configure(caps::CodecId::Hevc, 320, 256, 8));
-  Layout layout; CHECK(layout.initCodec(caps::CodecId::Hevc, 320, 256, 8));
+  Layout layout; CHECK(layout.initCodec(caps::CodecId::Hevc, 320, 256, 8, 0, true));
+  CHECK(layout.externalRaw && layout.rawCount == 4 && layout.find(Raw, 0)->capacity == 0 && layout.find(Raw, 0)->iova() == 0);
   p.expectedInputCap = layout.inputBytes();
   layout.cpu=p.arena.data();SelfTest<Peer> tx(p,layout);
-  tx.streaming = true; tx.initialRawCount = 0;
+  tx.streaming = true; tx.initialRawCount = ~0u; // externalRaw forces initRawCnt=0 even if initialRawCount is nonzero
   tx.activeWidth = 320; tx.activeHeight = 256; tx.expectedDepth = 8;
   tx.expectedProfile = 0; tx.expectedLevel = 4; tx.expectedTier = 0;
   tx.psc.resolution = 0x01400100; tx.psc.depth = 0x00080008; tx.psc.profile = 0;
@@ -915,35 +911,57 @@ static void directZeroWarmupTests() {
   std::vector<uint32_t> fbd1 = {Raw, 0, zcIova1, 0, 0, b0->size, 0, layout.rawBytes(), 200, 0, 0, 0, 0, 0, 0, 0};
   p.reply({Peer::packet(0x01000009, 0, 2, 5, fbd1), Peer::packet(0x03000162, 0, 2, 1, {1})}, tx.sessionId);
   CHECK(tx.pump() == 0 && tx.popOutput(out) && out.token == 200 && out.bytes == layout.rawBytes() && out.zeroCopySlot == 1);
-  CHECK(tx.releaseOutput(out.index, out.token, 0, -1, false) == 0 && !b0->queued && b0->extSlot == -1);
+  CHECK(tx.releaseOutput(out.index, out.token, 0, -1, false) == 0 && !b0->queued && b0->extSlot == -1 && b0->iova() == 0);
   CHECK(tx.ledger.ebd(1));
 
-  // Per-frame arena fallback does not lock out subsequent frames from zero-copy.
-  CHECK(tx.requeueRaw(0, 0, -1) == 0 && b0->queued && b0->iova() == kArenaBase + b0->off && b0->extSlot == -1);
-  CHECK(tx.ledger.accept(300) && tx.ledger.submit(300, 0));
-  std::vector<uint32_t> fbdArena = {Raw, 0, b0->iova(), 0, 0, b0->size, 0, layout.rawBytes(), 300, 0, 0, 0, 0, 0, 0, 0};
-  p.reply({Peer::packet(0x01000009, 0, 2, 5, fbdArena), Peer::packet(0x03000162, 0, 2, 1, {1})}, tx.sessionId);
-  CHECK(tx.pump() == 0 && tx.popOutput(out) && out.token == 300 && out.zeroCopySlot == -1);
-  CHECK(tx.releaseOutput(out.index, out.token, 0, -1, false) == 0);
+  // Drain + Resume on externalRaw clears stale extIova and leaves RAW slots unqueued until bound.
   const uint32_t zcIova2 = vsmmu::kZeroCopyBase + ((layout.rawBytes() + 4095u) & ~4095u);
   CHECK(tx.requeueRaw(0, zcIova2, 2) == 0 && b0->queued && b0->iova() == zcIova2 && b0->extSlot == 2);
-
-  // Drain + Resume with initialRawCount=0 clears stale extIova and leaves RAW slots unqueued until bound.
   CHECK(tx.ledger.accept(400) && tx.ledger.submit(400, 1));
   std::vector<uint32_t> fbd2 = {Raw, 0, zcIova2, 0, 0, b0->size, 0, layout.rawBytes(), 400, 0, 0, 0, 0, 0, 0, 0};
   p.reply({Peer::packet(0x01000009, 0, 2, 5, fbd2), Peer::packet(0x03000162, 0, 2, 1, {1})}, tx.sessionId);
   CHECK(tx.pump() == 0 && tx.popOutput(out) && tx.releaseOutput(out.index, out.token, 0, -1, false) == 0);
-  CHECK(tx.ledger.ebd(0) && tx.ledger.ebd(1));
+  CHECK(tx.ledger.ebd(1));
   CHECK(tx.beginDrain() == 0);
   p.reply({Peer::packet(0x01000007, 1, 1, 0), Peer::packet(0x06000006, 0, 1, 0)}, tx.sessionId);
   CHECK(tx.pump() == 0 && tx.drainStatus() == 1);
   CHECK(tx.requeueRaw(0, zcIova2, 2) == 0);
   p.expectedToken = 500;
   CHECK(tx.streamSubmit(kAccessUnit, sizeof kAccessUnit, 500) == 0);
-  CHECK(!b0->queued && b0->extIova == 0 && b0->extSlot == -1 && tx.findFreeRaw() == 0);
+  CHECK(!b0->queued && b0->extIova == 0 && b0->extSlot == -1 && b0->iova() == 0 && tx.findFreeRaw() == 0);
   CHECK(tx.requeueRaw(0, zcIova1, 3) == 0 && b0->queued && b0->iova() == zcIova1 && b0->extSlot == 3);
   CHECK(tx.pump() == 0 && tx.ledger.inputsEmpty());
+
+  // Single-owner fail-closed: externalRaw rejects extIova==0 in both requeueRaw() and releaseOutput(requeue=true).
+  CHECK(tx.requeueRaw(1, 0, -1) == kErrHfi && tx.r.error == kErrHfi && !layout.find(Raw, 1)->queued);
+  CHECK(tx.ledger.accept(600) && tx.ledger.submit(600, 0));
+  std::vector<uint32_t> fbd3 = {Raw, 0, zcIova1, 0, 0, b0->size, 0, layout.rawBytes(), 600, 0, 0, 0, 0, 0, 0, 0};
+  tx.r.error = kOk;
+  p.reply({Peer::packet(0x01000009, 0, 2, 5, fbd3), Peer::packet(0x03000162, 0, 2, 1, {1})}, tx.sessionId);
+  CHECK(tx.pump() == 0 && tx.popOutput(out) && tx.releaseOutput(out.index, out.token, 0, -1, true) == kErrHfi && !b0->queued);
+  CHECK(tx.ledger.ebd(0));
   CHECK(tx.shutdown() == 0);
+
+  // Verify adoptPscGeometry() and pscGeometry() bounds on externalRaw (strict shrink OK, growing or crop-origin rejected).
+  {
+    Peer pGeo; Layout lGeo; CHECK(lGeo.initCodec(caps::CodecId::Hevc, 3840, 2176, 10, 5, true));
+    const uint32_t oldRaw = lGeo.rawBytes();
+    lGeo.cpu = pGeo.arena.data(); SelfTest<Peer> txGeo(pGeo, lGeo);
+    txGeo.streaming = true; txGeo.activeWidth = 3840; txGeo.activeHeight = 2144; txGeo.expectedDepth = 10;
+    txGeo.psc.resolution = (3840u << 16) | 2144u; txGeo.psc.depth = 0x000a000a; txGeo.psc.n = 6; txGeo.psc.returned = 0x7ae;
+    CHECK(txGeo.pscSupported() && txGeo.adoptPscGeometry());
+    CHECK(lGeo.rawBytes() < oldRaw && lGeo.find(Raw, 0)->size == lGeo.rawBytes() && lGeo.find(Raw, 0)->capacity == 0);
+    // Non-zero crop origin is rejected on externalRaw.
+    txGeo.psc.resolution = (3840u << 16) | 2146u; txGeo.psc.crop[0] = 2u; txGeo.psc.crop[1] = 0u;
+    CHECK(!txGeo.pscSupported());
+    // Growing rawBytes beyond current layout fails adoptPscGeometry() closed.
+    txGeo.psc.resolution = (4096u << 16) | 2176u; txGeo.psc.crop[0] = 0u;
+    CHECK(!txGeo.adoptPscGeometry());
+    // buffer() itself fails closed if extIova==0 on an externalRaw slot.
+    auto *raw0 = lGeo.find(Raw, 0);
+    raw0->extIova = 0; raw0->extSlot = -1;
+    CHECK(txGeo.buffer(*raw0) == kErrHfi && !raw0->queued);
+  }
 }
 int main()
 {

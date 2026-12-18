@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <vector>
 #include "VideoArena.h"
+#include "VideoEncGeometry.h"
 #include "VideoZeroCopy.h"
 using namespace sm8750video;
 using namespace sm8750video::session;
@@ -25,6 +26,10 @@ static void verifyLayout(const Layout &l) {
   uint32_t previousEnd = 0;
   for (unsigned i = 0; i < l.used; ++i) {
     const auto &b = l.buf[i];
+    if (l.externalRaw && b.type == Raw) {
+      CHECK(!b.capacity && !b.off && b.size == l.rawBytes() && b.port == 2 && !b.iova());
+      continue;
+    }
     CHECK(b.capacity && b.size == b.capacity && !(b.off & 16383));
     CHECK(b.off >= previousEnd);
     CHECK(l.mapped(b.off / 4096));
@@ -75,19 +80,22 @@ static void verifyArena(const Layout &l) {
     CHECK(vsmmu::walk(t, kArenaBase + i * 4096) == (present ? pages[i] : 0));
     CHECK(vsmmu::walk(t, kArenaBase + i * 4096 + 4095) == (present ? pages[i] + 4095 : 0));
   }
-  CHECK(mapped && unmapped >= l.used * 4);
+  unsigned arenaSlots = 0, lastIdx = 0;
+  for (unsigned i = 0; i < l.used; ++i)
+    if (l.buf[i].capacity) { ++arenaSlots; lastIdx = i; }
+  CHECK(mapped && arenaSlots && unmapped >= arenaSlots * 4);
   CHECK(vsmmu::walk(t, kArenaBase - 1) == kXnuDramBase + 0x3000fff);
   CHECK(!vsmmu::walk(t, kArenaBase + l.arenaBytes()));
   CHECK(!vsmmu::walk(t, uint32_t(kIovaLimit)));
   CHECK(t.usedPages <= t.pageCount);
-  const unsigned last = (l.buf[l.used - 1].off + l.buf[l.used - 1].capacity - 1) / 4096;
+  const unsigned last = (l.buf[lastIdx].off + l.buf[lastIdx].capacity - 1) / 4096;
   clearArena(t, l, l.arenaBytes());
   CHECK(!vsmmu::walk(t, kArenaBase + last * 4096));
   CHECK(vsmmu::walk(t, kIovaBase) == uc[0]);
   CHECK(buildArena(t, l, pages.data()));
   CHECK(vsmmu::walk(t, kArenaBase + last * 4096) == pages[last]);
   Layout shortened = l;
-  shortened.used -= 2;
+  shortened.used = lastIdx;
   CHECK(buildArena(t, shortened, pages.data()));
   CHECK(!vsmmu::walk(t, kArenaBase + last * 4096));
 }
@@ -263,6 +271,47 @@ static void multiCodecDynamicTests() {
       else CHECK(!b0);
       if (want1) { CHECK(b1 && b1->capacity == want1 && l.scratchSize(i, l.dpbCount, 1) == want1); }
       else CHECK(!b1);
+    }
+  }
+  // Single-owner external-RAW layouts omit linear RAW backing from the arena (-96 MiB on 4K10, -380 MiB on 8K10).
+  {
+    Layout arena4k, ext4k;
+    CHECK(arena4k.initCodec(caps::CodecId::Hevc, 3840, 2176, 10, 5, false));
+    CHECK(ext4k.initCodec(caps::CodecId::Hevc, 3840, 2176, 10, 5, true));
+    CHECK(!arena4k.externalRaw && ext4k.externalRaw);
+    CHECK(ext4k.dpbCount == 9 && ext4k.rawCount == 4 && ext4k.used == arena4k.used);
+    const uint32_t rawSlotSpan4k = ((ext4k.rawBytes() + 16383u) & ~16383u) + 16384u;
+    CHECK(arena4k.bytes - ext4k.bytes == 4u * rawSlotSpan4k);
+    CHECK(arena4k.arenaBytes() - ext4k.arenaBytes() == 98566144u); // 408 MiB -> 314 MiB (-94 MiB rounded, 95.7 MiB raw)
+    verifyLayout(ext4k);
+    verifyArena(ext4k);
+    unsigned extMapped = 0;
+    for (unsigned i = 0; i < ext4k.arenaBytes() / 4096; ++i) extMapped += ext4k.mapped(i);
+    CHECK(extMapped < arena4k.arenaBytes() / 4096 - 4u * (ext4k.rawBytes() / 4096));
+
+    // 8K10 HEVC: at equal DPB count (minDpb=4 -> wantDpb=8) omits 380 MiB of linear RAW;
+    // at minDpb=7 reaches full wantDpb=11 inside kArenaBytes instead of degrading to 8.
+    Layout arena8k, ext8k, ext8kFull;
+    CHECK(arena8k.initCodec(caps::CodecId::Hevc, 7680, 4320, 10, 4, false));
+    CHECK(ext8k.initCodec(caps::CodecId::Hevc, 7680, 4320, 10, 4, true));
+    CHECK(arena8k.dpbCount == 8 && ext8k.dpbCount == 8 && ext8k.rawCount == 4);
+    const uint32_t rawSlotSpan8k = ((ext8k.rawBytes() + 16383u) & ~16383u) + 16384u;
+    CHECK(arena8k.bytes - ext8k.bytes == 4u * rawSlotSpan8k);
+    CHECK(arena8k.arenaBytes() - ext8k.arenaBytes() >= 378u * 1024u * 1024u);
+    verifyLayout(ext8k);
+    CHECK(ext8kFull.initCodec(caps::CodecId::Hevc, 7680, 4320, 10, 7, true));
+    CHECK(ext8kFull.externalRaw && ext8kFull.dpbCount == 11 && ext8kFull.rawCount == 4 && ext8kFull.arenaBytes() <= kArenaBytes);
+    verifyLayout(ext8kFull);
+
+    // Every codec supports externalRaw=true and encoder layouts reset externalRaw=false.
+    for (auto id : {caps::CodecId::Avc, caps::CodecId::Hevc, caps::CodecId::Vp9, caps::CodecId::Av1}) {
+      Layout l;
+      CHECK(l.initCodec(id, 1920, 1088, 8, 0, true));
+      CHECK(l.externalRaw && l.rawCount == 4);
+      verifyLayout(l);
+      EncGeometry eg;
+      CHECK(eg.configure(1920, 1080));
+      CHECK(populateEncLayout(l, eg) && !l.externalRaw);
     }
   }
 }

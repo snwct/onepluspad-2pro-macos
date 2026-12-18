@@ -201,6 +201,7 @@ public:
         w-left-right!=activeWidth || h-top-bottom!=activeHeight) return false;
     if (!layout.general) return psc.resolution==0x014000f0 && !psc.crop[0] && !psc.crop[1];
     if ((psc.returned & 0x2au) != 0x2au) return false; // coded resolution, bit depth and firmware minimum are mandatory
+    if (layout.externalRaw && (left || top)) return false;
     CodecGeometry g;
     if (!g.configure(layout.codec, w, h, expectedDepth) || w > layout.geo.width || h > layout.geo.height ||
         g.raw > layout.rawBytes() || g.dpb > layout.dpbBytes()) return false;
@@ -217,6 +218,10 @@ public:
     if (!g.configure(layout.codec, psc.resolution >> 16, psc.resolution & 65535u, expectedDepth)) return false;
     for (unsigned i = 0; i < layout.used; ++i) {
       auto &b = layout.buf[i];
+      if (b.type == Raw && layout.externalRaw) {
+        if (!g.raw || g.raw > layout.rawBytes()) return false;
+        continue;
+      }
       const uint32_t size = b.type == Raw ? g.raw : b.type == Dpb ? g.dpb : b.size;
       if (size > b.capacity) return false;
     }
@@ -367,11 +372,12 @@ public:
   int buffer(Buffer &b, bool release = false, uint32_t dataSize = 0)
   {
     const bool ext = b.extIova != 0;
-    const bool boundsOk = ext
+    const bool ownerOk = b.type != Raw || (ext == layout.externalRaw);
+    const bool boundsOk = ownerOk && (ext
       ? (b.type == Raw && b.extSlot >= 0 && b.extIova >= vsmmu::kZeroCopyBase && b.extIova < vsmmu::kZeroCopyEnd &&
          b.size && b.size <= vsmmu::kZeroCopyEnd - b.extIova && !dataSize)
       : (b.size && b.size <= b.capacity && b.capacity <= layout.arenaBytes() &&
-         b.off <= layout.arenaBytes() - b.capacity && dataSize <= b.size);
+         b.off <= layout.arenaBytes() - b.capacity && dataSize <= b.size));
     if (!boundsOk || (release ? (!b.queued || b.pendingRelease || b.readonly) : (b.queued || b.pendingRelease || b.readonly)))
       return fail(kErrHfi);
     uint32_t v[16] = {b.type, b.index, b.iova(), 0, 0, b.size, 0, dataSize, dataSize ? uint32_t(token) : 0, dataSize ? uint32_t(token >> 32) : 0, release ? 0x201u : 0x200u,
@@ -1045,7 +1051,7 @@ public:
       return r.error;
     const unsigned dpbCnt = dpbQueueCount();
     const unsigned rawCnt = rawQueueCount();
-    const unsigned initRawCnt = (streaming && initialRawCount < rawCnt) ? initialRawCount : rawCnt;
+    const unsigned initRawCnt = layout.externalRaw ? 0u : ((streaming && initialRawCount < rawCnt) ? initialRawCount : rawCnt);
     for (unsigned i = 0; i < dpbCnt; ++i)
       if (buffer(*layout.find(Dpb, i)))
         return r.error;
@@ -1090,7 +1096,7 @@ public:
         auto &b=*layout.find(Raw,i);
         if(!b.queued&&!ledger.rawHeld[i]){
           b.extIova=0;b.extSlot=-1;b.size=layout.rawBytes();
-          if(initialRawCount && buffer(b))return r.error;
+          if(!layout.externalRaw && initialRawCount && buffer(b))return r.error;
         }
       }
       o.hw.note("V6 resume session %08x BITSTREAM RAW cause DRAIN",sessionId);
@@ -1123,7 +1129,7 @@ public:
   int requeueRaw(unsigned index,uint32_t extIova = 0,int extSlot = -1) {
     if(!streaming||cleanup||r.error)return 0;
     Buffer *b=layout.find(Raw,index);
-    if(!b||b->queued||b->readonly||b->pendingRelease||ledger.rawHeld[index])return fail(kErrHfi);
+    if(!b||b->queued||b->readonly||b->pendingRelease||ledger.rawHeld[index]||((extIova!=0)!=layout.externalRaw))return fail(kErrHfi);
     b->extIova=extIova; b->extSlot=extIova?extSlot:-1;
     b->size=layout.rawBytes();
     if(!(r.drainAck&&r.last))return buffer(*b);
@@ -1132,7 +1138,7 @@ public:
   int releaseOutput(unsigned index,uint64_t t,uint32_t extIova = 0,int extSlot = -1,bool requeue = true) {
     if(!streaming||!ledger.release(index,t)||!ledger.retire(t))return fail(kErrHfi);
     Buffer *b=layout.find(Raw,index);
-    if(!b||b->queued||b->readonly||b->pendingRelease)return fail(kErrHfi);
+    if(!b||b->queued||b->readonly||b->pendingRelease||(requeue&&!cleanup&&!r.error&&((extIova!=0)!=layout.externalRaw)))return fail(kErrHfi);
     b->extIova=requeue?extIova:0; b->extSlot=(requeue&&extIova)?extSlot:-1;
     b->size=layout.rawBytes();
     if(requeue && !cleanup && !r.error && !(r.drainAck&&r.last))return buffer(*b);

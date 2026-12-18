@@ -1795,6 +1795,66 @@ static void testV5DemandLifetime()
     CHECK(x.b->releaseResidentSession(lease) == kOk && lease.arena.cpu == nullptr && !x.b->leaseCount());
     CHECK(x.m->count("smmu global-sync") == globalSyncsAfterBoot);
   }
+  // External-RAW prepareResidentSession reserves L1[1] window up front and fails cleanly (kErrBusy)
+  // with full arena rollback when L1[1] has fewer than rawCount slots left.
+  {
+    Run x(6);
+    CHECK(x.go() == kOk && x.b->firstHfi);
+    Lease extA, extB, arenaOnly;
+    CHECK(extA.layout.initCodec(caps::CodecId::Hevc, 3840, 2176, 10, 5, true));
+    CHECK(extB.layout.initCodec(caps::CodecId::Hevc, 3840, 2176, 10, 5, true));
+    CHECK(arenaOnly.layout.initCodec(caps::CodecId::Hevc, 1920, 1088, 8, 5, false));
+    extA.demand.mbpf = vload::mbpf(3840, 2176);
+    extB.demand.mbpf = vload::mbpf(3840, 2176);
+    arenaOnly.demand.mbpf = vload::mbpf(1920, 1088);
+    CHECK(x.b->admit(arenaOnly) == kOk && x.b->prepareResidentSession(arenaOnly) == kOk);
+    CHECK(arenaOnly.arena.cpu != nullptr && arenaOnly.extSlots.window.count == 0);
+    CHECK(x.b->admit(extA) == kOk && x.b->prepareResidentSession(extA) == kOk);
+    CHECK(extA.arena.cpu != nullptr && extA.extSlots.window.count >= extA.layout.rawCount);
+    // Exhaust remaining L1[1] space so extB fails L1[1] reservation BEFORE allocating any arena RAM.
+    const uint32_t hogBytes = vsmmu::kZeroCopyBytes - extA.extSlots.window.size;
+    const uint32_t hog = x.b->zcIova.take(hogBytes > (2u << 21) ? hogBytes - (2u << 21) : hogBytes);
+    CHECK(hog != 0);
+    const uint64_t arenaPaBefore = x.m->nextArenaPa;
+    CHECK(x.b->admit(extB) == kOk && x.b->prepareResidentSession(extB) == kErrBusy);
+    CHECK(extB.arena.cpu == nullptr && extB.extSlots.window.count == 0 && x.m->nextArenaPa == arenaPaBefore && !x.b->quarantineReason);
+    x.b->zcIova.give(hog, hogBytes > (2u << 21) ? hogBytes - (2u << 21) : hogBytes);
+    // If mapArena() fails after L1[1] reservation succeeds, the L1[1] window is rolled back cleanly.
+    x.m->f.dmaFail = true;
+    CHECK(x.b->prepareResidentSession(extB) == kErrBusy && extB.extSlots.window.count == 0 && extB.arena.cpu == nullptr);
+    x.m->f.dmaFail = false;
+    CHECK(x.b->prepareResidentSession(extB) == kOk && extB.arena.cpu != nullptr && extB.extSlots.window.count >= extB.layout.rawCount);
+    CHECK(x.b->releaseResidentSession(extB) == kOk && extB.extSlots.window.count == 0 && extB.arena.cpu == nullptr);
+    CHECK(x.b->releaseResidentSession(extA) == kOk && extA.extSlots.window.count == 0 && extA.arena.cpu == nullptr);
+    CHECK(x.b->releaseResidentSession(arenaOnly) == kOk && !x.b->leaseCount());
+
+    // Parked external surface after DoNotOutputFrame (requeue=false) clears inFlight so suspendResident()
+    // collapses VPU power cleanly, unbinds idle L1[1] slots, and re-importing after resumeResident() works.
+    Lease extSleep;
+    CHECK(extSleep.layout.initCodec(caps::CodecId::Hevc, 320, 256, 8, 4, true));
+    extSleep.demand.mbpf = vload::mbpf(320, 256);
+    CHECK(x.b->admit(extSleep) == kOk && x.b->prepareResidentSession(extSleep) == kOk);
+    const uint32_t fBytes = extSleep.layout.rawBytes();
+    const unsigned nPages = fBytes / 4096u;
+    std::vector<uint64_t> fPages(nPages);
+    for (unsigned i = 0; i < nPages; ++i) fPages[i] = 0x9c0000000ull + uint64_t(i) * 4096u;
+    int mdObj = 77, slot = -1, slot2 = -1;
+    uint32_t iova = 0, iova2 = 0;
+    bool pin1Released = false, pin2Released = false;
+    auto relPin = [](void *h) { *static_cast<bool *>(h) = true; };
+    CHECK(x.b->importExternalBuffer(extSleep, &mdObj, 0, fBytes, fPages.data(), nPages, &pin1Released, &iova, &slot, relPin) == kOk);
+    CHECK(extSleep.extSlots.anyInFlight() && x.b->suspendResident(relPin) == kErrPc && !x.b->residentCollapsed);
+    // DoNotOutputFrame completes -> release requeue=false clears inFlight -> suspendResident collapses & unbinds.
+    CHECK(x.b->releaseExternalBufferInFlight(extSleep, slot) && !extSleep.extSlots.anyInFlight());
+    CHECK(x.b->suspendResident(relPin) == kOk && x.b->residentCollapsed && pin1Released && extSleep.extSlots.activeCount() == 0);
+    // Wake + rebind parked spare surface: tryHit misses after sleep unbind, importExternalBuffer re-maps cleanly.
+    CHECK(x.b->resumeResident() == kOk && !x.b->residentCollapsed);
+    CHECK(x.b->tryExternalBufferHit(extSleep, &mdObj, 0, fBytes, &iova2, &slot2) == kErrNoMemory);
+    CHECK(x.b->importExternalBuffer(extSleep, &mdObj, 0, fBytes, fPages.data(), nPages, &pin2Released, &iova2, &slot2, relPin) == kOk);
+    CHECK(extSleep.extSlots.anyInFlight() && x.b->releaseExternalBufferInFlight(extSleep, slot2));
+    CHECK(x.b->unbindAllExternalBuffers(extSleep, relPin, false) == kOk && pin2Released);
+    CHECK(x.b->releaseResidentSession(extSleep) == kOk && !x.b->leaseCount() && !x.b->quarantineReason);
+  }
 }
 
 static void testNativeQuarantine()

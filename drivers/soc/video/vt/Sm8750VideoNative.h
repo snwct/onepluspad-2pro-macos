@@ -37,7 +37,7 @@ bool sm8750_video_native_ready(void);
 int sm8750_video_native_open(uint32_t *session);
 // Metadata-only control path, before a successful VT StartSession reply. Opens
 // HFI and starts input, with no AU or output. Close also handles zero input.
-int sm8750_video_native_prepare(uint32_t session, const sm8750video::codec::Config *format);
+int sm8750_video_native_prepare(uint32_t session, const sm8750video::codec::Config *format, bool externalRaw);
 // Worker-only. First submit completes PSC/output setup;
 // subsequent submissions return 1 for input back-pressure, without mutation.
 int sm8750_video_native_submit(uint32_t session, const uint8_t *bytes, uint32_t size, uint64_t token,
@@ -46,7 +46,6 @@ int sm8750_video_native_submit(uint32_t session, const uint8_t *bytes, uint32_t 
 int sm8750_video_native_poll(uint32_t session, sm8750video::native::Frame *frame);
 int sm8750_video_native_frame_release(uint32_t session, sm8750video::native::Frame *frame);
 bool sm8750_video_native_layout(uint32_t session, sm8750video::native::Layout *out);
-bool sm8750_video_native_zerocopy_init(uint32_t session);
 int sm8750_video_native_zerocopy_bind(uint32_t session, IOMemoryDescriptor *md, uint64_t offset,
                                      uint32_t bytes, uint32_t *outIova, int *outSlot);
 void sm8750_video_native_zerocopy_release_inflight(uint32_t session, int slot);
