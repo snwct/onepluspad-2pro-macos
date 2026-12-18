@@ -10,7 +10,10 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
 #include <openssl/evp.h>
+#include <openssl/param_build.h>
 #include <set>
 #include <string>
 #include <thread>
@@ -257,7 +260,7 @@ constexpr IODirection kIODirectionOut = 2;
 
 class IOMemoryDescriptor : public OSObject {
 public:
-    uint8_t bytes[512]{};
+    uint8_t bytes[8192]{};
     size_t length = sizeof(bytes);
     IODirection direction = 0;
     unsigned prepared = 0, completed = 0;
@@ -608,3 +611,209 @@ inline int VNOP_READDIR(vnode_t dir, uio_t u, int, int *eof, int *count, vfs_con
     *eof = index >= names.size();
     return 0;
 }
+
+// Host OpenSSL 3 implementation of the com.apple.kec.corecrypto ccec_* / ccecdh_* / ccrng ABI.
+extern "C" {
+struct ccec_cp {
+    const char *group;
+    size_t primeBytes;
+};
+struct ccrng_state {
+    uint8_t dummy;
+};
+}  // extern "C"
+
+namespace host_ccec {
+inline const ccec_cp kCp256{"prime256v1", 32};
+inline const ccec_cp kCp384{"secp384r1", 48};
+inline ccrng_state gRng{1};
+
+struct Ctx {
+    const ccec_cp *cp;
+    uint8_t pub[97];
+    size_t pubLen;
+    uint8_t priv[48];
+    size_t privLen;
+};
+
+inline EVP_PKEY *makeKey(const ccec_cp *cp, const uint8_t *pub, size_t pubLen, const uint8_t *priv, size_t privLen)
+{
+    if (!cp || !pub || !pubLen)
+        return nullptr;
+    OSSL_PARAM_BLD *bld = OSSL_PARAM_BLD_new();
+    BIGNUM *bn = priv ? BN_bin2bn(priv, static_cast<int>(privLen), nullptr) : nullptr;
+    EVP_PKEY *pkey = nullptr;
+    EVP_PKEY_CTX *ctx = nullptr;
+    OSSL_PARAM *params = nullptr;
+    if (bld && (!priv || bn) &&
+        OSSL_PARAM_BLD_push_utf8_string(bld, OSSL_PKEY_PARAM_GROUP_NAME, cp->group, 0) &&
+        OSSL_PARAM_BLD_push_octet_string(bld, OSSL_PKEY_PARAM_PUB_KEY, pub, pubLen) &&
+        (!bn || OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_PRIV_KEY, bn))) {
+        params = OSSL_PARAM_BLD_to_param(bld);
+        ctx = EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr);
+        if (params && ctx && EVP_PKEY_fromdata_init(ctx) > 0) {
+            if (EVP_PKEY_fromdata(ctx, &pkey, priv ? EVP_PKEY_KEYPAIR : EVP_PKEY_PUBLIC_KEY, params) <= 0) {
+                EVP_PKEY_free(pkey);
+                pkey = nullptr;
+            }
+        }
+    }
+    EVP_PKEY_CTX_free(ctx);
+    OSSL_PARAM_free(params);
+    BN_clear_free(bn);
+    OSSL_PARAM_BLD_free(bld);
+    return pkey;
+}
+}  // namespace host_ccec
+
+extern "C" {
+inline const struct ccec_cp *ccec_cp_256(void) { return &host_ccec::kCp256; }
+inline const struct ccec_cp *ccec_cp_384(void) { return &host_ccec::kCp384; }
+inline struct ccrng_state *ccrng(int *error)
+{
+    if (error)
+        *error = 0;
+    return &host_ccec::gRng;
+}
+
+inline int ccec_compact_generate_key(const struct ccec_cp *cp, struct ccrng_state *rng, void *key)
+{
+    if (!cp || !rng || !key)
+        return -1;
+    auto *ctx = static_cast<host_ccec::Ctx *>(key);
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        EVP_PKEY *pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", cp->group);
+        if (!pkey)
+            return -1;
+        uint8_t pub[97]{};
+        size_t pubLen = 0;
+        BIGNUM *bn = nullptr;
+        const bool ok = EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pub, sizeof(pub), &pubLen) == 1 &&
+                        pubLen == 1 + 2 * cp->primeBytes && pub[0] == 0x04 &&
+                        EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_PRIV_KEY, &bn) == 1 && bn;
+        if (ok && (pub[pubLen - 1] & 1) == 0) {
+            ctx->cp = cp;
+            std::memcpy(ctx->pub, pub, pubLen);
+            ctx->pubLen = pubLen;
+            ctx->privLen = cp->primeBytes;
+            const int n = BN_bn2binpad(bn, ctx->priv, static_cast<int>(cp->primeBytes));
+            BN_clear_free(bn);
+            EVP_PKEY_free(pkey);
+            return n == static_cast<int>(cp->primeBytes) ? 0 : -1;
+        }
+        BN_clear_free(bn);
+        EVP_PKEY_free(pkey);
+    }
+    return -1;
+}
+
+inline int ccec_x963_export(int fullkey, uint8_t *out, void *key)
+{
+    if (!out || !key)
+        return -1;
+    const auto *ctx = static_cast<const host_ccec::Ctx *>(key);
+    if (!ctx->cp || ctx->pubLen != 1 + 2 * ctx->cp->primeBytes)
+        return -1;
+    std::memcpy(out, ctx->pub, ctx->pubLen);
+    if (fullkey) {
+        if (ctx->privLen != ctx->cp->primeBytes)
+            return -1;
+        std::memcpy(out + ctx->pubLen, ctx->priv, ctx->privLen);
+    }
+    return 0;
+}
+
+inline int ccec_x963_import_pub(const struct ccec_cp *cp, size_t in_len, const uint8_t *in, void *key)
+{
+    if (!cp || !in || !key)
+        return -1;
+    EVP_PKEY *pkey = host_ccec::makeKey(cp, in, in_len, nullptr, 0);
+    if (!pkey)
+        return -1;
+    EVP_PKEY_CTX *chk = EVP_PKEY_CTX_new_from_pkey(nullptr, pkey, nullptr);
+    auto *ctx = static_cast<host_ccec::Ctx *>(key);
+    uint8_t pub[97]{};
+    size_t pubLen = 0;
+    const bool ok = chk && EVP_PKEY_public_check(chk) == 1 &&
+                    EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pub, sizeof(pub), &pubLen) == 1 &&
+                    pubLen == 1 + 2 * cp->primeBytes;
+    EVP_PKEY_CTX_free(chk);
+    EVP_PKEY_free(pkey);
+    if (!ok)
+        return -1;
+    ctx->cp = cp;
+    std::memcpy(ctx->pub, pub, pubLen);
+    ctx->pubLen = pubLen;
+    ctx->privLen = 0;
+    return 0;
+}
+
+inline int ccec_compact_import_pub(const struct ccec_cp *cp, size_t in_len, const uint8_t *in, void *key)
+{
+    if (!cp || !in || in_len != cp->primeBytes)
+        return -1;
+    uint8_t comp[49]{};
+    comp[0] = 0x02;
+    std::memcpy(comp + 1, in, in_len);
+    return ccec_x963_import_pub(cp, 1 + in_len, comp, key);
+}
+
+inline int ccec_x963_import_priv(const struct ccec_cp *cp, size_t in_len, const uint8_t *in, void *key)
+{
+    if (!cp || !in || !key || in_len != 1 + 3 * cp->primeBytes || in[0] != 0x04)
+        return -1;
+    const size_t pubLen = 1 + 2 * cp->primeBytes;
+    EVP_PKEY *pkey = host_ccec::makeKey(cp, in, pubLen, in + pubLen, cp->primeBytes);
+    if (!pkey)
+        return -1;
+    EVP_PKEY_CTX *chk = EVP_PKEY_CTX_new_from_pkey(nullptr, pkey, nullptr);
+    const bool ok = chk && EVP_PKEY_check(chk) == 1;
+    EVP_PKEY_CTX_free(chk);
+    EVP_PKEY_free(pkey);
+    if (!ok)
+        return -1;
+    auto *ctx = static_cast<host_ccec::Ctx *>(key);
+    ctx->cp = cp;
+    std::memcpy(ctx->pub, in, pubLen);
+    ctx->pubLen = pubLen;
+    std::memcpy(ctx->priv, in + pubLen, cp->primeBytes);
+    ctx->privLen = cp->primeBytes;
+    return 0;
+}
+
+inline int ccec_sign(void *key, size_t digest_len, const uint8_t *digest,
+                     size_t *sig_len, uint8_t *sig, struct ccrng_state *rng)
+{
+    if (!key || !digest || !sig_len || !sig || !rng)
+        return -1;
+    const auto *ctx = static_cast<const host_ccec::Ctx *>(key);
+    EVP_PKEY *pkey = host_ccec::makeKey(ctx->cp, ctx->pub, ctx->pubLen, ctx->priv, ctx->privLen);
+    if (!pkey)
+        return -1;
+    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_from_pkey(nullptr, pkey, nullptr);
+    const bool ok = pctx && EVP_PKEY_sign_init(pctx) > 0 &&
+                    EVP_PKEY_sign(pctx, sig, sig_len, digest, digest_len) > 0;
+    EVP_PKEY_CTX_free(pctx);
+    EVP_PKEY_free(pkey);
+    return ok ? 0 : -1;
+}
+
+inline int ccecdh_compute_shared_secret(void *priv, void *pub, size_t *out_len, uint8_t *out, struct ccrng_state *rng)
+{
+    if (!priv || !pub || !out_len || !out || !rng)
+        return -1;
+    const auto *kPriv = static_cast<const host_ccec::Ctx *>(priv);
+    const auto *kPub = static_cast<const host_ccec::Ctx *>(pub);
+    if (!kPriv->cp || kPriv->cp != kPub->cp)
+        return -1;
+    EVP_PKEY *pPriv = host_ccec::makeKey(kPriv->cp, kPriv->pub, kPriv->pubLen, kPriv->priv, kPriv->privLen);
+    EVP_PKEY *pPub = host_ccec::makeKey(kPub->cp, kPub->pub, kPub->pubLen, nullptr, 0);
+    EVP_PKEY_CTX *pctx = pPriv ? EVP_PKEY_CTX_new_from_pkey(nullptr, pPriv, nullptr) : nullptr;
+    const bool ok = pPriv && pPub && pctx && EVP_PKEY_derive_init(pctx) > 0 &&
+                    EVP_PKEY_derive_set_peer(pctx, pPub) > 0 && EVP_PKEY_derive(pctx, out, out_len) > 0;
+    EVP_PKEY_CTX_free(pctx);
+    EVP_PKEY_free(pPriv);
+    EVP_PKEY_free(pPub);
+    return ok ? 0 : -1;
+}
+}  // extern "C"

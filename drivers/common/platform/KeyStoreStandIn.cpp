@@ -18,6 +18,9 @@
 // com.apple.keystore.filevault (root); verified aks_fv_verify_user_opts calls carrying a 16-byte ACM handle
 // add a context-scoped passphrase credential to AppleCredentialManager (performCommandV3, callerPid -2);
 // device ownership queries return kIOReturnUnsupportedMode (no SEP LocalPolicy).
+// Software EC reference keys (selector 43: oc/osgn/ock/odel/ovk/oskc, P-256/P-384 via com.apple.kec.corecrypto)
+// are gated on kCapRefKey (access-keychain-keys or sik.access) and wrap private keys in stateless HMAC-SHA256
+// blobs bound to deviceKey or the caller's unlocked userClassKey; hardware attestation ops remain rejected.
 // Key wrapping, the keybag lifecycle and the system bag's handle, UUID and generation stay behind the
 // capability whitelist (kClientPolicy). Unauthorized -uid device-state queries return kIOReturnNotFound
 // (matching upstream AppleKeyStoreState) so LocalAuthentication stays on OpenDirectory / acm_fastsim=1.
@@ -43,11 +46,32 @@
 #include <sys/uio.h>
 #include <sys/vnode.h>
 
+extern "C" {
+struct ccec_cp;
+struct ccrng_state;
+using ccec_const_cp_t = const struct ccec_cp *;
+using ccec_full_ctx_t = void *;
+using ccec_pub_ctx_t = void *;
+
+ccec_const_cp_t ccec_cp_256(void);
+ccec_const_cp_t ccec_cp_384(void);
+struct ccrng_state *ccrng(int *error);
+int ccec_compact_generate_key(ccec_const_cp_t cp, struct ccrng_state *rng, ccec_full_ctx_t key);
+int ccec_x963_export(int fullkey, uint8_t *out, ccec_full_ctx_t key);
+int ccec_x963_import_priv(ccec_const_cp_t cp, size_t in_len, const uint8_t *in, ccec_full_ctx_t key);
+int ccec_x963_import_pub(ccec_const_cp_t cp, size_t in_len, const uint8_t *in, ccec_pub_ctx_t key);
+int ccec_compact_import_pub(ccec_const_cp_t cp, size_t in_len, const uint8_t *in, ccec_pub_ctx_t key);
+int ccec_sign(ccec_full_ctx_t key, size_t digest_len, const uint8_t *digest,
+              size_t *sig_len, uint8_t *sig, struct ccrng_state *rng);
+int ccecdh_compute_shared_secret(ccec_full_ctx_t priv, ccec_pub_ctx_t pub,
+                                 size_t *out_len, uint8_t *out, struct ccrng_state *rng);
+}
+
 namespace erhai_aks {
 constexpr uint32_t kSelCreateBag = 2, kSelSaveBag = 3, kSelUnloadBag = 4, kSelSetSystem = 5, kSelLoadBag = 6;
 constexpr uint32_t kSelLockState = 7, kSelWrapKey = 10, kSelUnwrapKey = 11, kSelUnlockBag = 12, kSelLockBag = 13;
 constexpr uint32_t kSelGetSystem = 14, kSelDeviceState = 17, kSelBagUuid = 23, kSelExtendedDeviceState = 35;
-constexpr uint32_t kSelSetConfig = 30, kSelGetConfig = 31, kSelGeneration = 40, kSelCacheFlow = 160;
+constexpr uint32_t kSelSetConfig = 30, kSelGetConfig = 31, kSelGeneration = 40, kSelRefKey = 43, kSelCacheFlow = 160;
 constexpr uint32_t kSelLockDevice = 8, kSelUnlockDevice = 9, kSelChangeSecret = 15, kSelLockDeviceNow = 32;
 constexpr uint32_t kSelFvNewVek = 74, kSelFvVerify = 75, kSelFvNewKek = 76;
 constexpr uint32_t kSelFvRewrap = 77, kSelFvGetSize = 78, kSelFvSetProtection = 84, kSelFvGetBlobState = 85;
@@ -73,6 +97,7 @@ constexpr uint32_t kCapDevice = 1u << 3;  // lock and unlock the device keybag, 
 constexpr uint32_t kCapConfig = 1u << 4;  // change the configuration without a passcode (30)
 constexpr uint32_t kCapFileVault = 1u << 5;     // software FileVault / SecureToken operations (74..78, 84, 85)
 constexpr uint32_t kCapDomainSelect = 1u << 6;  // console-domain selection in aks_fv_verify_user_opts (opts & 2)
+constexpr uint32_t kCapRefKey = 1u << 7;        // software EC reference keys (selector 43: oc/osgn/ock/odel/ovk/oskc)
 
 struct ClientRule {
     const char *entitlement;
@@ -82,8 +107,9 @@ struct ClientRule {
 };
 
 // Entitlement-to-capability policy table (evaluated additively in open(); add rows here without changing structure).
-// Verified against macOS 27.3 (26C5035r) OS volume:
-//   - access-keychain-keys: secd (UID 501 / root), securityd_system, coreauthd
+// Verified against macOS 27.3 (26C5035r / 26C62) OS volume:
+//   - access-keychain-keys: secd (UID 501 / root), securityd_system, coreauthd, ctkd
+//   - sik.access (26C62): ctkd, identityservicesd, akd (ref-key selector 43 only; hardware attestation ops rejected)
 //   - domain.select + config.set.user_uuid (root): matches only /usr/libexec/applekeystored
 //     (excludes keybagd which lacks domain.select, and opendirectoryd/loginwindow/storagekitd which lack config.set.user_uuid)
 //   - BluetoothServices (root): bluetoothd
@@ -92,7 +118,8 @@ struct ClientRule {
 //   - filevault (root): opendirectoryd, storagekitd, authd, coreauthd, keybagd, applekeystored, syspolicyd
 //   - domain.select (root): opendirectoryd, applekeystored (console domain opts & 2 in aks_fv_verify_user_opts)
 constexpr ClientRule kClientPolicy[] = {
-    {"com.apple.keystore.access-keychain-keys", nullptr, false, kCapState | kCapKeys},
+    {"com.apple.keystore.access-keychain-keys", nullptr, false, kCapState | kCapKeys | kCapRefKey},
+    {"com.apple.keystore.sik.access", nullptr, false, kCapRefKey},
     {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid", true, kCapState | kCapBags},
     {"com.apple.BluetoothServices", nullptr, true, kCapState},
     {"com.apple.keystore.device", nullptr, false, kCapDevice},
@@ -122,6 +149,12 @@ void putLe32(uint8_t out[4], uint32_t v)
     out[1] = static_cast<uint8_t>(v >> 8);
     out[2] = static_cast<uint8_t>(v >> 16);
     out[3] = static_cast<uint8_t>(v >> 24);
+}
+
+void putLe64(uint8_t out[8], uint64_t v)
+{
+    putLe32(out, static_cast<uint32_t>(v));
+    putLe32(out + 4, static_cast<uint32_t>(v >> 32));
 }
 
 uint32_t getLe32(const uint8_t in[4])
@@ -1238,19 +1271,22 @@ IOReturn writeOutput(IOExternalMethodArguments *args, const uint8_t *data, size_
     if (args->structureOutputDescriptor) {
         if (n > args->structureOutputDescriptor->getLength())
             return kIOReturnNoSpace;
-        IOReturn rc = args->structureOutputDescriptor->prepare();
-        if (rc != kIOReturnSuccess)
-            return rc;
-        IOByteCount written = args->structureOutputDescriptor->writeBytes(0, data, n);
-        args->structureOutputDescriptor->complete();
-        if (written != n)
-            return kIOReturnVMError;
+        if (n) {
+            IOReturn rc = args->structureOutputDescriptor->prepare();
+            if (rc != kIOReturnSuccess)
+                return rc;
+            IOByteCount written = args->structureOutputDescriptor->writeBytes(0, data, n);
+            args->structureOutputDescriptor->complete();
+            if (written != n)
+                return kIOReturnVMError;
+        }
         args->structureOutputDescriptorSize = static_cast<uint32_t>(n);
         return kIOReturnSuccess;
     }
-    if (!args->structureOutput || n > args->structureOutputSize)
+    if (n && (!args->structureOutput || n > args->structureOutputSize))
         return kIOReturnNoSpace;
-    memcpy(args->structureOutput, data, n);
+    if (n)
+        memcpy(args->structureOutput, data, n);
     args->structureOutputSize = static_cast<uint32_t>(n);
     return kIOReturnSuccess;
 }
@@ -1261,13 +1297,17 @@ struct DerWriter {
     bool ok = true;
     void put(uint8_t b) { if (n < cap) p[n++] = b; else ok = false; }
     void putBytes(const uint8_t *s, size_t l) { for (size_t i = 0; i < l; ++i) put(s[i]); }
-    static size_t lenWidth(size_t l) { return l < 0x80 ? 1 : 2; }
+    static size_t lenWidth(size_t l) { return l < 0x80 ? 1 : l < 0x100 ? 2 : 3; }
     void len(size_t l)
     {
         if (l < 0x80) {
             put(static_cast<uint8_t>(l));
         } else if (l < 0x100) {
             put(0x81);
+            put(static_cast<uint8_t>(l));
+        } else if (l < 0x10000) {
+            put(0x82);
+            put(static_cast<uint8_t>(l >> 8));
             put(static_cast<uint8_t>(l));
         } else {
             ok = false;
@@ -1772,16 +1812,26 @@ struct FvDerBuf {
         return kIOReturnSuccess;
     }
 
-    IOReturn readFromArgs(IOExternalMethodArguments *args)
+    IOReturn alloc(size_t n)
     {
-        const size_t n = args->structureInputDescriptor ? args->structureInputDescriptor->getLength()
-                                                        : args->structureInputSize;
-        if (!n || n > kMaxFvDerBytes)
+        if (!n)
             return kIOReturnBadArgument;
         data = static_cast<uint8_t *>(IOMallocData(n));
         if (!data)
             return kIOReturnNoMemory;
         len = n;
+        return kIOReturnSuccess;
+    }
+
+    IOReturn readFromArgs(IOExternalMethodArguments *args, size_t maxBytes = kMaxFvDerBytes)
+    {
+        const size_t n = args->structureInputDescriptor ? args->structureInputDescriptor->getLength()
+                                                        : args->structureInputSize;
+        if (!n || n > maxBytes)
+            return kIOReturnBadArgument;
+        const IOReturn arc = alloc(n);
+        if (arc != kIOReturnSuccess)
+            return arc;
         size_t got = 0;
         const IOReturn rc = readInput(args, data, len, got);
         if (rc != kIOReturnSuccess || got != len)
@@ -1789,6 +1839,437 @@ struct FvDerBuf {
         return kIOReturnSuccess;
     }
 };
+
+// Software EC reference keys (selector 43, aks_ref_key_*): stateless authenticated blobs keyed from
+// deviceKey / userClassKey using corecrypto P-256 / P-384; hardware attestation ops remain rejected.
+constexpr size_t kMaxRefKeyDerBytes = 8192;   // fits 4 KiB external data + wrapped EC key + DER framing
+constexpr size_t kMaxRefKeyEdBytes = 4096;    // TKLocalSEPRefKey ACL TLV bound
+constexpr size_t kMaxRefKeyDigestBytes = 128; // SHA-256/384/512 digest cap
+constexpr size_t kMaxEcPubBytes = 97;         // 1 + 2 * 48 (P-384 uncompressed X9.63)
+constexpr size_t kMaxEcFullBytes = 145;       // 97 + 48 (P-384 X9.63 fullkey)
+constexpr size_t kMaxEcSigBytes = 128;        // P-384 ASN.1 DER ECDSA max is 104 bytes
+constexpr size_t kCcecCtxBytes = 512;         // corecrypto ccec_full_ctx_t (208 B for P-384, 304 B for P-521)
+constexpr size_t kRefKeyNonceBytes = 16;
+constexpr size_t kRefKeyMacBytes = SHA256_DIGEST_LENGTH;
+constexpr size_t kRefKeyUuidBytes = 16;
+constexpr int64_t kRefKeyVersion = 1;
+constexpr int64_t kRefKeyTypeEc256 = 4, kRefKeyTypeEc256Compact = 5;
+constexpr int64_t kRefKeyTypeEc384 = 7, kRefKeyTypeEc384Compact = 8;
+constexpr int64_t kRefKeyOptAnonAttest = 0x40;  // TKLocalSEPRefKey anonymous attestation bit
+constexpr uint32_t kRefKeyClassMask = 0x1fu;
+constexpr uint32_t kRefKeyClassWku = 20u;  // AppleSEPKeyStore WKU class (requires com.apple.keystore.class.wku)
+
+IOReturn validateRefKeyClass(int64_t bc)
+{
+    const uint32_t cls = static_cast<uint32_t>(bc) & kRefKeyClassMask;
+    if (cls == 0)
+        return kIOReturnBadArgument;
+    if (cls == kRefKeyClassWku)
+        return kIOReturnNotPermitted;
+    return kIOReturnSuccess;
+}
+
+bool decodeDerInt64(const uint8_t *p, size_t n, int64_t &out)
+{
+    if (!p || !n || n > 8)
+        return false;
+    if (n > 1 && ((p[0] == 0x00 && (p[1] & 0x80) == 0) || (p[0] == 0xff && (p[1] & 0x80) != 0)))
+        return false;
+    uint64_t v = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(p[0])));
+    for (size_t i = 1; i < n; ++i)
+        v = (v << 8) | p[i];
+    out = static_cast<int64_t>(v);
+    return true;
+}
+
+// Validates a canonical aks_der SET { SEQUENCE { UTF8String key, value } ... } and optionally looks up one key.
+bool derDictLookup(const uint8_t *p, size_t n, const char *wantKey,
+                   bool &found, uint8_t &valTag, DerSlice &valBody, DerSlice &valTlv)
+{
+    found = false;
+    valTag = 0;
+    valBody = {};
+    valTlv = {};
+    size_t at = 0, setLen = 0;
+    uint8_t tag = 0;
+    if (!p || !derHeader(p, n, at, tag, setLen) || tag != 0x31 || at + setLen != n)
+        return false;
+    while (at < n) {
+        size_t seqLen = 0, keyLen = 0, vLen = 0;
+        uint8_t vTag = 0;
+        if (!derHeader(p, n, at, tag, seqLen) || tag != 0x30)
+            return false;
+        const size_t seqEnd = at + seqLen;
+        if (!derHeader(p, seqEnd, at, tag, keyLen) || tag != 0x0c || !keyLen)
+            return false;
+        const uint8_t *key = p + at;
+        at += keyLen;
+        const size_t valStart = at;
+        if (!derHeader(p, seqEnd, at, vTag, vLen) || at + vLen != seqEnd)
+            return false;
+        if (wantKey && derKeyIs(key, keyLen, wantKey)) {
+            if (found)
+                return false;  // duplicate key
+            found = true;
+            valTag = vTag;
+            valBody = DerSlice{p + at, vLen};
+            valTlv = DerSlice{p + valStart, seqEnd - valStart};
+        }
+        at = seqEnd;
+    }
+    return true;
+}
+
+struct DerDictField {
+    const char *key;
+    uint8_t tag;       // 0x02 = INTEGER, 0x04 = OCTET STRING, 0 = raw pre-encoded TLV in bytes[0..len]
+    int64_t intVal;
+    const uint8_t *bytes;
+    size_t len;
+};
+
+// Encodes a canonical DER SET dict with entries sorted lexicographically by encoded SEQUENCE bytes.
+size_t encodeSortedDerDict(const DerDictField *fields, size_t count, uint8_t *out, size_t cap,
+                           uint8_t *scratch, size_t scratchCap)
+{
+    if (count > 8)
+        return 0;
+    struct Slice {
+        size_t off, len;
+    } slices[8];
+    DerWriter sw{scratch, scratchCap};
+    size_t total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t intBuf[9];
+        const size_t kl = strlen(fields[i].key);
+        const size_t keyPart = 1 + DerWriter::lenWidth(kl) + kl;
+        const size_t valLen = fields[i].tag == 0x02 ? derIntegerContent(fields[i].intVal, intBuf) : fields[i].len;
+        const size_t valPart = fields[i].tag == 0 ? valLen : (1 + DerWriter::lenWidth(valLen) + valLen);
+        const size_t body = keyPart + valPart;
+        const size_t start = sw.n;
+        sw.put(0x30);
+        sw.len(body);
+        sw.put(0x0c);
+        sw.len(kl);
+        sw.putBytes(reinterpret_cast<const uint8_t *>(fields[i].key), kl);
+        if (fields[i].tag == 0) {
+            sw.putBytes(fields[i].bytes, valLen);
+        } else {
+            sw.put(fields[i].tag);
+            sw.len(valLen);
+            sw.putBytes(fields[i].tag == 0x02 ? intBuf : fields[i].bytes, valLen);
+        }
+        if (!sw.ok)
+            return 0;
+        slices[i] = Slice{start, sw.n - start};
+        total += slices[i].len;
+    }
+    for (size_t i = 1; i < count; ++i) {
+        const Slice cur = slices[i];
+        size_t j = i;
+        while (j > 0) {
+            const Slice prev = slices[j - 1];
+            const size_t cmpLen = prev.len < cur.len ? prev.len : cur.len;
+            const int cmp = memcmp(scratch + prev.off, scratch + cur.off, cmpLen);
+            if (cmp < 0 || (cmp == 0 && prev.len <= cur.len))
+                break;
+            slices[j] = prev;
+            --j;
+        }
+        slices[j] = cur;
+    }
+    DerWriter w{out, cap};
+    w.put(0x31);
+    w.len(total);
+    for (size_t i = 0; i < count; ++i)
+        w.putBytes(scratch + slices[i].off, slices[i].len);
+    return w.ok ? w.n : 0;
+}
+
+bool refKeyCurve(int64_t kt, ccec_const_cp_t &cp, size_t &primeSize)
+{
+    if (kt == kRefKeyTypeEc256 || kt == kRefKeyTypeEc256Compact) {
+        cp = ccec_cp_256();
+        primeSize = 32;
+        return cp != nullptr;
+    }
+    if (kt == kRefKeyTypeEc384 || kt == kRefKeyTypeEc384Compact) {
+        cp = ccec_cp_384();
+        primeSize = 48;
+        return cp != nullptr;
+    }
+    return false;
+}
+
+bool refKeyBaseKey(uint32_t scopeUid, int64_t bagClass, uint8_t key[SHA256_DIGEST_LENGTH])
+{
+    return scopeUid == 0 ? deviceKey(key) : userClassKey(scopeUid, static_cast<uint32_t>(bagClass & 0x1f), key);
+}
+
+void refKeyStreamXor(const uint8_t encKey[SHA256_DIGEST_LENGTH], const uint8_t nonce[kRefKeyNonceBytes],
+                     const uint8_t *in, uint8_t *out, size_t n)
+{
+    uint8_t block[SHA256_DIGEST_LENGTH], ctr[4];
+    SHA256_CTX ctx;
+    for (size_t at = 0; at < n; at += SHA256_DIGEST_LENGTH) {
+        putLe32(ctr, static_cast<uint32_t>(at / SHA256_DIGEST_LENGTH));
+        SHA256_Init(&ctx);
+        SHA256_Update(&ctx, encKey, SHA256_DIGEST_LENGTH);
+        SHA256_Update(&ctx, nonce, kRefKeyNonceBytes);
+        SHA256_Update(&ctx, ctr, sizeof(ctr));
+        SHA256_Final(block, &ctx);
+        for (size_t i = 0; i < SHA256_DIGEST_LENGTH && at + i < n; ++i)
+            out[at + i] = in[at + i] ^ block[i];
+    }
+    wipe(&ctx, sizeof(ctx));
+    wipe(block, sizeof(block));
+}
+
+void refKeyDeriveKeys(const uint8_t baseKey[SHA256_DIGEST_LENGTH], uint32_t scopeUid, int64_t bagClass,
+                      const uint8_t nonce[kRefKeyNonceBytes],
+                      uint8_t encKey[SHA256_DIGEST_LENGTH], uint8_t macKey[SHA256_DIGEST_LENGTH])
+{
+    uint8_t scopeLe[4], bcLe[8];
+    putLe32(scopeLe, scopeUid);
+    putLe64(bcLe, static_cast<uint64_t>(bagClass));
+    static const uint8_t kEncDom[] = "AKS-RK-ENC-v1";
+    static const uint8_t kMacDom[] = "AKS-RK-MAC-v1";
+    const ByteSpan encChunks[] = {{kEncDom, sizeof(kEncDom) - 1}, {scopeLe, 4}, {bcLe, 8}, {nonce, kRefKeyNonceBytes}};
+    const ByteSpan macChunks[] = {{kMacDom, sizeof(kMacDom) - 1}, {scopeLe, 4}, {bcLe, 8}, {nonce, kRefKeyNonceBytes}};
+    hmacSha256(baseKey, SHA256_DIGEST_LENGTH, encChunks, 4, encKey);
+    hmacSha256(baseKey, SHA256_DIGEST_LENGTH, macChunks, 4, macKey);
+}
+
+struct RefKeyMeta {
+    int64_t keyType = 0;
+    int64_t bagClass = 0;
+    bool hasRko = false;
+    int64_t rko = 0;
+    uint8_t kid[kRefKeyUuidBytes]{};
+    uint8_t pub[kMaxEcPubBytes]{};
+    size_t pubLen = 0;
+    DerSlice edTlv{};
+};
+
+void refKeyMac(const uint8_t macKey[SHA256_DIGEST_LENGTH], uint32_t scopeUid, const RefKeyMeta &m,
+               const uint8_t *ct, size_t ctLen, uint8_t tagOut[kRefKeyMacBytes])
+{
+    uint8_t hdr[29], pubLenLe[4], edLenLe[4];
+    memcpy(hdr, "RK1", 4);
+    putLe32(hdr + 4, scopeUid);
+    putLe64(hdr + 8, static_cast<uint64_t>(m.bagClass));
+    putLe32(hdr + 16, static_cast<uint32_t>(m.keyType));
+    hdr[20] = m.hasRko ? 1 : 0;
+    putLe64(hdr + 21, static_cast<uint64_t>(m.rko));
+    putLe32(pubLenLe, static_cast<uint32_t>(m.pubLen));
+    putLe32(edLenLe, static_cast<uint32_t>(m.edTlv.len));
+    const ByteSpan chunks[] = {
+        {hdr, sizeof(hdr)}, {m.kid, kRefKeyUuidBytes}, {pubLenLe, 4}, {m.pub, m.pubLen},
+        {edLenLe, 4}, {m.edTlv.data, m.edTlv.len}, {ct, ctLen},
+    };
+    hmacSha256(macKey, SHA256_DIGEST_LENGTH, chunks, 7, tagOut);
+}
+
+bool refKeyWrap(uint32_t scopeUid, const RefKeyMeta &m, const uint8_t *rawFull, size_t fullLen,
+                uint8_t *pdOut, size_t &pdLenOut)
+{
+    uint8_t baseKey[SHA256_DIGEST_LENGTH], encKey[SHA256_DIGEST_LENGTH], macKey[SHA256_DIGEST_LENGTH];
+    if (!refKeyBaseKey(scopeUid, m.bagClass, baseKey))
+        return false;
+    read_random(pdOut, static_cast<unsigned int>(kRefKeyNonceBytes));
+    refKeyDeriveKeys(baseKey, scopeUid, m.bagClass, pdOut, encKey, macKey);
+    refKeyStreamXor(encKey, pdOut, rawFull, pdOut + kRefKeyNonceBytes, fullLen);
+    refKeyMac(macKey, scopeUid, m, pdOut + kRefKeyNonceBytes, fullLen, pdOut + kRefKeyNonceBytes + fullLen);
+    pdLenOut = kRefKeyNonceBytes + fullLen + kRefKeyMacBytes;
+    wipe(baseKey, sizeof(baseKey));
+    wipe(encKey, sizeof(encKey));
+    wipe(macKey, sizeof(macKey));
+    return true;
+}
+
+IOReturn refKeyEncodeBlob(const RefKeyMeta &m, const uint8_t *pd, size_t pdLen, FvDerBuf &outBuf, size_t &outLen)
+{
+    FvDerBuf innerWork;
+    IOReturn rc = innerWork.alloc(1024);
+    if (rc != kIOReturnSuccess)
+        return rc;
+    uint8_t *inner = innerWork.data;
+    uint8_t *innerScratch = innerWork.data + 512;
+    DerDictField rkFields[7];
+    size_t nRk = 0;
+    rkFields[nRk++] = {"bc", 0x02, m.bagClass, nullptr, 0};
+    rkFields[nRk++] = {"kid", 0x04, 0, m.kid, kRefKeyUuidBytes};
+    rkFields[nRk++] = {"kt", 0x02, m.keyType, nullptr, 0};
+    rkFields[nRk++] = {"kv", 0x02, kRefKeyVersion, nullptr, 0};
+    rkFields[nRk++] = {"pd", 0x04, 0, pd, pdLen};
+    rkFields[nRk++] = {"pub", 0x04, 0, m.pub, m.pubLen};
+    if (m.hasRko)
+        rkFields[nRk++] = {"rko", 0x02, m.rko, nullptr, 0};
+    const size_t innerLen = encodeSortedDerDict(rkFields, nRk, inner, 512, innerScratch, 512);
+    if (!innerLen)
+        return kAksError;
+    const size_t need = innerLen + m.edTlv.len + 64;
+    FvDerBuf scratch;
+    rc = outBuf.alloc(need);
+    if (rc == kIOReturnSuccess)
+        rc = scratch.alloc(need);
+    if (rc != kIOReturnSuccess)
+        return rc;
+    DerDictField top[2];
+    size_t nTop = 0;
+    top[nTop++] = {"rk", 0, 0, inner, innerLen};
+    if (m.edTlv.len)
+        top[nTop++] = {"ed", 0, 0, m.edTlv.data, m.edTlv.len};
+    outLen = encodeSortedDerDict(top, nTop, outBuf.data, outBuf.len, scratch.data, scratch.len);
+    return outLen ? kIOReturnSuccess : kAksError;
+}
+
+IOReturn refKeyParseAndUnwrap(uint32_t scopeUid, const DerSlice &rkOuterTlv, RefKeyMeta &m,
+                              uint8_t rawFull[kMaxEcFullBytes], size_t &fullLenOut)
+{
+    // AppleKeyStore.framework always wraps ref-keys as { "rk": { ... }, ("ed": ...) }; reject bare inner dicts,
+    // duplicate keys, and any unknown key (preventing top-level "ad" ACL smuggling).
+    DerSlice rkDict{};
+    {
+        size_t at = 0, setLen = 0;
+        uint8_t tag = 0;
+        if (!rkOuterTlv.data || !derHeader(rkOuterTlv.data, rkOuterTlv.len, at, tag, setLen) || tag != 0x31 ||
+            at + setLen != rkOuterTlv.len)
+            return kIOReturnBadArgument;
+        uint32_t seenOuter = 0;
+        while (at < rkOuterTlv.len) {
+            size_t seqLen = 0, kLen = 0, vLen = 0;
+            uint8_t vTag = 0;
+            if (!derHeader(rkOuterTlv.data, rkOuterTlv.len, at, tag, seqLen) || tag != 0x30)
+                return kIOReturnBadArgument;
+            const size_t seqEnd = at + seqLen;
+            if (!derHeader(rkOuterTlv.data, seqEnd, at, tag, kLen) || tag != 0x0c || !kLen)
+                return kIOReturnBadArgument;
+            const uint8_t *key = rkOuterTlv.data + at;
+            at += kLen;
+            const size_t valStart = at;
+            if (!derHeader(rkOuterTlv.data, seqEnd, at, vTag, vLen) || at + vLen != seqEnd)
+                return kIOReturnBadArgument;
+            if (derKeyIs(key, kLen, "rk")) {
+                if ((seenOuter & 1u) || vTag != 0x31)
+                    return kIOReturnBadArgument;
+                seenOuter |= 1u;
+                rkDict = DerSlice{rkOuterTlv.data + valStart, seqEnd - valStart};
+            } else if (derKeyIs(key, kLen, "ed")) {
+                if ((seenOuter & 2u) || seqEnd - valStart > kMaxRefKeyEdBytes)
+                    return kIOReturnBadArgument;
+                seenOuter |= 2u;
+                m.edTlv = DerSlice{rkOuterTlv.data + valStart, seqEnd - valStart};
+            } else {
+                return kIOReturnBadArgument;
+            }
+            at = seqEnd;
+        }
+        if (!(seenOuter & 1u))
+            return kIOReturnBadArgument;
+    }
+
+    int64_t kv = 0;
+    DerSlice kid{}, pub{}, pd{};
+    {
+        size_t at = 0, setLen = 0;
+        uint8_t tag = 0;
+        if (!derHeader(rkDict.data, rkDict.len, at, tag, setLen) || tag != 0x31 || at + setLen != rkDict.len)
+            return kAksError;
+        uint32_t seen = 0;
+        while (at < rkDict.len) {
+            size_t seqLen = 0, kLen = 0, vLen = 0;
+            uint8_t vTag = 0;
+            if (!derHeader(rkDict.data, rkDict.len, at, tag, seqLen) || tag != 0x30)
+                return kAksError;
+            const size_t seqEnd = at + seqLen;
+            if (!derHeader(rkDict.data, seqEnd, at, tag, kLen) || tag != 0x0c || !kLen)
+                return kAksError;
+            const uint8_t *key = rkDict.data + at;
+            at += kLen;
+            if (!derHeader(rkDict.data, seqEnd, at, vTag, vLen) || at + vLen != seqEnd)
+                return kAksError;
+            const DerSlice body{rkDict.data + at, vLen};
+            uint32_t bit = 0;
+            bool ok = false;
+            if (derKeyIs(key, kLen, "bc")) {
+                bit = 1u << 0;
+                ok = vTag == 0x02 && decodeDerInt64(body.data, body.len, m.bagClass);
+            } else if (derKeyIs(key, kLen, "kid")) {
+                bit = 1u << 1;
+                ok = vTag == 0x04;
+                kid = body;
+            } else if (derKeyIs(key, kLen, "kt")) {
+                bit = 1u << 2;
+                ok = vTag == 0x02 && decodeDerInt64(body.data, body.len, m.keyType);
+            } else if (derKeyIs(key, kLen, "kv")) {
+                bit = 1u << 3;
+                ok = vTag == 0x02 && decodeDerInt64(body.data, body.len, kv);
+            } else if (derKeyIs(key, kLen, "pd")) {
+                bit = 1u << 4;
+                ok = vTag == 0x04;
+                pd = body;
+            } else if (derKeyIs(key, kLen, "pub")) {
+                bit = 1u << 5;
+                ok = vTag == 0x04;
+                pub = body;
+            } else if (derKeyIs(key, kLen, "rko")) {
+                bit = 1u << 6;
+                ok = vTag == 0x02 && decodeDerInt64(body.data, body.len, m.rko);
+                m.hasRko = true;
+            }
+            if (!ok || (seen & bit))
+                return kAksError;
+            seen |= bit;
+            at = seqEnd;
+        }
+        if ((seen & 0x3fu) != 0x3fu || kv != kRefKeyVersion)
+            return kAksError;
+    }
+    ccec_const_cp_t cp = nullptr;
+    size_t primeSize = 0;
+    if (!refKeyCurve(m.keyType, cp, primeSize) || (m.hasRko && (m.rko & kRefKeyOptAnonAttest)))
+        return kAksUnsupported;
+    if (validateRefKeyClass(m.bagClass) != kIOReturnSuccess)
+        return kAksError;
+    const size_t pubLen = 1 + 2 * primeSize;
+    const size_t fullLen = pubLen + primeSize;
+    if (kid.len != kRefKeyUuidBytes || pub.len != pubLen ||
+        pd.len != kRefKeyNonceBytes + fullLen + kRefKeyMacBytes)
+        return kAksError;
+    memcpy(m.kid, kid.data, kRefKeyUuidBytes);
+    memcpy(m.pub, pub.data, pubLen);
+    m.pubLen = pubLen;
+
+    uint8_t baseKey[SHA256_DIGEST_LENGTH], encKey[SHA256_DIGEST_LENGTH], macKey[SHA256_DIGEST_LENGTH];
+    uint8_t expectedTag[kRefKeyMacBytes];
+    if (!refKeyBaseKey(scopeUid, m.bagClass, baseKey))
+        return kAksError;
+    refKeyDeriveKeys(baseKey, scopeUid, m.bagClass, pd.data, encKey, macKey);
+    refKeyMac(macKey, scopeUid, m, pd.data + kRefKeyNonceBytes, fullLen, expectedTag);
+    const bool macOk = ctEqual(expectedTag, pd.data + kRefKeyNonceBytes + fullLen, kRefKeyMacBytes);
+    if (macOk)
+        refKeyStreamXor(encKey, pd.data, pd.data + kRefKeyNonceBytes, rawFull, fullLen);
+    wipe(baseKey, sizeof(baseKey));
+    wipe(encKey, sizeof(encKey));
+    wipe(macKey, sizeof(macKey));
+    wipe(expectedTag, sizeof(expectedTag));
+    if (!macOk || memcmp(rawFull, m.pub, pubLen) != 0) {
+        wipe(rawFull, kMaxEcFullBytes);
+        return kAksError;
+    }
+    fullLenOut = fullLen;
+    return kIOReturnSuccess;
+}
+
+size_t encodeDerOctetString(const uint8_t *bytes, size_t n, uint8_t *out, size_t cap)
+{
+    DerWriter w{out, cap};
+    w.put(0x04);
+    w.len(n);
+    w.putBytes(bytes, n);
+    return w.ok ? w.n : 0;
+}
 
 bool hasEntitlement(task_t task, const char *name)
 {
@@ -2403,6 +2884,260 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         return rc;
     }
 
+    // aks_ref_key_* (selector 43): 1 scalar (bag_handle); struct in/out: libaks DER.
+    // Supports software P-256 / P-384 oc, osgn, ock, odel, ovk, oskc; rejects hardware attestation ops.
+    // Resolves the selector 43 keybag scope (matching 26C62 AppleSEPKeyStore ImplicitHandleTranslate +
+    // effective_bag_handle_actual): 0 and -3 isolate UID >= 500 to their own unlocked user bag (system 0 for daemons);
+    // -6 targets system scope 0 only for callers holding access-keychain-keys (kCapKeys); -2/-uid require caller's bag.
+    IOReturn resolveRefKeyScope(uint64_t rawHandle, uint32_t &scopeUidOut) const
+    {
+        int32_t h = 0;
+        if (!normHandle(rawHandle, h))
+            return kAksError;
+        if (h == kAnyCallerDeviceHandle) {
+            if (!hasCap(kCapKeys))
+                return kIOReturnNotPermitted;
+            scopeUidOut = 0;
+            return kIOReturnSuccess;
+        }
+        uint32_t targetUid = 0;
+        if (h == 0 || h == kDeviceHandle) {
+            if (fUid < kMinUserUid) {
+                scopeUidOut = 0;
+                return kIOReturnSuccess;
+            }
+            targetUid = fUid;
+        } else if (h == kSessionHandle) {
+            if (fUid < kMinUserUid)
+                return kAksError;
+            targetUid = fUid;
+        } else if (h < -3) {
+            const int64_t neg = -static_cast<int64_t>(h);
+            if (neg < kMinUserUid || neg > 0x7fffffffLL || fUid < kMinUserUid || static_cast<uint32_t>(neg) != fUid)
+                return kAksError;
+            targetUid = static_cast<uint32_t>(neg);
+        } else {
+            return kAksError;
+        }
+        bool unlocked = false;
+        if (!fStore || !fStore->queryUser(targetUid, false, unlocked) || !unlocked)
+            return kAksError;
+        scopeUidOut = targetUid;
+        return kIOReturnSuccess;
+    }
+
+    static bool reqInt(const FvDerBuf &inDer, const char *k, bool &present, int64_t &val)
+    {
+        uint8_t t = 0;
+        DerSlice b{}, tlv{};
+        if (!derDictLookup(inDer.data, inDer.len, k, present, t, b, tlv))
+            return false;
+        return !present || (t == 0x02 && decodeDerInt64(b.data, b.len, val));
+    }
+
+    static bool reqOct(const FvDerBuf &inDer, const char *k, DerSlice &out)
+    {
+        bool present = false;
+        uint8_t t = 0;
+        DerSlice tlv{};
+        return derDictLookup(inDer.data, inDer.len, k, present, t, out, tlv) && present && t == 0x04;
+    }
+
+    __attribute__((noinline)) static IOReturn refKeyCreate(IOExternalMethodArguments *args, uint32_t scopeUid,
+                                                           const FvDerBuf &inDer)
+    {
+        RefKeyMeta meta{};
+        bool hasKt = false, hasBc = false, hasEd = false;
+        uint8_t edTag = 0;
+        DerSlice edBody{};
+        if (!reqInt(inDer, "kt", hasKt, meta.keyType) || !hasKt || !reqInt(inDer, "bc", hasBc, meta.bagClass) ||
+            !hasBc || !reqInt(inDer, "rko", meta.hasRko, meta.rko) ||
+            !derDictLookup(inDer.data, inDer.len, "ed", hasEd, edTag, edBody, meta.edTlv))
+            return kIOReturnBadArgument;
+        if (hasEd && meta.edTlv.len > kMaxRefKeyEdBytes)
+            return kIOReturnBadArgument;
+        ccec_const_cp_t cp = nullptr;
+        size_t primeSize = 0;
+        if (!refKeyCurve(meta.keyType, cp, primeSize) || (meta.hasRko && (meta.rko & kRefKeyOptAnonAttest)))
+            return kAksUnsupported;
+        const IOReturn bcRc = validateRefKeyClass(meta.bagClass);
+        if (bcRc != kIOReturnSuccess)
+            return bcRc;
+        int rngErr = 0;
+        struct ccrng_state *rng = ccrng(&rngErr);
+        if (!rng || rngErr != 0)
+            return kAksError;
+        alignas(16) uint8_t fullCtx[kCcecCtxBytes]{};
+        uint8_t rawFull[kMaxEcFullBytes]{}, pd[kRefKeyNonceBytes + kMaxEcFullBytes + kRefKeyMacBytes]{};
+        size_t pdLen = 0, outLen = 0;
+        FvDerBuf outBuf;
+        const size_t pubLen = 1 + 2 * primeSize;
+        const size_t fullLen = pubLen + primeSize;
+        meta.pubLen = pubLen;
+        read_random(meta.kid, static_cast<unsigned int>(kRefKeyUuidBytes));
+        IOReturn rc = kIOReturnSuccess;
+        if (ccec_compact_generate_key(cp, rng, fullCtx) != 0 || ccec_x963_export(1, rawFull, fullCtx) != 0) {
+            rc = kAksError;
+        } else {
+            memcpy(meta.pub, rawFull, pubLen);
+            rc = refKeyWrap(scopeUid, meta, rawFull, fullLen, pd, pdLen)
+                     ? refKeyEncodeBlob(meta, pd, pdLen, outBuf, outLen)
+                     : kAksError;
+            if (rc == kIOReturnSuccess)
+                rc = writeOutput(args, outBuf.data, outLen);
+        }
+        wipe(fullCtx, sizeof(fullCtx));
+        wipe(rawFull, sizeof(rawFull));
+        wipe(pd, sizeof(pd));
+        return rc;
+    }
+
+    __attribute__((noinline)) static IOReturn refKeySetClass(IOExternalMethodArguments *args, uint32_t scopeUid,
+                                                             const FvDerBuf &inDer, RefKeyMeta &meta,
+                                                             const uint8_t *rawFull, size_t fullLen)
+    {
+        bool hasNewBc = false;
+        int64_t newBc = 0;
+        if (!reqInt(inDer, "bc", hasNewBc, newBc) || !hasNewBc)
+            return kIOReturnBadArgument;
+        const IOReturn bcRc = validateRefKeyClass(newBc);
+        if (bcRc != kIOReturnSuccess)
+            return bcRc;
+        meta.bagClass = newBc;
+        uint8_t pd[kRefKeyNonceBytes + kMaxEcFullBytes + kRefKeyMacBytes]{};
+        size_t pdLen = 0, outLen = 0;
+        FvDerBuf outBuf;
+        IOReturn rc = refKeyWrap(scopeUid, meta, rawFull, fullLen, pd, pdLen)
+                          ? refKeyEncodeBlob(meta, pd, pdLen, outBuf, outLen)
+                          : kAksError;
+        if (rc == kIOReturnSuccess)
+            rc = writeOutput(args, outBuf.data, outLen);
+        wipe(pd, sizeof(pd));
+        return rc;
+    }
+
+    __attribute__((noinline)) static IOReturn refKeySign(IOExternalMethodArguments *args, const FvDerBuf &inDer,
+                                                         int64_t keyType, const uint8_t *rawFull, size_t fullLen)
+    {
+        DerSlice digest{};
+        if (!reqOct(inDer, "d", digest) || !digest.len || digest.len > kMaxRefKeyDigestBytes)
+            return kIOReturnBadArgument;
+        ccec_const_cp_t cp = nullptr;
+        size_t primeSize = 0;
+        int rngErr = 0;
+        struct ccrng_state *rng = ccrng(&rngErr);
+        alignas(16) uint8_t fullCtx[kCcecCtxBytes]{};
+        uint8_t sig[kMaxEcSigBytes]{}, outDer[kMaxEcSigBytes + 8]{};
+        size_t sigLen = sizeof(sig);
+        IOReturn rc = kAksError;
+        if (refKeyCurve(keyType, cp, primeSize) && rng && rngErr == 0 &&
+            ccec_x963_import_priv(cp, fullLen, rawFull, fullCtx) == 0 &&
+            ccec_sign(fullCtx, digest.len, digest.data, &sigLen, sig, rng) == 0 && sigLen && sigLen <= sizeof(sig)) {
+            const size_t n = encodeDerOctetString(sig, sigLen, outDer, sizeof(outDer));
+            rc = n ? writeOutput(args, outDer, n) : kAksError;
+        }
+        wipe(fullCtx, sizeof(fullCtx));
+        wipe(sig, sizeof(sig));
+        wipe(outDer, sizeof(outDer));
+        return rc;
+    }
+
+    __attribute__((noinline)) static IOReturn refKeyComputeKey(IOExternalMethodArguments *args, const FvDerBuf &inDer,
+                                                               int64_t keyType, const uint8_t *rawFull, size_t fullLen)
+    {
+        DerSlice peerPub{};
+        if (!reqOct(inDer, "pub", peerPub))
+            return kIOReturnBadArgument;
+        ccec_const_cp_t cp = nullptr;
+        size_t primeSize = 0;
+        if (!refKeyCurve(keyType, cp, primeSize))
+            return kAksError;
+        if (peerPub.len != primeSize && peerPub.len != 1 + 2 * primeSize && peerPub.len != 1 + primeSize)
+            return kIOReturnBadArgument;
+        int rngErr = 0;
+        struct ccrng_state *rng = ccrng(&rngErr);
+        if (!rng || rngErr != 0)
+            return kAksError;
+        // Allocate corecrypto contexts on heap (16B-aligned in XNU kalloc) to keep kernel stack usage under 1.5 KiB.
+        FvDerBuf ctxBuf;
+        IOReturn rc = ctxBuf.alloc(2 * kCcecCtxBytes);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        memset(ctxBuf.data, 0, ctxBuf.len);
+        uint8_t *fullCtx = ctxBuf.data;
+        uint8_t *peerCtx = ctxBuf.data + kCcecCtxBytes;
+        uint8_t secret[64]{}, outDer[72]{};
+        size_t secLen = primeSize;
+        const int imp = peerPub.len == primeSize
+                            ? ccec_compact_import_pub(cp, peerPub.len, peerPub.data, peerCtx)
+                            : ccec_x963_import_pub(cp, peerPub.len, peerPub.data, peerCtx);
+        if (ccec_x963_import_priv(cp, fullLen, rawFull, fullCtx) != 0 || imp != 0 ||
+            ccecdh_compute_shared_secret(fullCtx, peerCtx, &secLen, secret, rng) != 0 || secLen != primeSize) {
+            rc = kAksError;
+        } else {
+            const size_t n = encodeDerOctetString(secret, secLen, outDer, sizeof(outDer));
+            rc = n ? writeOutput(args, outDer, n) : kAksError;
+        }
+        wipe(secret, sizeof(secret));
+        wipe(outDer, sizeof(outDer));
+        return rc;
+    }
+
+    IOReturn refKeyOp(IOExternalMethodArguments *args) const
+    {
+        if (!hasCap(kCapRefKey))
+            return kIOReturnNotPermitted;
+        if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 0)
+            return kIOReturnBadArgument;
+        uint32_t scopeUid = 0;
+        IOReturn rc = resolveRefKeyScope(args->scalarInput[0], scopeUid);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        FvDerBuf inDer;
+        rc = inDer.readFromArgs(args, kMaxRefKeyDerBytes);
+        if (rc != kIOReturnSuccess)
+            return rc;
+
+        bool found = false;
+        uint8_t opTag = 0;
+        DerSlice opBody{}, opTlv{};
+        if (!derDictLookup(inDer.data, inDer.len, "o", found, opTag, opBody, opTlv) || !found || opTag != 0x0c)
+            return kIOReturnBadArgument;
+        if (derKeyIs(opBody.data, opBody.len, "oc"))
+            return refKeyCreate(args, scopeUid, inDer);
+
+        const bool isSign = derKeyIs(opBody.data, opBody.len, "osgn");
+        const bool isEcdh = derKeyIs(opBody.data, opBody.len, "ock");
+        const bool isDel = derKeyIs(opBody.data, opBody.len, "odel");
+        const bool isVal = derKeyIs(opBody.data, opBody.len, "ovk");
+        const bool isSetClass = derKeyIs(opBody.data, opBody.len, "oskc");
+        if (!isSign && !isEcdh && !isDel && !isVal && !isSetClass)
+            return kAksUnsupported;
+
+        bool hasRk = false;
+        uint8_t rkTag = 0;
+        DerSlice rkBody{}, rkTlv{};
+        if (!derDictLookup(inDer.data, inDer.len, "rk", hasRk, rkTag, rkBody, rkTlv) || !hasRk || rkTag != 0x31)
+            return kIOReturnBadArgument;
+
+        RefKeyMeta meta{};
+        uint8_t rawFull[kMaxEcFullBytes]{};
+        size_t fullLen = 0;
+        rc = refKeyParseAndUnwrap(scopeUid, rkTlv, meta, rawFull, fullLen);
+        if (rc == kIOReturnSuccess) {
+            if (isDel || isVal)
+                rc = writeOutput(args, nullptr, 0);
+            else if (isSetClass)
+                rc = refKeySetClass(args, scopeUid, inDer, meta, rawFull, fullLen);
+            else if (isSign)
+                rc = refKeySign(args, inDer, meta.keyType, rawFull, fullLen);
+            else
+                rc = refKeyComputeKey(args, inDer, meta.keyType, rawFull, fullLen);
+        }
+        wipe(rawFull, sizeof(rawFull));
+        return rc;
+    }
+
     // aks_fv_get_blob_state (85): no scalars; struct in: SEQUENCE { params, blob }; struct out: libaks DER SET dict.
     IOReturn fvGetBlobState(IOExternalMethodArguments *args) const
     {
@@ -2665,6 +3400,8 @@ public:
             args->scalarOutput[0] = 0;
             return kIOReturnSuccess;
         }
+        case kSelRefKey:
+            return refKeyOp(args);
         default:
             return kAksError;
         }

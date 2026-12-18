@@ -21,7 +21,8 @@
   "libraries": {
     "com.apple.kpi.iokit": "18.0.0",
     "com.apple.kpi.libkern": "18.0.0",
-    "com.apple.kpi.bsd": "18.0.0"
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kec.corecrypto": "1.0"
   },
   "personalities": {
     "Erhai read-only SysCfg": {
