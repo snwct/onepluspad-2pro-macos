@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Shadow macOS 27.3 (26C5035r) IO80211InfraProtocol attached privately as
+// Shadow macOS 27.3 (26C62) IO80211InfraProtocol attached privately as
 // Sm8750AirLinkController's _primaryInterface so IO80211AWDLPeerManager can
 // query country code, 5 GHz channel table, HT/VHT capabilities, SIB coex
 // status, and live Sm8750Wifi en0 STA channel without creating a BSD en*
 // interface or registering in IORegistry.
 #pragma once
 
-#include "AppleInfraProtocol26C5035r.h"
+#include "AppleInfraProtocol26C62.h"
 #include "Sm8750AirLinkState.h"
 
 class IO80211Controller;
@@ -60,7 +60,7 @@ public:
   IOReturn getSIB_COEX_STATUS(apple80211_sib_coex_status *out) override;
 
   // Remaining IO80211InfraProtocol pure virtuals default to kIOReturnUnsupported.
-#include "AppleInfraStubsDecl26C5035r.inc"
+#include "AppleInfraStubsDecl26C62.inc"
 
 private:
   IO80211Controller *controller_ = nullptr;

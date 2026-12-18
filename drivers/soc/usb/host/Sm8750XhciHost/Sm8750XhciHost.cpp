@@ -20,7 +20,7 @@
 // Apple's Type-C PHY, mapper and clock sessions, and they do not override the 64-bit accessors anyway.
 //
 // The base-class declarations come from OriginalUsbXhciABI.h, generated at build time by tooling/k27/xhci-abi.py from
-// data/usb-xhci/abi-26C5035r-mac17j.json (slot numbers, PAC diversities and names; no Apple code). The build refuses to link
+// data/usb-xhci/abi-26C62-mac17j.json (slot numbers, PAC diversities and names; no Apple code). The build refuses to link
 // unless the collection is the one that data file was made from and the compiled vtable is slot for slot the original's with only
 // these three entries ours (tooling/k27/build-native-sm8750-xhcihost.sh).
 //

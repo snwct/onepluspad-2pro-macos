@@ -1,2159 +1,2159 @@
 {
- "about": "AppleUSBXHCI ABI of the macOS 27.3 (26C5035r) mac17j kernel collection: slot numbers, PAC diversities, the introducing declarations PianoXhciHost overrides and the symbol every inherited slot must reach. Analysis data (numbers and names) only: no Apple code and no Apple bytes. data/usb-xhci/README.md.",
+ "about": "AppleUSBXHCI ABI of the macOS 27.3 (26C62) mac17j kernel collection: slot numbers, PAC diversities, the introducing declarations Sm8750XhciHost overrides and the symbol every inherited slot must reach. Analysis data (numbers and names) only: no Apple code and no Apple bytes. data/usb-xhci/README.md.",
  "provenance": {
   "class": "AppleUSBXHCI",
   "fileset": "com.apple.driver.usb.AppleUSBXHCI",
   "version": "1.2",
-  "kernelcache": "out/inputs/k273/kc/kc273-mac17j.bin (macOS 27.3 build 26C5035r, kernelcache.release.mac17j)",
-  "kernelcache_sha256": "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9",
+  "kernelcache": "out/inputs/k273/kc/kc273-mac17j.bin (macOS 27.3 build 26C62, kernelcache.release.mac17j)",
+  "kernelcache_sha256": "7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e",
   "fixture_source": "UniXNU-sheng (unixnu-research/UniXNU-sheng, main 00ba90984e831e4c6ce30ec3d8a56e6434e9f1af): scripts/usb-xhci-26C5035r.json",
   "fixture_sha256": "c6d7ad3855b213b794b11f5a6efc4922cc957cf6285e000ad69dac7ab661946b",
   "fixture_licence": "BSD-2-Clause-Patent (UniXNU contributors)",
-  "checked": "every slot target, PAC diversity and the instance size re-derived from the kernel collection above (tooling/k27/xhci-abi.py check-kc, which reads the collection's chained fixups): 427/427 slots equal, instance size 0xf88; the offline analysis is private/host-checks/20261114-xhci/REPORT.md",
-  "date": "2026-11-14"
+  "checked": "every slot target, PAC diversity and the instance size re-derived from the macOS 27.3 (26C62) kernel collection above (tooling/k27/xhci-abi.py check-kc, which reads the collection's chained fixups): 427/427 slots equal (0 slot/diversity/size delta vs 26C5035r), instance size 0xf88",
+  "date": "2026-12-18"
  },
  "collection_slide": "0x1f000000000",
- "vtable": "0xfffffe0008a0dc70",
+ "vtable": "0xfffffe0008a12018",
  "instance_size": "0xf88",
  "base_slots": 272,
- "pure_target": "0xfffffe000c494f84",
+ "pure_target": "0xfffffe000c4a3d34",
  "kernel_text": [
-  "0xfffffe000ba90000",
-  "0xfffffe000c4a0000"
+  "0xfffffe000ba9c000",
+  "0xfffffe000c4ac000"
  ],
  "slots": [
   [
-   "0xfffffe000b4549f0",
+   "0xfffffe000b460130",
    "0x3771",
    "__ZN12AppleUSBXHCID1Ev"
   ],
   [
-   "0xfffffe000b4549f8",
+   "0xfffffe000b460138",
    "0x56b7",
    "__ZN12AppleUSBXHCID0Ev"
   ],
   [
-   "0xfffffe000c291be8",
+   "0xfffffe000c2a1478",
    "0xbaa2",
    "__ZNK8OSObject7releaseEi"
   ],
   [
-   "0xfffffe000c291bdc",
+   "0xfffffe000c2a146c",
    "0x3607",
    "__ZNK8OSObject14getRetainCountEv"
   ],
   [
-   "0xfffffe000c291bac",
+   "0xfffffe000c2a143c",
    "0x2e4a",
    "__ZNK8OSObject6retainEv"
   ],
   [
-   "0xfffffe000c291b7c",
+   "0xfffffe000c2a140c",
    "0x3a87",
    "__ZNK8OSObject7releaseEv"
   ],
   [
-   "0xfffffe000c2919e4",
+   "0xfffffe000c2a1274",
    "0x89a9",
    "__ZNK8OSObject9serializeEP11OSSerialize"
   ],
   [
-   "0xfffffe000b454a58",
+   "0xfffffe000b460198",
    "0xfffc",
    "__ZNK12AppleUSBXHCI12getMetaClassEv"
   ],
   [
-   "0xfffffe000c28e570",
+   "0xfffffe000c29de00",
    "0xfc74",
    "__ZNK15OSMetaClassBase9isEqualToEPKS_"
   ],
   [
-   "0xfffffe000c291954",
+   "0xfffffe000c2a11e4",
    "0x5635",
    "__ZNK8OSObject12taggedRetainEPKv"
   ],
   [
-   "0xfffffe000c291924",
+   "0xfffffe000c2a11b4",
    "0xbe60",
    "__ZNK8OSObject13taggedReleaseEPKv"
   ],
   [
-   "0xfffffe000c2917c4",
+   "0xfffffe000c2a1054",
    "0x32e5",
    "__ZNK8OSObject13taggedReleaseEPKvi"
   ],
   [
-   "0xfffffe000c2edb3c",
+   "0xfffffe000c2fd2d8",
    "0x9209",
    "__ZN9IOService8DispatchE5IORPC"
   ],
   [
-   "0xfffffe000c49443c",
+   "0xfffffe000c4a31ec",
    "0xb518",
    "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase0Ev"
   ],
   [
-   "0xfffffe000c494408",
+   "0xfffffe000c4a31b8",
    "0x565f",
    "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase1Ev"
   ],
   [
-   "0xfffffe000c4943d4",
+   "0xfffffe000c4a3184",
    "0xab6d",
    "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase2Ev"
   ],
   [
-   "0xfffffe000c3d3c4c",
+   "0xfffffe000c3e340c",
    "0x8ee2",
    "__ZN15OSMetaClassBase8DispatchE5IORPC"
   ],
   [
-   "0xfffffe000c49436c",
+   "0xfffffe000c4a311c",
    "0x46e9",
    "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase4Ev"
   ],
   [
-   "0xfffffe000c494338",
+   "0xfffffe000c4a30e8",
    "0xe986",
    "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase5Ev"
   ],
   [
-   "0xfffffe000c494304",
+   "0xfffffe000c4a30b4",
    "0x7ec6",
    "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase6Ev"
   ],
   [
-   "0xfffffe000c4942d0",
+   "0xfffffe000c4a3080",
    "0xb1d4",
    "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase7Ev"
   ],
   [
-   "0xfffffe000c2917b8",
+   "0xfffffe000c2a1048",
    "0x4a6a",
    "__ZN8OSObject4initEv"
   ],
   [
-   "0xfffffe000b458294",
+   "0xfffffe000b4639d4",
    "0xedc5",
    "__ZN12AppleUSBXHCI4freeEv"
   ],
   [
-   "0xfffffe000c4948b8",
-   "0x112",
+   "0xfffffe000c4a3668",
+   "0x0112",
    "__ZN8OSObject18_RESERVEDOSObject0Ev"
   ],
   [
-   "0xfffffe000c49489c",
+   "0xfffffe000c4a364c",
    "0xb5b6",
    "__ZN8OSObject18_RESERVEDOSObject1Ev"
   ],
   [
-   "0xfffffe000c494880",
+   "0xfffffe000c4a3630",
    "0x2429",
    "__ZN8OSObject18_RESERVEDOSObject2Ev"
   ],
   [
-   "0xfffffe000c494864",
+   "0xfffffe000c4a3614",
    "0x69d8",
    "__ZN8OSObject18_RESERVEDOSObject3Ev"
   ],
   [
-   "0xfffffe000c494848",
+   "0xfffffe000c4a35f8",
    "0x682c",
    "__ZN8OSObject18_RESERVEDOSObject4Ev"
   ],
   [
-   "0xfffffe000c49482c",
+   "0xfffffe000c4a35dc",
    "0x7886",
    "__ZN8OSObject18_RESERVEDOSObject5Ev"
   ],
   [
-   "0xfffffe000c494810",
+   "0xfffffe000c4a35c0",
    "0x1f38",
    "__ZN8OSObject18_RESERVEDOSObject6Ev"
   ],
   [
-   "0xfffffe000c4947f4",
+   "0xfffffe000c4a35a4",
    "0x3b4b",
    "__ZN8OSObject18_RESERVEDOSObject7Ev"
   ],
   [
-   "0xfffffe000c4947d8",
+   "0xfffffe000c4a3588",
    "0xb785",
    "__ZN8OSObject18_RESERVEDOSObject8Ev"
   ],
   [
-   "0xfffffe000c4947bc",
+   "0xfffffe000c4a356c",
    "0xe3f2",
    "__ZN8OSObject18_RESERVEDOSObject9Ev"
   ],
   [
-   "0xfffffe000c4947a0",
+   "0xfffffe000c4a3550",
    "0x5a9b",
    "__ZN8OSObject19_RESERVEDOSObject10Ev"
   ],
   [
-   "0xfffffe000c494784",
+   "0xfffffe000c4a3534",
    "0xfb88",
    "__ZN8OSObject19_RESERVEDOSObject11Ev"
   ],
   [
-   "0xfffffe000c494768",
+   "0xfffffe000c4a3518",
    "0x9439",
    "__ZN8OSObject19_RESERVEDOSObject12Ev"
   ],
   [
-   "0xfffffe000c49474c",
+   "0xfffffe000c4a34fc",
    "0x69d2",
    "__ZN8OSObject19_RESERVEDOSObject13Ev"
   ],
   [
-   "0xfffffe000c494730",
+   "0xfffffe000c4a34e0",
    "0x3c13",
    "__ZN8OSObject19_RESERVEDOSObject14Ev"
   ],
   [
-   "0xfffffe000c494714",
+   "0xfffffe000c4a34c4",
    "0x7d04",
    "__ZN8OSObject19_RESERVEDOSObject15Ev"
   ],
   [
-   "0xfffffe000c3160b4",
+   "0xfffffe000c325828",
    "0x5c68",
    "__ZNK15IORegistryEntry12copyPropertyEPKcPK15IORegistryPlanej"
   ],
   [
-   "0xfffffe000c315ecc",
+   "0xfffffe000c325640",
    "0x6a10",
    "__ZNK15IORegistryEntry12copyPropertyEPK8OSStringPK15IORegistryPlanej"
   ],
   [
-   "0xfffffe000c315ce4",
+   "0xfffffe000c325458",
    "0x7a2a",
    "__ZNK15IORegistryEntry12copyPropertyEPK8OSSymbolPK15IORegistryPlanej"
   ],
   [
-   "0xfffffe000c315c20",
+   "0xfffffe000c325394",
    "0xaf75",
    "__ZNK15IORegistryEntry15copyParentEntryEPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c315b5c",
+   "0xfffffe000c3252d0",
    "0x137e",
    "__ZNK15IORegistryEntry14copyChildEntryEPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c315a8c",
-   "0x655",
+   "0xfffffe000c325200",
+   "0x0655",
    "__ZN15IORegistryEntry17runPropertyActionEPFiP8OSObjectPvS2_S2_S2_ES1_S2_S2_S2_S2_"
   ],
   [
-   "0xfffffe000c4960b4",
+   "0xfffffe000c4a4e64",
    "0xb634",
    "__ZN15IORegistryEntry25_RESERVEDIORegistryEntry0Ev"
   ],
   [
-   "0xfffffe000c496098",
+   "0xfffffe000c4a4e48",
    "0xd8c1",
    "__ZN15IORegistryEntry25_RESERVEDIORegistryEntry1Ev"
   ],
   [
-   "0xfffffe000c49607c",
+   "0xfffffe000c4a4e2c",
    "0xf903",
    "__ZN15IORegistryEntry25_RESERVEDIORegistryEntry2Ev"
   ],
   [
-   "0xfffffe000c496060",
+   "0xfffffe000c4a4e10",
    "0x7094",
    "__ZN15IORegistryEntry25_RESERVEDIORegistryEntry3Ev"
   ],
   [
-   "0xfffffe000c496044",
+   "0xfffffe000c4a4df4",
    "0x29d3",
    "__ZN15IORegistryEntry25_RESERVEDIORegistryEntry4Ev"
   ],
   [
-   "0xfffffe000c496028",
+   "0xfffffe000c4a4dd8",
    "0x8344",
    "__ZN15IORegistryEntry25_RESERVEDIORegistryEntry5Ev"
   ],
   [
-   "0xfffffe000c49600c",
+   "0xfffffe000c4a4dbc",
    "0x4e01",
    "__ZN15IORegistryEntry25_RESERVEDIORegistryEntry6Ev"
   ],
   [
-   "0xfffffe000c495ff0",
-   "0x103",
+   "0xfffffe000c4a4da0",
+   "0x0103",
    "__ZN15IORegistryEntry25_RESERVEDIORegistryEntry7Ev"
   ],
   [
-   "0xfffffe000c495fd4",
+   "0xfffffe000c4a4d84",
    "0x2aaf",
    "__ZN15IORegistryEntry25_RESERVEDIORegistryEntry8Ev"
   ],
   [
-   "0xfffffe000c495fb8",
+   "0xfffffe000c4a4d68",
    "0xaa49",
    "__ZN15IORegistryEntry25_RESERVEDIORegistryEntry9Ev"
   ],
   [
-   "0xfffffe000c495f9c",
+   "0xfffffe000c4a4d4c",
    "0x93ad",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry10Ev"
   ],
   [
-   "0xfffffe000c495f80",
+   "0xfffffe000c4a4d30",
    "0x1fd6",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry11Ev"
   ],
   [
-   "0xfffffe000c495f64",
+   "0xfffffe000c4a4d14",
    "0xeab2",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry12Ev"
   ],
   [
-   "0xfffffe000c495f48",
+   "0xfffffe000c4a4cf8",
    "0x1e42",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry13Ev"
   ],
   [
-   "0xfffffe000c495f2c",
+   "0xfffffe000c4a4cdc",
    "0xd6df",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry14Ev"
   ],
   [
-   "0xfffffe000c495f10",
+   "0xfffffe000c4a4cc0",
    "0x8d1b",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry15Ev"
   ],
   [
-   "0xfffffe000c495ef4",
+   "0xfffffe000c4a4ca4",
    "0xfaa7",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry16Ev"
   ],
   [
-   "0xfffffe000c495ed8",
+   "0xfffffe000c4a4c88",
    "0x9bb1",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry17Ev"
   ],
   [
-   "0xfffffe000c495ebc",
+   "0xfffffe000c4a4c6c",
    "0x6307",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry18Ev"
   ],
   [
-   "0xfffffe000c495ea0",
+   "0xfffffe000c4a4c50",
    "0xf467",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry19Ev"
   ],
   [
-   "0xfffffe000c495e84",
+   "0xfffffe000c4a4c34",
    "0x4f9e",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry20Ev"
   ],
   [
-   "0xfffffe000c495e68",
+   "0xfffffe000c4a4c18",
    "0xca63",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry21Ev"
   ],
   [
-   "0xfffffe000c495e4c",
+   "0xfffffe000c4a4bfc",
    "0xb616",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry22Ev"
   ],
   [
-   "0xfffffe000c495e30",
+   "0xfffffe000c4a4be0",
    "0xfc65",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry23Ev"
   ],
   [
-   "0xfffffe000c495e14",
+   "0xfffffe000c4a4bc4",
    "0xcd21",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry24Ev"
   ],
   [
-   "0xfffffe000c495df8",
+   "0xfffffe000c4a4ba8",
    "0xaeb2",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry25Ev"
   ],
   [
-   "0xfffffe000c495ddc",
+   "0xfffffe000c4a4b8c",
    "0xb713",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry26Ev"
   ],
   [
-   "0xfffffe000c495dc0",
+   "0xfffffe000c4a4b70",
    "0xa726",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry27Ev"
   ],
   [
-   "0xfffffe000c495da4",
+   "0xfffffe000c4a4b54",
    "0x1e4b",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry28Ev"
   ],
   [
-   "0xfffffe000c495d88",
+   "0xfffffe000c4a4b38",
    "0x8cad",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry29Ev"
   ],
   [
-   "0xfffffe000c495d6c",
+   "0xfffffe000c4a4b1c",
    "0x6e18",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry30Ev"
   ],
   [
-   "0xfffffe000c495d50",
+   "0xfffffe000c4a4b00",
    "0x7974",
    "__ZN15IORegistryEntry26_RESERVEDIORegistryEntry31Ev"
   ],
   [
-   "0xfffffe000b454ad4",
+   "0xfffffe000b460214",
    "0x43aa",
    "__ZN12AppleUSBXHCI4initEP12OSDictionary"
   ],
   [
-   "0xfffffe000c315654",
+   "0xfffffe000c324dc8",
    "0x12e9",
    "__ZN15IORegistryEntry16setPropertyTableEP12OSDictionary"
   ],
   [
-   "0xfffffe000c3154d4",
+   "0xfffffe000c324c48",
    "0x4578",
    "__ZN15IORegistryEntry11setPropertyEPK8OSSymbolP8OSObject"
   ],
   [
-   "0xfffffe000c315444",
+   "0xfffffe000c324bb8",
    "0x4275",
    "__ZN15IORegistryEntry11setPropertyEPK8OSStringP8OSObject"
   ],
   [
-   "0xfffffe000c3153b4",
+   "0xfffffe000c324b28",
    "0xff53",
    "__ZN15IORegistryEntry11setPropertyEPKcP8OSObject"
   ],
   [
-   "0xfffffe000c3152f4",
+   "0xfffffe000c324a68",
    "0x1814",
    "__ZN15IORegistryEntry11setPropertyEPKcS1_"
   ],
   [
-   "0xfffffe000c31522c",
+   "0xfffffe000c3249a0",
    "0x122e",
    "__ZN15IORegistryEntry11setPropertyEPKcb"
   ],
   [
-   "0xfffffe000c315100",
+   "0xfffffe000c324874",
    "0x13f6",
    "__ZN15IORegistryEntry11setPropertyEPKcyj"
   ],
   [
-   "0xfffffe000c314fd4",
+   "0xfffffe000c324748",
    "0x1d35",
    "__ZN15IORegistryEntry11setPropertyEPKcPvj"
   ],
   [
-   "0xfffffe000c314f24",
+   "0xfffffe000c324698",
    "0xacb1",
    "__ZN15IORegistryEntry14removePropertyEPK8OSSymbol"
   ],
   [
-   "0xfffffe000c314ea0",
+   "0xfffffe000c324614",
    "0x7eb0",
    "__ZN15IORegistryEntry14removePropertyEPK8OSString"
   ],
   [
-   "0xfffffe000c314e1c",
+   "0xfffffe000c324590",
    "0x1262",
    "__ZN15IORegistryEntry14removePropertyEPKc"
   ],
   [
-   "0xfffffe000c314d68",
+   "0xfffffe000c3244dc",
    "0x82eb",
    "__ZNK15IORegistryEntry11getPropertyEPK8OSSymbol"
   ],
   [
-   "0xfffffe000c314ce8",
+   "0xfffffe000c32445c",
    "0x164e",
    "__ZNK15IORegistryEntry11getPropertyEPK8OSString"
   ],
   [
-   "0xfffffe000c314c68",
+   "0xfffffe000c3243dc",
    "0x37a5",
    "__ZNK15IORegistryEntry11getPropertyEPKc"
   ],
   [
-   "0xfffffe000c314a80",
+   "0xfffffe000c3241f4",
    "0xb659",
    "__ZNK15IORegistryEntry11getPropertyEPK8OSSymbolPK15IORegistryPlanej"
   ],
   [
-   "0xfffffe000c314898",
+   "0xfffffe000c32400c",
    "0x6c51",
    "__ZNK15IORegistryEntry11getPropertyEPK8OSStringPK15IORegistryPlanej"
   ],
   [
-   "0xfffffe000c3146b0",
+   "0xfffffe000c323e24",
    "0xa20f",
    "__ZNK15IORegistryEntry11getPropertyEPKcPK15IORegistryPlanej"
   ],
   [
-   "0xfffffe000c3145d4",
+   "0xfffffe000c323d48",
    "0xb3b6",
    "__ZNK15IORegistryEntry12copyPropertyEPK8OSSymbol"
   ],
   [
-   "0xfffffe000c3144f8",
+   "0xfffffe000c323c6c",
    "0x6bcb",
    "__ZNK15IORegistryEntry12copyPropertyEPK8OSString"
   ],
   [
-   "0xfffffe000c31441c",
+   "0xfffffe000c323b90",
    "0x5a20",
    "__ZNK15IORegistryEntry12copyPropertyEPKc"
   ],
   [
-   "0xfffffe000c3142d8",
+   "0xfffffe000c323a4c",
    "0x5062",
    "__ZNK15IORegistryEntry24dictionaryWithPropertiesEv"
   ],
   [
-   "0xfffffe000c32cae8",
-   "0xd7",
+   "0xfffffe000c33c25c",
+   "0x00d7",
    "__ZNK9IOService19serializePropertiesEP11OSSerialize"
   ],
   [
-   "0xfffffe000b24cf38",
+   "0xfffffe000b257a84",
    "0x7c85",
    "__ZN22AppleUSBHostController13setPropertiesEP8OSObject"
   ],
   [
-   "0xfffffe000c313f88",
+   "0xfffffe000c3236fc",
    "0x8a26",
    "__ZNK15IORegistryEntry17getParentIteratorEPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c313dc8",
+   "0xfffffe000c32353c",
    "0x3539",
    "__ZNK15IORegistryEntry14applyToParentsEPFvPS_PvES1_PK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c313d60",
+   "0xfffffe000c3234d4",
    "0x688b",
    "__ZNK15IORegistryEntry14getParentEntryEPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c313b28",
+   "0xfffffe000c32329c",
    "0x1e60",
    "__ZNK15IORegistryEntry16getChildIteratorEPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c313968",
+   "0xfffffe000c3230dc",
    "0x1955",
    "__ZNK15IORegistryEntry15applyToChildrenEPFvPS_PvES1_PK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c313900",
-   "0x689",
+   "0xfffffe000c323074",
+   "0x0689",
    "__ZNK15IORegistryEntry13getChildEntryEPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c313720",
+   "0xfffffe000c322e94",
    "0xc256",
    "__ZNK15IORegistryEntry7isChildEPS_PK15IORegistryPlaneb"
   ],
   [
-   "0xfffffe000c313540",
+   "0xfffffe000c322cb4",
    "0xa383",
    "__ZNK15IORegistryEntry8isParentEPS_PK15IORegistryPlaneb"
   ],
   [
-   "0xfffffe000c313320",
+   "0xfffffe000c322a94",
    "0xf021",
    "__ZNK15IORegistryEntry7inPlaneEPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c313160",
+   "0xfffffe000c3228d4",
    "0x1f0a",
    "__ZNK15IORegistryEntry8getDepthEPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c312d58",
+   "0xfffffe000c3224cc",
    "0xb4bb",
    "__ZN15IORegistryEntry14attachToParentEPS_PK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c312b9c",
+   "0xfffffe000c322310",
    "0x8ffc",
    "__ZN15IORegistryEntry16detachFromParentEPS_PK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c312a04",
+   "0xfffffe000c322178",
    "0xb5b9",
    "__ZN15IORegistryEntry13attachToChildEPS_PK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c312848",
+   "0xfffffe000c321fbc",
    "0x8764",
    "__ZN15IORegistryEntry15detachFromChildEPS_PK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c312728",
+   "0xfffffe000c321e9c",
    "0x5d96",
    "__ZN15IORegistryEntry11detachAboveEPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c311b64",
+   "0xfffffe000c3212d8",
    "0x80d9",
    "__ZN15IORegistryEntry9detachAllEPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c311a38",
-   "0xc9c",
+   "0xfffffe000c3211ac",
+   "0x0c9c",
    "__ZNK15IORegistryEntry7getNameEPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c311910",
+   "0xfffffe000c321084",
    "0x5d0a",
    "__ZNK15IORegistryEntry8copyNameEPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c311704",
+   "0xfffffe000c320e78",
    "0xcbcc",
    "__ZNK15IORegistryEntry12compareNamesEP8OSObjectPP8OSString"
   ],
   [
-   "0xfffffe000c311624",
+   "0xfffffe000c320d98",
    "0x617d",
    "__ZNK15IORegistryEntry11compareNameEP8OSStringPS1_"
   ],
   [
-   "0xfffffe000c311518",
+   "0xfffffe000c320c8c",
    "0x848a",
    "__ZN15IORegistryEntry7setNameEPK8OSSymbolPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c311470",
+   "0xfffffe000c320be4",
    "0x2312",
    "__ZN15IORegistryEntry7setNameEPKcPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c3113dc",
+   "0xfffffe000c320b50",
    "0x3540",
    "__ZNK15IORegistryEntry11getLocationEPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c311308",
+   "0xfffffe000c320a7c",
    "0xc257",
    "__ZNK15IORegistryEntry12copyLocationEPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c311260",
+   "0xfffffe000c3209d4",
    "0x3025",
    "__ZN15IORegistryEntry11setLocationEPK8OSSymbolPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c3111b8",
+   "0xfffffe000c32092c",
    "0x9fc2",
    "__ZN15IORegistryEntry11setLocationEPKcPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c310828",
+   "0xfffffe000c31ff9c",
    "0x5038",
    "__ZNK15IORegistryEntry7getPathEPcPiPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c3106e8",
+   "0xfffffe000c31fe5c",
    "0xc666",
    "__ZNK15IORegistryEntry16getPathComponentEPcPiPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c30ff24",
+   "0xfffffe000c31f698",
    "0x6cc3",
    "__ZN15IORegistryEntry13childFromPathEPKcPK15IORegistryPlanePcPi"
   ],
   [
-   "0xfffffe000c32ca80",
+   "0xfffffe000c33c1f4",
    "0x550c",
    "__ZN9IOService4initEP15IORegistryEntryPK15IORegistryPlane"
   ],
   [
-   "0xfffffe000c32c9dc",
+   "0xfffffe000c33c150",
    "0xa19a",
    "__ZN9IOService16requestTerminateEPS_j"
   ],
   [
-   "0xfffffe000c32c94c",
+   "0xfffffe000c33c0c0",
    "0xa51b",
    "__ZN9IOService13willTerminateEPS_j"
   ],
   [
-   "0xfffffe000b24c1a8",
+   "0xfffffe000b256cf4",
    "0x4577",
    "__ZN22AppleUSBHostController12didTerminateEP9IOServicejPb"
   ],
   [
-   "0xfffffe000c357184",
+   "0xfffffe000c3668f8",
    "0x573c",
    "__ZN9IOService15nextIdleTimeoutEyyj"
   ],
   [
-   "0xfffffe000b250528",
+   "0xfffffe000b25b074",
    "0x1a4e",
    "__ZN22AppleUSBHostController18systemWillShutdownEj"
   ],
   [
-   "0xfffffe000c32c658",
+   "0xfffffe000c33bdcc",
    "0x6c3d",
    "__ZN9IOService22copyClientWithCategoryEPK8OSSymbol"
   ],
   [
-   "0xfffffe000c32c384",
+   "0xfffffe000c33baf8",
    "0xb049",
    "__ZN9IOService15configureReportEP19IOReportChannelListjPvS2_"
   ],
   [
-   "0xfffffe000c32c0ac",
+   "0xfffffe000c33b820",
    "0xc4b2",
    "__ZN9IOService12updateReportEP19IOReportChannelListjPvS2_"
   ],
   [
-   "0xfffffe000c4965f4",
+   "0xfffffe000c4a53a4",
    "0xa40c",
    "__ZN9IOService19_RESERVEDIOService0Ev"
   ],
   [
-   "0xfffffe000c4965d8",
+   "0xfffffe000c4a5388",
    "0x2275",
    "__ZN9IOService19_RESERVEDIOService1Ev"
   ],
   [
-   "0xfffffe000c4965bc",
+   "0xfffffe000c4a536c",
    "0xb5ae",
    "__ZN9IOService19_RESERVEDIOService2Ev"
   ],
   [
-   "0xfffffe000c4965a0",
+   "0xfffffe000c4a5350",
    "0xa7de",
    "__ZN9IOService19_RESERVEDIOService3Ev"
   ],
   [
-   "0xfffffe000c496584",
+   "0xfffffe000c4a5334",
    "0xae96",
    "__ZN9IOService19_RESERVEDIOService4Ev"
   ],
   [
-   "0xfffffe000c496568",
+   "0xfffffe000c4a5318",
    "0xc369",
    "__ZN9IOService19_RESERVEDIOService5Ev"
   ],
   [
-   "0xfffffe000c49654c",
+   "0xfffffe000c4a52fc",
    "0x4963",
    "__ZN9IOService19_RESERVEDIOService6Ev"
   ],
   [
-   "0xfffffe000c496530",
-   "0xa6c",
+   "0xfffffe000c4a52e0",
+   "0x0a6c",
    "__ZN9IOService19_RESERVEDIOService7Ev"
   ],
   [
-   "0xfffffe000c496514",
+   "0xfffffe000c4a52c4",
    "0xe6f4",
    "__ZN9IOService19_RESERVEDIOService8Ev"
   ],
   [
-   "0xfffffe000c4964f8",
+   "0xfffffe000c4a52a8",
    "0x728e",
    "__ZN9IOService19_RESERVEDIOService9Ev"
   ],
   [
-   "0xfffffe000c4964dc",
+   "0xfffffe000c4a528c",
    "0x694f",
    "__ZN9IOService20_RESERVEDIOService10Ev"
   ],
   [
-   "0xfffffe000c4964c0",
+   "0xfffffe000c4a5270",
    "0x70de",
    "__ZN9IOService20_RESERVEDIOService11Ev"
   ],
   [
-   "0xfffffe000c4964a4",
+   "0xfffffe000c4a5254",
    "0x14c3",
    "__ZN9IOService20_RESERVEDIOService12Ev"
   ],
   [
-   "0xfffffe000c496488",
+   "0xfffffe000c4a5238",
    "0x5672",
    "__ZN9IOService20_RESERVEDIOService13Ev"
   ],
   [
-   "0xfffffe000c49646c",
+   "0xfffffe000c4a521c",
    "0xb7e1",
    "__ZN9IOService20_RESERVEDIOService14Ev"
   ],
   [
-   "0xfffffe000c496450",
+   "0xfffffe000c4a5200",
    "0x227d",
    "__ZN9IOService20_RESERVEDIOService15Ev"
   ],
   [
-   "0xfffffe000c496434",
+   "0xfffffe000c4a51e4",
    "0xabfe",
    "__ZN9IOService20_RESERVEDIOService16Ev"
   ],
   [
-   "0xfffffe000c496418",
+   "0xfffffe000c4a51c8",
    "0x6cea",
    "__ZN9IOService20_RESERVEDIOService17Ev"
   ],
   [
-   "0xfffffe000c4963fc",
+   "0xfffffe000c4a51ac",
    "0xd052",
    "__ZN9IOService20_RESERVEDIOService18Ev"
   ],
   [
-   "0xfffffe000c4963e0",
+   "0xfffffe000c4a5190",
    "0x7594",
    "__ZN9IOService20_RESERVEDIOService19Ev"
   ],
   [
-   "0xfffffe000c4963c4",
+   "0xfffffe000c4a5174",
    "0xc960",
    "__ZN9IOService20_RESERVEDIOService20Ev"
   ],
   [
-   "0xfffffe000c4963a8",
+   "0xfffffe000c4a5158",
    "0xbb00",
    "__ZN9IOService20_RESERVEDIOService21Ev"
   ],
   [
-   "0xfffffe000c49638c",
+   "0xfffffe000c4a513c",
    "0x84cf",
    "__ZN9IOService20_RESERVEDIOService22Ev"
   ],
   [
-   "0xfffffe000c496370",
+   "0xfffffe000c4a5120",
    "0xf137",
    "__ZN9IOService20_RESERVEDIOService23Ev"
   ],
   [
-   "0xfffffe000c496354",
+   "0xfffffe000c4a5104",
    "0x7c4e",
    "__ZN9IOService20_RESERVEDIOService24Ev"
   ],
   [
-   "0xfffffe000c496338",
+   "0xfffffe000c4a50e8",
    "0xb8b1",
    "__ZN9IOService20_RESERVEDIOService25Ev"
   ],
   [
-   "0xfffffe000c49631c",
+   "0xfffffe000c4a50cc",
    "0xdfba",
    "__ZN9IOService20_RESERVEDIOService26Ev"
   ],
   [
-   "0xfffffe000c496300",
+   "0xfffffe000c4a50b0",
    "0x56a1",
    "__ZN9IOService20_RESERVEDIOService27Ev"
   ],
   [
-   "0xfffffe000c4962e4",
+   "0xfffffe000c4a5094",
    "0xa315",
    "__ZN9IOService20_RESERVEDIOService28Ev"
   ],
   [
-   "0xfffffe000c4962c8",
+   "0xfffffe000c4a5078",
    "0x851d",
    "__ZN9IOService20_RESERVEDIOService29Ev"
   ],
   [
-   "0xfffffe000c4962ac",
+   "0xfffffe000c4a505c",
    "0xa2f8",
    "__ZN9IOService20_RESERVEDIOService30Ev"
   ],
   [
-   "0xfffffe000c496290",
+   "0xfffffe000c4a5040",
    "0xce49",
    "__ZN9IOService20_RESERVEDIOService31Ev"
   ],
   [
-   "0xfffffe000c496274",
+   "0xfffffe000c4a5024",
    "0x11d5",
    "__ZN9IOService20_RESERVEDIOService32Ev"
   ],
   [
-   "0xfffffe000c496258",
+   "0xfffffe000c4a5008",
    "0xe617",
    "__ZN9IOService20_RESERVEDIOService33Ev"
   ],
   [
-   "0xfffffe000c49623c",
+   "0xfffffe000c4a4fec",
    "0x9643",
    "__ZN9IOService20_RESERVEDIOService34Ev"
   ],
   [
-   "0xfffffe000c496220",
+   "0xfffffe000c4a4fd0",
    "0x63ae",
    "__ZN9IOService20_RESERVEDIOService35Ev"
   ],
   [
-   "0xfffffe000c496204",
+   "0xfffffe000c4a4fb4",
    "0x1096",
    "__ZN9IOService20_RESERVEDIOService36Ev"
   ],
   [
-   "0xfffffe000c4961e8",
+   "0xfffffe000c4a4f98",
    "0x8cf3",
    "__ZN9IOService20_RESERVEDIOService37Ev"
   ],
   [
-   "0xfffffe000c4961cc",
+   "0xfffffe000c4a4f7c",
    "0x13a6",
    "__ZN9IOService20_RESERVEDIOService38Ev"
   ],
   [
-   "0xfffffe000c4961b0",
+   "0xfffffe000c4a4f60",
    "0x5fa0",
    "__ZN9IOService20_RESERVEDIOService39Ev"
   ],
   [
-   "0xfffffe000c496194",
+   "0xfffffe000c4a4f44",
    "0x42b6",
    "__ZN9IOService20_RESERVEDIOService40Ev"
   ],
   [
-   "0xfffffe000c496178",
+   "0xfffffe000c4a4f28",
    "0x15d7",
    "__ZN9IOService20_RESERVEDIOService41Ev"
   ],
   [
-   "0xfffffe000c49615c",
+   "0xfffffe000c4a4f0c",
    "0x721d",
    "__ZN9IOService20_RESERVEDIOService42Ev"
   ],
   [
-   "0xfffffe000c496140",
+   "0xfffffe000c4a4ef0",
    "0x51f7",
    "__ZN9IOService20_RESERVEDIOService43Ev"
   ],
   [
-   "0xfffffe000c496124",
-   "0xbd5",
+   "0xfffffe000c4a4ed4",
+   "0x0bd5",
    "__ZN9IOService20_RESERVEDIOService44Ev"
   ],
   [
-   "0xfffffe000c496108",
+   "0xfffffe000c4a4eb8",
    "0x18ec",
    "__ZN9IOService20_RESERVEDIOService45Ev"
   ],
   [
-   "0xfffffe000c4960ec",
+   "0xfffffe000c4a4e9c",
    "0x8603",
    "__ZN9IOService20_RESERVEDIOService46Ev"
   ],
   [
-   "0xfffffe000c4960d0",
+   "0xfffffe000c4a4e80",
    "0xcf30",
    "__ZN9IOService20_RESERVEDIOService47Ev"
   ],
   [
-   "0xfffffe000c32c0a0",
+   "0xfffffe000c33b814",
    "0xc90d",
    "__ZNK9IOService8getStateEv"
   ],
   [
-   "0xfffffe000b24ac5c",
+   "0xfffffe000b2557a8",
    "0x7d59",
    "__ZN22AppleUSBHostController15registerServiceEj"
   ],
   [
-   "0xfffffe000c32562c",
+   "0xfffffe000c334da0",
    "0x4897",
    "__ZN9IOService5probeEPS_Pi"
   ],
   [
-   "0xfffffe000b454b24",
+   "0xfffffe000b460264",
    "0x3c68",
    "__ZN12AppleUSBXHCI5startEP9IOService"
   ],
   [
-   "0xfffffe000b249d20",
+   "0xfffffe000b25486c",
    "0xb085",
    "__ZN22AppleUSBHostController4stopEP9IOService"
   ],
   [
-   "0xfffffe000b24c6cc",
+   "0xfffffe000b257218",
    "0x4529",
    "__ZN22AppleUSBHostController4openEP9IOServicejPv"
   ],
   [
-   "0xfffffe000b24cc1c",
+   "0xfffffe000b257768",
    "0x639f",
    "__ZN22AppleUSBHostController5closeEP9IOServicej"
   ],
   [
-   "0xfffffe000c3250b8",
+   "0xfffffe000c33482c",
    "0xccfb",
    "__ZNK9IOService6isOpenEPKS_"
   ],
   [
-   "0xfffffe000b24ca58",
+   "0xfffffe000b2575a4",
    "0x55eb",
    "__ZN22AppleUSBHostController10handleOpenEP9IOServicejPv"
   ],
   [
-   "0xfffffe000b24ce64",
+   "0xfffffe000b2579b0",
    "0xe933",
    "__ZN22AppleUSBHostController11handleCloseEP9IOServicej"
   ],
   [
-   "0xfffffe000b24cb50",
+   "0xfffffe000b25769c",
    "0xaec3",
    "__ZNK22AppleUSBHostController12handleIsOpenEPK9IOService"
   ],
   [
-   "0xfffffe000b249ca0",
+   "0xfffffe000b2547ec",
    "0x5ec5",
    "__ZN22AppleUSBHostController9terminateEj"
   ],
   [
-   "0xfffffe000c3239ac",
+   "0xfffffe000c333120",
    "0x5219",
    "__ZN9IOService8finalizeEj"
   ],
   [
-   "0xfffffe000c323474",
+   "0xfffffe000c332be8",
    "0xc6b2",
    "__ZN9IOService18lockForArbitrationEb"
   ],
   [
-   "0xfffffe000c323228",
+   "0xfffffe000c33299c",
    "0x8a43",
    "__ZN9IOService20unlockForArbitrationEv"
   ],
   [
-   "0xfffffe000c323180",
+   "0xfffffe000c3328f4",
    "0x4a20",
    "__ZN9IOService15terminateClientEPS_j"
   ],
   [
-   "0xfffffe000c323170",
+   "0xfffffe000c3328e4",
    "0xd9f2",
    "__ZN9IOService12getBusyStateEv"
   ],
   [
-   "0xfffffe000c3230ec",
+   "0xfffffe000c332860",
    "0x981a",
    "__ZN9IOService10adjustBusyEi"
   ],
   [
-   "0xfffffe000b24dfa8",
+   "0xfffffe000b258af4",
    "0xa27f",
    "__ZN22AppleUSBHostController18matchPropertyTableEP12OSDictionaryPi"
   ],
   [
-   "0xfffffe000c3230ac",
+   "0xfffffe000c332820",
    "0xc4f9",
    "__ZN9IOService18matchPropertyTableEP12OSDictionary"
   ],
   [
-   "0xfffffe000c323024",
+   "0xfffffe000c332798",
    "0x6b87",
    "__ZN9IOService13matchLocationEPS_"
   ],
   [
-   "0xfffffe000c322d8c",
+   "0xfffffe000c332500",
    "0x60a1",
    "__ZN9IOService17addNeededResourceEPKc"
   ],
   [
-   "0xfffffe000c322ca0",
+   "0xfffffe000c332414",
    "0x7e78",
    "__ZN9IOService15comparePropertyEP12OSDictionaryPKc"
   ],
   [
-   "0xfffffe000c322bb4",
+   "0xfffffe000c332328",
    "0x36aa",
    "__ZN9IOService15comparePropertyEP12OSDictionaryPK8OSString"
   ],
   [
-   "0xfffffe000c322a24",
+   "0xfffffe000c332198",
    "0x86ef",
    "__ZN9IOService17comparePropertiesEP12OSDictionaryP12OSCollection"
   ],
   [
-   "0xfffffe000b248804",
+   "0xfffffe000b253350",
    "0x9be9",
    "__ZN22AppleUSBHostController6attachEP9IOService"
   ],
   [
-   "0xfffffe000c31c2e4",
+   "0xfffffe000c32ba58",
    "0x7318",
    "__ZN9IOService6detachEPS_"
   ],
   [
-   "0xfffffe000c31c260",
+   "0xfffffe000c32b9d4",
    "0x93b7",
    "__ZNK9IOService11getProviderEv"
   ],
   [
-   "0xfffffe000b24ac50",
+   "0xfffffe000b25579c",
    "0x638e",
    "__ZNK22AppleUSBHostController11getWorkLoopEv"
   ],
   [
-   "0xfffffe000c31c1b0",
+   "0xfffffe000c32b924",
    "0x61a6",
    "__ZNK9IOService19getProviderIteratorEv"
   ],
   [
-   "0xfffffe000c31c058",
+   "0xfffffe000c32b7cc",
    "0x9175",
    "__ZNK9IOService23getOpenProviderIteratorEv"
   ],
   [
-   "0xfffffe000c31c01c",
+   "0xfffffe000c32b790",
    "0x136b",
    "__ZNK9IOService9getClientEv"
   ],
   [
-   "0xfffffe000c31bfe0",
+   "0xfffffe000c32b754",
    "0xdb58",
    "__ZNK9IOService17getClientIteratorEv"
   ],
   [
-   "0xfffffe000c31bb1c",
+   "0xfffffe000c32b290",
    "0x4a31",
    "__ZNK9IOService21getOpenClientIteratorEv"
   ],
   [
-   "0xfffffe000c31b4e0",
-   "0x988",
+   "0xfffffe000c32ac54",
+   "0x0988",
    "__ZN9IOService20callPlatformFunctionEPK8OSSymbolbPvS3_S3_S3_"
   ],
   [
-   "0xfffffe000c31b410",
+   "0xfffffe000c32ab84",
    "0x5393",
    "__ZN9IOService20callPlatformFunctionEPKcbPvS2_S2_S2_"
   ],
   [
-   "0xfffffe000c31b404",
+   "0xfffffe000c32ab78",
    "0xabe0",
    "__ZN9IOService12getResourcesEv"
   ],
   [
-   "0xfffffe000c31b33c",
-   "0xad9",
+   "0xfffffe000c32aab0",
+   "0x0ad9",
    "__ZN9IOService20getDeviceMemoryCountEv"
   ],
   [
-   "0xfffffe000c31b260",
+   "0xfffffe000c32a9d4",
    "0x6c99",
    "__ZN9IOService24getDeviceMemoryWithIndexEj"
   ],
   [
-   "0xfffffe000c31b1d8",
+   "0xfffffe000c32a94c",
    "0xd52d",
    "__ZN9IOService24mapDeviceMemoryWithIndexEjj"
   ],
   [
-   "0xfffffe000c31b14c",
+   "0xfffffe000c32a8c0",
    "0xe213",
    "__ZN9IOService15getDeviceMemoryEv"
   ],
   [
-   "0xfffffe000c31b10c",
+   "0xfffffe000c32a880",
    "0x308f",
    "__ZN9IOService15setDeviceMemoryEP7OSArray"
   ],
   [
-   "0xfffffe000c31afe8",
+   "0xfffffe000c32a75c",
    "0xd78d",
    "__ZN9IOService17registerInterruptEiP8OSObjectPFvS1_PvPS_iES2_"
   ],
   [
-   "0xfffffe000c31aef8",
+   "0xfffffe000c32a66c",
    "0x3a1d",
    "__ZN9IOService19unregisterInterruptEi"
   ],
   [
-   "0xfffffe000c31adf0",
+   "0xfffffe000c32a564",
    "0xa390",
    "__ZN9IOService16getInterruptTypeEiPi"
   ],
   [
-   "0xfffffe000c31ad30",
+   "0xfffffe000c32a4a4",
    "0x240b",
    "__ZN9IOService15enableInterruptEi"
   ],
   [
-   "0xfffffe000c31ac70",
+   "0xfffffe000c32a3e4",
    "0x1b89",
    "__ZN9IOService16disableInterruptEi"
   ],
   [
-   "0xfffffe000c31a88c",
+   "0xfffffe000c32a000",
    "0x8d3c",
    "__ZN9IOService14causeInterruptEi"
   ],
   [
-   "0xfffffe000c31a87c",
+   "0xfffffe000c329ff0",
    "0x2652",
    "__ZN9IOService12requestProbeEj"
   ],
   [
-   "0xfffffe000b24c170",
+   "0xfffffe000b256cbc",
    "0x7f14",
    "__ZN22AppleUSBHostController7messageEjP9IOServicePv"
   ],
   [
-   "0xfffffe000c31a4b0",
-   "0x759",
+   "0xfffffe000c329c24",
+   "0x0759",
    "__ZN9IOService13messageClientEjP8OSObjectPvm"
   ],
   [
-   "0xfffffe000c31a3d4",
+   "0xfffffe000c329b48",
    "0x63c4",
    "__ZN9IOService14messageClientsEjPvm"
   ],
   [
-   "0xfffffe000c319ac0",
+   "0xfffffe000c329234",
    "0x800f",
    "__ZN9IOService16registerInterestEPK8OSSymbolPFiPvS3_jPS_S3_mES3_S3_"
   ],
   [
-   "0xfffffe000c319a84",
+   "0xfffffe000c3291f8",
    "0x9cc2",
    "__ZN9IOService16applyToProvidersEPFvPS_PvES1_"
   ],
   [
-   "0xfffffe000c319a48",
-   "0x2ac",
+   "0xfffffe000c3291bc",
+   "0x02ac",
    "__ZN9IOService14applyToClientsEPFvPS_PvES1_"
   ],
   [
-   "0xfffffe000c319624",
+   "0xfffffe000c328d98",
    "0x785f",
    "__ZN9IOService17applyToInterestedEPK8OSSymbolPFvP8OSObjectPvES5_"
   ],
   [
-   "0xfffffe000c319614",
+   "0xfffffe000c328d88",
    "0xcc6b",
    "__ZN9IOService23acknowledgeNotificationEPvj"
   ],
   [
-   "0xfffffe000c319288",
+   "0xfffffe000c3289fc",
    "0x82cd",
    "__ZN9IOService13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient"
   ],
   [
-   "0xfffffe000c319278",
+   "0xfffffe000c3289ec",
    "0x808e",
    "__ZN9IOService13newUserClientEP4taskPvjPP12IOUserClient"
   ],
   [
-   "0xfffffe000c3191f8",
+   "0xfffffe000c32896c",
    "0x37ce",
    "__ZN9IOService16stringFromReturnEi"
   ],
   [
-   "0xfffffe000c319004",
+   "0xfffffe000c328778",
    "0xa4c7",
    "__ZN9IOService15errnoFromReturnEi"
   ],
   [
-   "0xfffffe000c33f864",
+   "0xfffffe000c34efd8",
    "0xe8de",
    "__ZN9IOService6PMinitEv"
   ],
   [
-   "0xfffffe000b24f508",
+   "0xfffffe000b25a054",
    "0xa343",
    "__ZN22AppleUSBHostController6PMstopEv"
   ],
   [
-   "0xfffffe000c353e50",
+   "0xfffffe000c3635c4",
    "0x4bc0",
    "__ZN9IOService10joinPMtreeEPS_"
   ],
   [
-   "0xfffffe000c355204",
+   "0xfffffe000c364978",
    "0xf8a6",
    "__ZN9IOService19registerPowerDriverEPS_P14IOPMPowerStatem"
   ],
   [
-   "0xfffffe000c355f84",
+   "0xfffffe000c3656f8",
    "0xac7f",
    "__ZN9IOService23requestPowerDomainStateEmP17IOPowerConnectionm"
   ],
   [
-   "0xfffffe000c356f34",
+   "0xfffffe000c3666a8",
    "0x7974",
    "__ZN9IOService14activityTickleEmm"
   ],
   [
-   "0xfffffe000c3571e8",
+   "0xfffffe000c36695c",
    "0xea1b",
    "__ZN9IOService17setAggressivenessEmm"
   ],
   [
-   "0xfffffe000c3571f4",
+   "0xfffffe000c366968",
    "0x4b35",
    "__ZN9IOService17getAggressivenessEmPm"
   ],
   [
-   "0xfffffe000c3542d4",
+   "0xfffffe000c363a48",
    "0x9eb4",
    "__ZN9IOService13addPowerChildEPS_"
   ],
   [
-   "0xfffffe000c354fb4",
+   "0xfffffe000c364728",
    "0x595a",
    "__ZN9IOService16removePowerChildEP17IOPowerConnection"
   ],
   [
-   "0xfffffe000c356fa0",
+   "0xfffffe000c366714",
    "0x5b2b",
    "__ZN9IOService18setIdleTimerPeriodEm"
   ],
   [
-   "0xfffffe000b24ea9c",
+   "0xfffffe000b2595e8",
    "0x699e",
    "__ZN22AppleUSBHostController13setPowerStateEmP9IOService"
   ],
   [
-   "0xfffffe000b24ff58",
+   "0xfffffe000b25aaa4",
    "0x2b52",
    "__ZN22AppleUSBHostController27maxCapabilityForDomainStateEm"
   ],
   [
-   "0xfffffe000b250314",
+   "0xfffffe000b25ae60",
    "0xf40e",
    "__ZN22AppleUSBHostController31initialPowerStateForDomainStateEm"
   ],
   [
-   "0xfffffe000c35887c",
-   "0xddb",
+   "0xfffffe000c367ff0",
+   "0x0ddb",
    "__ZN9IOService24powerStateForDomainStateEm"
   ],
   [
-   "0xfffffe000b24f790",
-   "0xf88",
+   "0xfffffe000b25a2dc",
+   "0x0f88",
    "__ZN22AppleUSBHostController22powerStateWillChangeToEmmP9IOService"
   ],
   [
-   "0xfffffe000b24f838",
+   "0xfffffe000b25a384",
    "0x8700",
    "__ZN22AppleUSBHostController21powerStateDidChangeToEmmP9IOService"
   ],
   [
-   "0xfffffe000c357300",
+   "0xfffffe000c366a74",
    "0x36c3",
    "__ZN9IOService13askChangeDownEm"
   ],
   [
-   "0xfffffe000c357310",
-   "0x58e",
+   "0xfffffe000c366a84",
+   "0x058e",
    "__ZN9IOService14tellChangeDownEm"
   ],
   [
-   "0xfffffe000c357320",
+   "0xfffffe000c366a94",
    "0xf16e",
    "__ZN9IOService16tellNoChangeDownEm"
   ],
   [
-   "0xfffffe000c357a20",
+   "0xfffffe000c367194",
    "0x3a71",
    "__ZN9IOService12tellChangeUpEm"
   ],
   [
-   "0xfffffe000c357a30",
+   "0xfffffe000c3671a4",
    "0xda1e",
    "__ZN9IOService16allowPowerChangeEm"
   ],
   [
-   "0xfffffe000c357ac4",
+   "0xfffffe000c367238",
    "0x10b6",
    "__ZN9IOService17cancelPowerChangeEm"
   ],
   [
-   "0xfffffe000c358914",
+   "0xfffffe000c368088",
    "0x8654",
    "__ZN9IOService15powerChangeDoneEm"
   ],
   [
-   "0xfffffe000b250354",
+   "0xfffffe000b25aea0",
    "0x6065",
    "__ZN22AppleUSBHostController17getSystemWakeTimeEv"
   ],
   [
-   "0xfffffe000b24c990",
+   "0xfffffe000b2574dc",
    "0x8739",
    "__ZN22AppleUSBHostController9openGatedEP9IOServicejPv"
   ],
   [
-   "0xfffffe000b24cdac",
+   "0xfffffe000b2578f8",
    "0xbf88",
    "__ZN22AppleUSBHostController10closeGatedEP9IOServicej"
   ],
   [
-   "0xfffffe000b24d614",
+   "0xfffffe000b258160",
    "0x7aa3",
    "__ZN22AppleUSBHostController20controllerRegisteredEPvP9IOServiceP10IONotifier"
   ],
   [
-   "0xfffffe000b24d910",
+   "0xfffffe000b25845c",
    "0xf231",
    "__ZN22AppleUSBHostController30controllerRegisteredThreadCallEP11thread_call"
   ],
   [
-   "0xfffffe000b24c3e4",
+   "0xfffffe000b256f30",
    "0x8698",
    "__ZN22AppleUSBHostController22didTerminateThreadCallEPNS_32tControllerDidTerminateArgumentsE"
   ],
   [
-   "0xfffffe000b24c5a8",
+   "0xfffffe000b2570f4",
    "0x170b",
    "__ZN22AppleUSBHostController27didTerminateThreadCallGatedEP9IOServicej"
   ],
   [
-   "0xfffffe000b24a164",
+   "0xfffffe000b254cb0",
    "0x66d4",
    "__ZN22AppleUSBHostController14stopThreadCallEP11thread_call"
   ],
   [
-   "0xfffffe000b24a5c0",
+   "0xfffffe000b25510c",
    "0xe07d",
    "__ZN22AppleUSBHostController27stopThreadCallCompleteGatedEv"
   ],
   [
-   "0xfffffe000b458014",
+   "0xfffffe000b463754",
    "0x4f67",
    "__ZN12AppleUSBXHCI19stopThreadCallGatedEv"
   ],
   [
-   "0xfffffe000b250fcc",
+   "0xfffffe000b25bb18",
    "0xdc7c",
    "__ZN22AppleUSBHostController10forcePowerEmj"
   ],
   [
-   "0xfffffe000b25bd40",
+   "0xfffffe000b26688c",
    "0xef32",
    "__ZNK22AppleUSBHostController16getHardwareStateEv"
   ],
   [
-   "0xfffffe000b464e0c",
+   "0xfffffe000b47054c",
    "0xf753",
    "__ZN12AppleUSBXHCI18setPowerStateGatedEmP9IOService"
   ],
   [
-   "0xfffffe000b24fbb4",
+   "0xfffffe000b25a700",
    "0x4812",
    "__ZN22AppleUSBHostController26powerStateDidChangeToGatedEmmP9IOService"
   ],
   [
-   "0xfffffe000b464e9c",
+   "0xfffffe000b4705dc",
    "0xe947",
    "__ZN12AppleUSBXHCI20lowerOnePowerStateToEm"
   ],
   [
-   "0xfffffe000b465dfc",
+   "0xfffffe000b47153c",
    "0x772e",
    "__ZN12AppleUSBXHCI20raiseOnePowerStateToEm"
   ],
   [
-   "0xfffffe000b25114c",
+   "0xfffffe000b25bc98",
    "0x1ce8",
    "__ZN22AppleUSBHostController15forcePowerGatedEmj"
   ],
   [
-   "0xfffffe000b24f704",
+   "0xfffffe000b25a250",
    "0xf06d",
    "__ZN22AppleUSBHostController16pmStopThreadCallEP11thread_call"
   ],
   [
-   "0xfffffe000b251fa8",
-   "0xb1f",
+   "0xfffffe000b25caf4",
+   "0x0b1f",
    "__ZN22AppleUSBHostController13setPowerFloorEm"
   ],
   [
-   "0xfffffe000b252118",
+   "0xfffffe000b25cc64",
    "0x6414",
    "__ZN22AppleUSBHostController18setPowerFloorGatedEm"
   ],
   [
-   "0xfffffe000b252804",
+   "0xfffffe000b25d350",
    "0x4c77",
    "__ZNK22AppleUSBHostController17defaultPowerStateEv"
   ],
   [
-   "0xfffffe000b25284c",
+   "0xfffffe000b25d398",
    "0xb039",
    "__ZNK22AppleUSBHostController13maxPowerStateEv"
   ],
   [
-   "0xfffffe000b252858",
+   "0xfffffe000b25d3a4",
    "0x9966",
    "__ZNK22AppleUSBHostController17applyTunablesDataEP18IOMemoryDescriptorP6OSData"
   ],
   [
-   "0xfffffe000b24e408",
+   "0xfffffe000b258f54",
    "0x4138",
    "__ZN22AppleUSBHostController14tryAddressLockEv"
   ],
   [
-   "0xfffffe000b24e440",
+   "0xfffffe000b258f8c",
    "0x919e",
    "__ZN22AppleUSBHostController18releaseAddressLockEv"
   ],
   [
-   "0xfffffe000b458e88",
+   "0xfffffe000b4645c8",
    "0x8346",
    "__ZN12AppleUSBXHCI12createDeviceE31tInternalUSBHostConnectionSpeedjj"
   ],
   [
-   "0xfffffe000b45abac",
+   "0xfffffe000b4662ec",
    "0xc314",
    "__ZN12AppleUSBXHCI13destroyDeviceEP15IOUSBHostDevice"
   ],
   [
-   "0xfffffe000b24e5f4",
-   "0x327",
+   "0xfffffe000b259140",
+   "0x0327",
    "__ZN22AppleUSBHostController21createIOUSBHostDeviceE31tInternalUSBHostConnectionSpeedtj"
   ],
   [
-   "0xfffffe000b24e600",
+   "0xfffffe000b25914c",
    "0xb5b0",
    "__ZN22AppleUSBHostController11registerHubEP15IOUSBHostDevicePKN11StandardUSB13HubDescriptorE17tRegisterHubFlags"
   ],
   [
-   "0xfffffe000b24e798",
+   "0xfffffe000b2592e4",
    "0x1c4d",
    "__ZN22AppleUSBHostController11registerHubEP15IOUSBHostDevicePKN11StandardUSB23SuperSpeedHubDescriptorE"
   ],
   [
-   "0xfffffe000b24e930",
+   "0xfffffe000b25947c",
    "0xe65f",
    "__ZN22AppleUSBHostController13unregisterHubEP15IOUSBHostDevice"
   ],
   [
-   "0xfffffe000b45c19c",
+   "0xfffffe000b4678dc",
    "0x9a6a",
    "__ZN12AppleUSBXHCI16registerHubGatedEP15IOUSBHostDevicePKN11StandardUSB13HubDescriptorE17tRegisterHubFlags"
   ],
   [
-   "0xfffffe000b45c6bc",
+   "0xfffffe000b467dfc",
    "0xe570",
    "__ZN12AppleUSBXHCI26registerSuperSpeedHubGatedEP15IOUSBHostDevicePKN11StandardUSB23SuperSpeedHubDescriptorE"
   ],
   [
-   "0xfffffe000b24ea90",
+   "0xfffffe000b2595dc",
    "0xd645",
    "__ZN22AppleUSBHostController18unregisterHubGatedEP15IOUSBHostDevice"
   ],
   [
-   "0xfffffe000b25325c",
+   "0xfffffe000b25dda8",
    "0x8ee0",
    "__ZN22AppleUSBHostController10createPipeEPKN11StandardUSB18EndpointDescriptorEPKNS0_23ConfigurationDescriptorEP15IOUSBHostDeviceP18IOUSBHostInterface"
   ],
   [
-   "0xfffffe000b253c80",
+   "0xfffffe000b25e7cc",
    "0x4900",
    "__ZN22AppleUSBHostController2ioEP19AppleUSBHostRequest"
   ],
   [
-   "0xfffffe000b2541c8",
+   "0xfffffe000b25ed14",
    "0x9497",
    "__ZN22AppleUSBHostController9abortPipeEP13IOUSBHostPipeiP9IOService"
   ],
   [
-   "0xfffffe000b2546bc",
+   "0xfffffe000b25f208",
    "0x1759",
    "__ZN22AppleUSBHostController14clearPipeStallEP13IOUSBHostPipe"
   ],
   [
-   "0xfffffe000b254b64",
+   "0xfffffe000b25f6b0",
    "0xafbd",
    "__ZN22AppleUSBHostController12suspendPipesEP15IOUSBHostDevice"
   ],
   [
-   "0xfffffe000b254fd0",
+   "0xfffffe000b25fb1c",
    "0x3958",
    "__ZN22AppleUSBHostController11resumePipesEP15IOUSBHostDevice"
   ],
   [
-   "0xfffffe000b25543c",
+   "0xfffffe000b25ff88",
    "0xbb6e",
    "__ZN22AppleUSBHostController10adjustPipeEP13IOUSBHostPipeRNS0_22StandardUSBDescriptorsE"
   ],
   [
-   "0xfffffe000b2558e4",
+   "0xfffffe000b260430",
    "0x637e",
    "__ZN22AppleUSBHostController9closePipeEP13IOUSBHostPipe"
   ],
   [
-   "0xfffffe000b255d8c",
+   "0xfffffe000b2608d8",
    "0x2acd",
    "__ZN22AppleUSBHostController13enableStreamsEP13IOUSBHostPipe"
   ],
   [
-   "0xfffffe000b2561f8",
+   "0xfffffe000b260d44",
    "0x6283",
    "__ZN22AppleUSBHostController14disableStreamsEP13IOUSBHostPipe"
   ],
   [
-   "0xfffffe000b256664",
+   "0xfffffe000b2611b0",
    "0x50bc",
    "__ZN22AppleUSBHostController12createStreamEP15IOUSBHostDeviceP13IOUSBHostPipej"
   ],
   [
-   "0xfffffe000b256b38",
+   "0xfffffe000b261684",
    "0xbb0d",
    "__ZN22AppleUSBHostController11abortStreamEP15IOUSBHostStreami"
   ],
   [
-   "0xfffffe000b257054",
+   "0xfffffe000b261ba0",
    "0x353f",
    "__ZN22AppleUSBHostController11closeStreamEP15IOUSBHostStream"
   ],
   [
-   "0xfffffe000b257550",
+   "0xfffffe000b26209c",
    "0xb0dc",
    "__ZN22AppleUSBHostController18enablePacketFilterEPFvPS_P19AppleUSBHostRequestES4_"
   ],
   [
-   "0xfffffe000b2575bc",
+   "0xfffffe000b262108",
    "0xa6ba",
    "__ZN22AppleUSBHostController19disablePacketFilterEv"
   ],
   [
-   "0xfffffe000b257610",
+   "0xfffffe000b26215c",
    "0xf2cb",
    "__ZN22AppleUSBHostController12filterPacketEP19AppleUSBHostRequesti36tAppleUSBHostControllerFilterRequest"
   ],
   [
-   "0xfffffe000b45cb74",
+   "0xfffffe000b4682b4",
    "0x4c95",
    "__ZN12AppleUSBXHCI15createPipeGatedEPN22AppleUSBHostController14CreatePipeArgsERP13IOUSBHostPipe"
   ],
   [
-   "0xfffffe000b45ccc4",
+   "0xfffffe000b468404",
    "0x1071",
    "__ZN12AppleUSBXHCI7ioGatedEP19AppleUSBHostRequest"
   ],
   [
-   "0xfffffe000b45db34",
+   "0xfffffe000b469274",
    "0x3105",
    "__ZN12AppleUSBXHCI14abortPipeGatedEP13IOUSBHostPipeiP9IOService"
   ],
   [
-   "0xfffffe000b45de18",
+   "0xfffffe000b469558",
    "0x16e0",
    "__ZN12AppleUSBXHCI19clearPipeStallGatedEP13IOUSBHostPipe"
   ],
   [
-   "0xfffffe000b45dfec",
+   "0xfffffe000b46972c",
    "0x634a",
    "__ZN12AppleUSBXHCI17suspendPipesGatedEP15IOUSBHostDevice"
   ],
   [
-   "0xfffffe000b45e134",
+   "0xfffffe000b469874",
    "0x59ff",
    "__ZN12AppleUSBXHCI16resumePipesGatedEP15IOUSBHostDevice"
   ],
   [
-   "0xfffffe000b45e418",
+   "0xfffffe000b469b58",
    "0x11c1",
    "__ZN12AppleUSBXHCI15adjustPipeGatedEP13IOUSBHostPipeRNS0_22StandardUSBDescriptorsE"
   ],
   [
-   "0xfffffe000b45e5c0",
+   "0xfffffe000b469d00",
    "0x3239",
    "__ZN12AppleUSBXHCI14closePipeGatedEP13IOUSBHostPipe"
   ],
   [
-   "0xfffffe000b45e71c",
+   "0xfffffe000b469e5c",
    "0xd49b",
    "__ZN12AppleUSBXHCI18enableStreamsGatedEP13IOUSBHostPipe"
   ],
   [
-   "0xfffffe000b45f354",
+   "0xfffffe000b46aa94",
    "0xf31f",
    "__ZN12AppleUSBXHCI19disableStreamsGatedEP13IOUSBHostPipe"
   ],
   [
-   "0xfffffe000b45f484",
+   "0xfffffe000b46abc4",
    "0x5d25",
    "__ZN12AppleUSBXHCI17createStreamGatedEP15IOUSBHostDeviceP13IOUSBHostPipejRP15IOUSBHostStream"
   ],
   [
-   "0xfffffe000b45f610",
+   "0xfffffe000b46ad50",
    "0xe375",
    "__ZN12AppleUSBXHCI16abortStreamGatedEP15IOUSBHostStreami"
   ],
   [
-   "0xfffffe000b45f7fc",
+   "0xfffffe000b46af3c",
    "0xd872",
    "__ZN12AppleUSBXHCI16closeStreamGatedEP15IOUSBHostStream"
   ],
   [
-   "0xfffffe000b458d18",
+   "0xfffffe000b464458",
    "0xcbe1",
    "__ZN12AppleUSBXHCI14createIOBufferEjy"
   ],
   [
-   "0xfffffe000b4587f8",
+   "0xfffffe000b463f38",
    "0x6263",
    "__ZN12AppleUSBXHCI13getDMACommandEjj"
   ],
   [
-   "0xfffffe000b4588f4",
+   "0xfffffe000b464034",
    "0x3dc9",
    "__ZN12AppleUSBXHCI16returnDMACommandEP12IODMACommand"
   ],
   [
-   "0xfffffe000b45892c",
+   "0xfffffe000b46406c",
    "0x64a0",
    "__ZN12AppleUSBXHCI19getDMASpecificationEv"
   ],
   [
-   "0xfffffe000b25b2b0",
+   "0xfffffe000b265dfc",
    "0x3089",
    "__ZN22AppleUSBHostController22getBufferSpecificationEv"
   ],
   [
-   "0xfffffe000b25b4fc",
+   "0xfffffe000b266048",
    "0x8c14",
    "__ZN22AppleUSBHostController22getMapperSpecificationEv"
   ],
   [
-   "0xfffffe000b25b838",
+   "0xfffffe000b266384",
    "0x4dd9",
    "__ZN22AppleUSBHostController13alignedMapperEN12IODMACommand9Segment64Ejb"
   ],
   [
-   "0xfffffe000b25b8f8",
+   "0xfffffe000b266444",
    "0x9873",
    "__ZNK22AppleUSBHostController16getBufferOptionsEj"
   ],
   [
-   "0xfffffe000b25b914",
+   "0xfffffe000b266460",
    "0x5a71",
    "__ZN22AppleUSBHostController19deferBufferTeardownEP24IOBufferMemoryDescriptor"
   ],
   [
-   "0xfffffe000b2576b0",
+   "0xfffffe000b2621fc",
    "0x27a5",
    "__ZN22AppleUSBHostController10copyMapperEv"
   ],
   [
-   "0xfffffe000b250360",
+   "0xfffffe000b25aeac",
    "0x41b3",
    "__ZN22AppleUSBHostController17currentMicroframeERyS0_"
   ],
   [
-   "0xfffffe000b2504d8",
+   "0xfffffe000b25b024",
    "0x3b6f",
    "__ZN22AppleUSBHostController19referenceMicroframeERyS0_"
   ],
   [
-   "0xfffffe000b45b38c",
+   "0xfffffe000b466acc",
    "0xf318",
    "__ZN12AppleUSBXHCI16getCompanionPortEP16AppleUSBHostPortj"
   ],
   [
-   "0xfffffe000b2592cc",
+   "0xfffffe000b263e18",
    "0x3928",
    "__ZN22AppleUSBHostController22getCompanionControllerEjh"
   ],
   [
-   "0xfffffe000b259608",
+   "0xfffffe000b264154",
    "0xadbc",
    "__ZN22AppleUSBHostController28allocateDownstreamBusCurrentEP9IOServiceRjS2_"
   ],
   [
-   "0xfffffe000b25ba1c",
+   "0xfffffe000b266568",
    "0x373e",
    "__ZN22AppleUSBHostController17getLPMExitLatencyEj13tUSBLinkState18tUSBLPMExitLatencyRj"
   ],
   [
-   "0xfffffe000b25bbb8",
+   "0xfffffe000b266704",
    "0xdc07",
    "__ZN22AppleUSBHostController26adjustDeviceMaxExitLatencyEP15IOUSBHostDevicej"
   ],
   [
-   "0xfffffe000b25bd50",
+   "0xfffffe000b26689c",
    "0x75b9",
    "__ZN22AppleUSBHostController23setMaximumPortLinkSpeedEj31tInternalUSBHostConnectionSpeed"
   ],
   [
-   "0xfffffe000b46c714",
+   "0xfffffe000b477e54",
    "0x8a33",
    "__ZNK22AppleUSBHostController12getBusNumberEv"
   ],
   [
-   "0xfffffe000b469618",
+   "0xfffffe000b474d58",
    "0x639b",
    "__ZN12AppleUSBXHCI17createRequestPoolEP10IOWorkLoopP17IOUSBHostIOSource"
   ],
   [
-   "0xfffffe000b25942c",
+   "0xfffffe000b263f78",
    "0x8851",
    "__ZN22AppleUSBHostController27getCompanionControllerGatedEjhRPS_"
   ],
   [
-   "0xfffffe000b2597b0",
+   "0xfffffe000b2642fc",
    "0x1b1c",
    "__ZN22AppleUSBHostController33allocateDownstreamBusCurrentGatedEP9IOServiceRjS2_Ri"
   ],
   [
-   "0xfffffe000b46b018",
+   "0xfffffe000b476758",
    "0x460f",
    "__ZN12AppleUSBXHCI22getLPMExitLatencyGatedEj13tUSBLinkState18tUSBLPMExitLatencyRj"
   ],
   [
-   "0xfffffe000b46b620",
+   "0xfffffe000b476d60",
    "0x392e",
    "__ZN12AppleUSBXHCI31adjustDeviceMaxExitLatencyGatedEP15IOUSBHostDevicej"
   ],
   [
-   "0xfffffe000b259a4c",
+   "0xfffffe000b264598",
    "0x31cc",
    "__ZN22AppleUSBHostController17generateBusNumberERh"
   ],
   [
-   "0xfffffe000b462ef4",
+   "0xfffffe000b46e634",
    "0x80d8",
    "__ZN12AppleUSBXHCI11createPortsEv"
   ],
   [
-   "0xfffffe000b45f9ac",
+   "0xfffffe000b46b0ec",
    "0x728e",
    "__ZN12AppleUSBXHCI14filterOccurredEP28IOFilterInterruptEventSource"
   ],
   [
-   "0xfffffe000b45fab4",
+   "0xfffffe000b46b1f4",
    "0x3b70",
    "__ZN12AppleUSBXHCI17interruptOccurredEP22IOInterruptEventSourcei"
   ],
   [
-   "0xfffffe000b469a68",
+   "0xfffffe000b4751a8",
    "0xa179",
    "__ZN12AppleUSBXHCI17hardwareExceptionEj"
   ],
   [
-   "0xfffffe000b469dfc",
+   "0xfffffe000b47553c",
    "0xbc13",
    "__ZN12AppleUSBXHCI27hardwareExceptionThreadCallEj"
   ],
   [
-   "0xfffffe000b25a93c",
+   "0xfffffe000b265488",
    "0x2700",
    "__ZN22AppleUSBHostController32hardwareExceptionThreadCallGatedEj"
   ],
   [
-   "0xfffffe000b46a0e8",
+   "0xfffffe000b475828",
    "0x39c8",
    "__ZN12AppleUSBXHCI27stringFromHardwareExceptionEj"
   ],
   [
-   "0xfffffe000b25771c",
+   "0xfffffe000b262268",
    "0x4824",
    "__ZN22AppleUSBHostController18addMapperReferenceEv"
   ],
   [
-   "0xfffffe000b257924",
-   "0x2fe",
+   "0xfffffe000b262470",
+   "0x02fe",
    "__ZN22AppleUSBHostController21tryAddMapperReferenceEv"
   ],
   [
-   "0xfffffe000b257b04",
+   "0xfffffe000b262650",
    "0x9f9c",
    "__ZN22AppleUSBHostController21removeMapperReferenceEv"
   ],
   [
-   "0xfffffe000b257d08",
+   "0xfffffe000b262854",
    "0xa631",
    "__ZN22AppleUSBHostController20blockMapperReferenceEv"
   ],
   [
-   "0xfffffe000b257d70",
+   "0xfffffe000b2628bc",
    "0xca8d",
    "__ZN22AppleUSBHostController22unblockMapperReferenceEv"
   ],
   [
-   "0xfffffe000b257dd4",
+   "0xfffffe000b262920",
    "0x30c3",
    "__ZN22AppleUSBHostController12enableMapperEv"
   ],
   [
-   "0xfffffe000b258300",
+   "0xfffffe000b262e4c",
    "0x21c5",
    "__ZN22AppleUSBHostController13disableMapperEv"
   ],
   [
-   "0xfffffe000b258884",
+   "0xfffffe000b2633d0",
    "0xd5d5",
    "__ZN22AppleUSBHostController17addClockReferenceEv"
   ],
   [
-   "0xfffffe000b2588fc",
+   "0xfffffe000b263448",
    "0xad34",
    "__ZN22AppleUSBHostController20removeClockReferenceEv"
   ],
   [
-   "0xfffffe000b258aec",
+   "0xfffffe000b263638",
    "0xf823",
    "__ZN22AppleUSBHostController11enableClockEv"
   ],
   [
-   "0xfffffe000b258ed8",
+   "0xfffffe000b263a24",
    "0xefe8",
    "__ZN22AppleUSBHostController12disableClockEv"
   ],
   [
-   "0xfffffe000b259e70",
+   "0xfffffe000b2649bc",
    "0x9d8d",
    "__ZN22AppleUSBHostController19serializeStatisticsEPvP11OSSerialize"
   ],
   [
-   "0xfffffe000b25a024",
+   "0xfffffe000b264b70",
    "0x7a56",
    "__ZN22AppleUSBHostController24serializeStatisticsGatedEP12OSDictionaryP11OSSerialize"
   ],
   [
-   "0xfffffe000b25a330",
+   "0xfffffe000b264e7c",
    "0x53dd",
    "__ZN22AppleUSBHostController21updatePowerStatisticsEv"
   ],
   [
-   "0xfffffe000b458b30",
+   "0xfffffe000b464270",
    "0xc4b4",
    "__ZN12AppleUSBXHCI21getRawMicroFrameCountEv"
   ],
   [
-   "0xfffffe000b458b78",
+   "0xfffffe000b4642b8",
    "0x1374",
    "__ZNK12AppleUSBXHCI20makeMicroframeNumberEyy"
   ],
   [
-   "0xfffffe000b458b84",
-   "0xada",
+   "0xfffffe000b4642c4",
+   "0x0ada",
    "__ZN12AppleUSBXHCI30generateRawReferenceMicroframeERy"
   ],
   [
-   "0xfffffe000b25a3d0",
+   "0xfffffe000b264f1c",
    "0x251b",
    "__ZN22AppleUSBHostController15getNvramOptionsEv"
   ],
   [
-   "0xfffffe000b46a18c",
+   "0xfffffe000b4758cc",
    "0xa731",
    "__ZN12AppleUSBXHCI8testModeEjN15StandardUSBXHCI13tXHCITestModeE"
   ],
   [
-   "0xfffffe000b46aea8",
+   "0xfffffe000b4765e8",
    "0x43dc",
    "__ZNK12AppleUSBXHCI13hasCapabilityENS_11tCapabilityE"
   ],
   [
-   "0xfffffe000b45b308",
+   "0xfffffe000b466a48",
    "0x8271",
    "__ZN12AppleUSBXHCI16getSlotForDeviceEP15IOUSBHostDevice"
   ],
   [
-   "0xfffffe000b45b348",
+   "0xfffffe000b466a88",
    "0xc64f",
    "__ZN12AppleUSBXHCI16getSlotForDeviceEP18AppleUSBXHCIDevice"
   ],
   [
-   "0xfffffe000b45b50c",
+   "0xfffffe000b466c4c",
    "0x8baa",
    "__ZN12AppleUSBXHCI21getCompanionPortGatedEP16AppleUSBHostPortjRS1_"
   ],
   [
-   "0xfffffe000b45fd30",
+   "0xfffffe000b46b470",
    "0x6a76",
    "__ZN12AppleUSBXHCI26isochronousFilterInterruptEP28IOFilterInterruptEventSource"
   ],
   [
-   "0xfffffe000b46010c",
+   "0xfffffe000b46b84c",
    "0x6921",
    "__ZN12AppleUSBXHCI20isochronousInterruptEP22IOInterruptEventSourcei"
   ],
   [
-   "0xfffffe000b46061c",
+   "0xfffffe000b46bd5c",
    "0x33c5",
    "__ZN12AppleUSBXHCI17ioFilterInterruptEP28IOFilterInterruptEventSource"
   ],
   [
-   "0xfffffe000b4606ac",
+   "0xfffffe000b46bdec",
    "0xcc70",
    "__ZN12AppleUSBXHCI11ioInterruptEP22IOInterruptEventSourcei"
   ],
   [
-   "0xfffffe000b460f48",
+   "0xfffffe000b46c688",
    "0xe369",
    "__ZN12AppleUSBXHCI22primaryFilterInterruptEP28IOFilterInterruptEventSource"
   ],
   [
-   "0xfffffe000b460f8c",
+   "0xfffffe000b46c6cc",
    "0x4133",
    "__ZN12AppleUSBXHCI16primaryInterruptEP22IOInterruptEventSourcei"
   ],
   [
-   "0xfffffe000b462420",
+   "0xfffffe000b46db60",
    "0xd926",
    "__ZN12AppleUSBXHCI13portInterruptEPKN15StandardUSBXHCI18StandardUSBXHCITRBE"
   ],
   [
-   "0xfffffe000b4629b0",
+   "0xfffffe000b46e0f0",
    "0xcd64",
    "__ZN12AppleUSBXHCI25manuallyProcessInterruptsEv"
   ],
   [
-   "0xfffffe000b462a5c",
-   "0xed5",
+   "0xfffffe000b46e19c",
+   "0x0ed5",
    "__ZN12AppleUSBXHCI12ringDoorbellEjj"
   ],
   [
-   "0xfffffe000b464580",
+   "0xfffffe000b46fcc0",
    "0x847a",
    "__ZN12AppleUSBXHCI10createPortEPN15StandardUSBXHCI33StandardUSBXHCIProtocolCapabilityEjj"
   ],
   [
-   "0xfffffe000b467818",
+   "0xfffffe000b472f58",
    "0x33a3",
    "__ZN12AppleUSBXHCI5resetEv"
   ],
   [
-   "0xfffffe000b46815c",
+   "0xfffffe000b47389c",
    "0x7295",
    "__ZN12AppleUSBXHCI9saveStateEv"
   ],
   [
-   "0xfffffe000b4689e0",
+   "0xfffffe000b474120",
    "0x30d1",
    "__ZN12AppleUSBXHCI12restoreStateEv"
   ],
   [
-   "0xfffffe000b4584ac",
+   "0xfffffe000b463bec",
    "0x8065",
    "__ZN12AppleUSBXHCI24cacheCapabilityRegistersEv"
   ],
   [
-   "0xfffffe000b4585e8",
+   "0xfffffe000b463d28",
    "0x9f4e",
    "__ZN12AppleUSBXHCI17getNextCapabilityEPv"
   ],
   [
-   "0xfffffe000b458678",
+   "0xfffffe000b463db8",
    "0x1944",
    "__ZN12AppleUSBXHCI23getNextLegacyCapabilityEPv"
   ],
   [
-   "0xfffffe000b458738",
+   "0xfffffe000b463e78",
    "0xf765",
    "__ZN12AppleUSBXHCI25getNextProtocolCapabilityEPv"
   ],
   [
-   "0xfffffe000b46933c",
+   "0xfffffe000b474a7c",
    "0x7e6b",
    "__ZN12AppleUSBXHCI20createInternalDeviceEj"
   ],
   [
-   "0xfffffe000b4693d4",
+   "0xfffffe000b474b14",
    "0x6f86",
    "__ZN12AppleUSBXHCI22createInternalEndpointEP18AppleUSBXHCIDevicePKN11StandardUSB18EndpointDescriptorEPKNS2_23ConfigurationDescriptorE"
   ],
   [
-   "0xfffffe000b4695d8",
+   "0xfffffe000b474d18",
    "0x4233",
    "__ZN12AppleUSBXHCI18createTransferRingEP20AppleUSBXHCIEndpointj"
   ],
   [
-   "0xfffffe000b4695ec",
+   "0xfffffe000b474d2c",
    "0x663c",
    "__ZN12AppleUSBXHCI29createIsochronousTransferRingEP20AppleUSBXHCIEndpoint"
   ],
   [
-   "0xfffffe000b4695fc",
+   "0xfffffe000b474d3c",
    "0xc837",
    "__ZN12AppleUSBXHCI12createTDPoolEv"
   ],
   [
-   "0xfffffe000b469610",
+   "0xfffffe000b474d50",
    "0xd667",
    "__ZN12AppleUSBXHCI17createCommandRingEP23AppleUSBXHCIInterrupterjP8IOMapper"
   ],
   [
-   "0xfffffe000b46c0e8",
+   "0xfffffe000b477828",
    "0x6f9a",
    "__ZN12AppleUSBXHCI28registerPeriodicTransferRingEP24AppleUSBXHCITransferRing"
   ],
   [
-   "0xfffffe000b46c3c8",
+   "0xfffffe000b477b08",
    "0x8bbf",
    "__ZN12AppleUSBXHCI30unregisterPeriodicTransferRingEP24AppleUSBXHCITransferRing"
   ],
   [
-   "0xfffffe000b46c6f8",
+   "0xfffffe000b477e38",
    "0x23d7",
    "__ZN12AppleUSBXHCI25getPeriodicBandwidthUsageEv"
   ],
   [
-   "0xfffffe000b46c704",
+   "0xfffffe000b477e44",
    "0xe87d",
    "__ZN12AppleUSBXHCI27updateSystemPowerManagementENS_26XHCIPeriodicBandwidthUsageE"
   ],
   [
-   "0xfffffe000b46c720",
+   "0xfffffe000b477e60",
    "0x8e81",
    "__ZN12AppleUSBXHCI9regRead16Eyj"
   ],
   [
-   "0xfffffe000b46c760",
+   "0xfffffe000b477ea0",
    "0xf0a1",
    "__ZN12AppleUSBXHCI9regRead32Eyj"
   ],
   [
-   "0xfffffe000b46c76c",
+   "0xfffffe000b477eac",
    "0xe26f",
    "__ZN12AppleUSBXHCI9regRead64Eyj"
   ],
   [
-   "0xfffffe000b46c778",
+   "0xfffffe000b477eb8",
    "0xcf44",
    "__ZN12AppleUSBXHCI10regWrite32Eyjj"
   ],
   [
-   "0xfffffe000b46c788",
+   "0xfffffe000b477ec8",
    "0x6089",
    "__ZN12AppleUSBXHCI10regWrite64Eyjy"
   ],
   [
-   "0xfffffe000b46c798",
+   "0xfffffe000b477ed8",
    "0xefc8",
    "__ZN12AppleUSBXHCI7regOr32Eyjj"
   ],
   [
-   "0xfffffe000b46c848",
+   "0xfffffe000b477f88",
    "0xb0b1",
    "__ZN12AppleUSBXHCI7regOr64Eyjy"
   ],
   [
-   "0xfffffe000b46c8f8",
-   "0x705",
+   "0xfffffe000b478038",
+   "0x0705",
    "__ZN12AppleUSBXHCI8regAnd32Eyjj"
   ],
   [
-   "0xfffffe000b46c9a8",
+   "0xfffffe000b4780e8",
    "0x992a",
    "__ZN12AppleUSBXHCI8regAnd64Eyjy"
   ],
   [
-   "0xfffffe000b46bd40",
+   "0xfffffe000b477480",
    "0xc0b7",
    "__ZN12AppleUSBXHCI22executePendingCommandsEP18AppleUSBXHCIDevice"
   ]
@@ -2967,9 +2967,9 @@
   "__ZNK22AppleUSBHostController12handleIsOpenEPK9IOService"
  ],
  "bindings": {
-  "__ZN12AppleUSBXHCIC2EPK11OSMetaClass": "0xfffffe000b454978",
-  "__ZN12AppleUSBXHCID2Ev": "0xfffffe000b4549e8",
-  "__ZN12AppleUSBXHCI10gMetaClassE": "0xfffffe000cc7c3f8",
-  "__ZTV12AppleUSBXHCI": "0xfffffe0008a0dc60"
+  "__ZN12AppleUSBXHCIC2EPK11OSMetaClass": "0xfffffe000b4600b8",
+  "__ZN12AppleUSBXHCID2Ev": "0xfffffe000b460128",
+  "__ZN12AppleUSBXHCI10gMetaClassE": "0xfffffe000cc88478",
+  "__ZTV12AppleUSBXHCI": "0xfffffe0008a12008"
  }
 }

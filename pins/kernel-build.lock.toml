@@ -36,9 +36,9 @@ member = "kernelcache.release.vma2"
 sha256 = "ca55ea8c4c86170e870380ae5501b8b43adb2d2d3db28be4531b3040653be203"
 
 [desktop_collection]
-build = "26C5035r"
+build = "26C62"
 member = "kernelcache.release.mac17j"
-sha256 = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
+sha256 = "7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e"
 
 # The released Ubuntu setup boot image (Android v2). Its Linux Image and DTB start the RAM installer; the
 # DTB, with the splash reservation, is the bootloader DTB of the macOS boot images. Release assets of a
@@ -66,22 +66,22 @@ sha256 = "274d20dfab9d6b216b5de85446a93f6ce5b2cd82c847b8dfdc508577f76eb96a"
 # Offsets from the linked kernel collection base.
 [mac17j_segments]
 __TEXT = 0x4000
-__DATA_CONST = 0xdc0000
-__LASTDATA_CONST = 0xf38000
-__TEXT_EXEC = 0x4a10000
-__KLD = 0x549c000
-__LAST = 0x54ac000
-__KLDDATA = 0x58a4000
-__DATA = 0x58ac000
-__BOOTDATA = 0x5a20000
-__PRELINK_TEXT = 0x54b8000
-__PRELINK_DATA = 0x5b04000
-__PRELINK_INFO = 0x5b08000
-__PLK_TEXT_EXEC = 0x5b0c000
-__PLK_DATA_CONST = 0x5b10000
-__PLK_LLVM_COV = 0x5b14000
-__PLK_LINKEDIT = 0x5b18000
-__LINKINFO = 0x5d3c000
+__DATA_CONST = 0xdc4000
+__LASTDATA_CONST = 0xf3c000
+__TEXT_EXEC = 0x4a1c000
+__KLD = 0x54a8000
+__LAST = 0x54b8000
+__KLDDATA = 0x58b0000
+__DATA = 0x58b8000
+__BOOTDATA = 0x5a2c000
+__PRELINK_TEXT = 0x54c4000
+__PRELINK_DATA = 0x5b10000
+__PRELINK_INFO = 0x5b14000
+__PLK_TEXT_EXEC = 0x5b18000
+__PLK_DATA_CONST = 0x5b1c000
+__PLK_LLVM_COV = 0x5b20000
+__PLK_LINKEDIT = 0x5b24000
+__LINKINFO = 0x5d48000
 
 [mesa]
 url = "https://gitlab.freedesktop.org/mesa/mesa.git"

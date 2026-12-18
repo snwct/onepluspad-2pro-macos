@@ -16,7 +16,7 @@ Apple's generic ARM layer (`AppleUSBXHCIARM`) and its SoC leaves are deliberatel
 anyway.
 
 - The base-class declarations are generated at build time by `tooling/k27/xhci-abi.py` from
-  `data/usb-xhci/abi-26C5035r-mac17j.json` (slot numbers, PAC diversities and names; opaque private storage). Generated
+  `data/usb-xhci/abi-26C62-mac17j.json` (slot numbers, PAC diversities and names; opaque private storage). Generated
   headers and thunks are build outputs under `out/native-kexts/Sm8750XhciHost/`, never committed.
 - `Reg64.h` holds the two accesses, templated on a register file, so the same code runs in the kext and in
   `tests/reg64_host.cpp` (the hi-lo order, the barriers, addresses above 4 GiB, the round trips).

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Sm8750AirLinkController: native IO80211Controller (macOS 27.3 / 26C5035r) matching
+// Sm8750AirLinkController: native IO80211Controller (macOS 27.3 / 26C62) matching
 // Sm8750Wifi to host awdl0 via Sm8750AirLinkInterface (IO80211AWDLProtocol) without
 // claiming en0 or publishing Infrastructure interface properties.
-#include "AppleController26C5035r.h"
+#include "AppleController26C62.h"
 #include "Sm8750AirLinkInfra.h"
 #include "Sm8750AirLinkInterface.h"
 #include "Sm8750AirLinkState.h"
@@ -22,7 +22,7 @@ namespace {
 
 constexpr const char kBundleId[] = "org.erhai.driver.Sm8750AirLink";
 
-// Binary-verified 26C5035r corecapture option layouts.
+// Binary-verified 26C62 corecapture option layouts.
 struct PipeOptions {
   uint64_t type;
   uint64_t logType;
@@ -40,16 +40,16 @@ struct PipeOptions {
   uint8_t padding[12];
 };
 static_assert(sizeof(PipeOptions) == 0x350u && offsetof(PipeOptions, directory) == 0x244u,
-              "26C5035r CCPipeOptions layout");
+              "26C62 CCPipeOptions layout");
 
 struct StreamOptions {
   uint64_t type;
   uint64_t consoleLevel;
   uint8_t padding[0x348];
 };
-static_assert(sizeof(StreamOptions) == 0x358u, "26C5035r CCStreamOptions layout");
+static_assert(sizeof(StreamOptions) == 0x358u, "26C62 CCStreamOptions layout");
 
-// Verified 26C5035r exported factory/control entry points in IO80211Family and corecapture.
+// Verified 26C62 exported factory/control entry points in IO80211Family and corecapture.
 extern "C" IOWorkLoop *appleWorkQueue()
     __asm__("__ZN16IO80211WorkQueue9workQueueEv");
 extern "C" IOService *applePipe(IOService *, const char *, const char *, const PipeOptions *)
@@ -342,7 +342,7 @@ IO80211WorkQueue *Sm8750AirLinkController::getWorkQueue() const
 
 bool Sm8750AirLinkController::startReporting()
 {
-  // Values match macOS 27.3 (26C5035r) AppleBCMWLANCore CoreCapture CCPipe initialization (DriverLogs/DatapathEvents/StateSnapshots).
+  // Values match macOS 27.3 (26C62) AppleBCMWLANCore CoreCapture CCPipe initialization (DriverLogs/DatapathEvents/StateSnapshots).
   static const char *const kNames[3] = {"DriverLogs", "DatapathEvents", "StateSnapshots"};
   for (unsigned i = 0u; i < 3u; ++i) {
     PipeOptions opts{};

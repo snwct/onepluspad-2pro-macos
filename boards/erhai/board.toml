@@ -4,7 +4,7 @@
 chip_id = "6050"
 unique_chip_id = "required"
 packed_data_ramdisk = true
-root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+root_match_volume_uuid = "A1F403C5-3F35-493E-9265-223E2549ECF9"
 
 [adt.root.string]
 model = "Mac17,11"

@@ -7,7 +7,7 @@
 
 namespace {
 
-// Exported non-virtual setter in 26C5035r IO80211Family (sets _ivars->_role).
+// Exported non-virtual setter in 26C62 IO80211Family (sets _ivars->_role).
 extern "C" void appleSetInterfaceRole(IO80211SkywalkInterface *iface, unsigned int role)
     __asm__("__ZN23IO80211SkywalkInterface16setInterfaceRoleEj");
 
@@ -43,7 +43,7 @@ void Sm8750AirLinkInfra::postMessageOutOfOrder(unsigned int, void *, unsigned lo
 
 IO80211LinkState Sm8750AirLinkInfra::linkState()
 {
-  // Binary-verified 26C5035r IO80211InfraInterface::setLinkStateInternal: 1 = down, 2 = up.
+  // Binary-verified 26C62 IO80211InfraInterface::setLinkStateInternal: 1 = down, 2 = up.
   return static_cast<IO80211LinkState>(getAssocState() ? 2u : 1u);
 }
 
@@ -146,4 +146,4 @@ IOReturn Sm8750AirLinkInfra::getSIB_COEX_STATUS(apple80211_sib_coex_status *out)
   return sm8750_airlink::fillSibCoexStatus(out, 8u) ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
-#include "AppleInfraStubsDef26C5035r.inc"
+#include "AppleInfraStubsDef26C62.inc"

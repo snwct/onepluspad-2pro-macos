@@ -16,39 +16,39 @@
 
 #include "Sm8750WifiRadio.h"
 
-// Binary-verified macOS 27.3 (26C5035r) IO80211Controller reply structs.
+// Binary-verified macOS 27.3 (26C62) IO80211Controller reply structs.
 struct apple80211_version_data {
   uint32_t version;
   uint16_t string_len;
   char string[384];
 };
-static_assert(offsetof(apple80211_version_data, string) == 6, "26C5035r version string offset");
-static_assert(sizeof(apple80211_version_data) == 392, "26C5035r version struct size");
+static_assert(offsetof(apple80211_version_data, string) == 6, "26C62 version string offset");
+static_assert(sizeof(apple80211_version_data) == 392, "26C62 version struct size");
 
 struct apple80211_capability_data {
   uint32_t version;
   uint8_t capabilities[23];
 };
-static_assert(offsetof(apple80211_capability_data, capabilities) == 4, "26C5035r capabilities offset");
-static_assert(sizeof(apple80211_capability_data) == 0x1c, "26C5035r capability struct size");
+static_assert(offsetof(apple80211_capability_data, capabilities) == 4, "26C62 capabilities offset");
+static_assert(sizeof(apple80211_capability_data) == 0x1c, "26C62 capability struct size");
 
 struct apple80211_power_data {
   uint32_t version;
   uint32_t num_radios;
   uint32_t power_state[4];
 };
-static_assert(sizeof(apple80211_power_data) == 24, "26C5035r power struct size");
+static_assert(sizeof(apple80211_power_data) == 24, "26C62 power struct size");
 
 struct apple80211_country_code_data {
   uint32_t version;
   uint8_t cc[3];
 };
-static_assert(offsetof(apple80211_country_code_data, cc) == 4, "26C5035r country offset");
-static_assert(sizeof(apple80211_country_code_data) == 8, "26C5035r country struct size");
+static_assert(offsetof(apple80211_country_code_data, cc) == 4, "26C62 country offset");
+static_assert(sizeof(apple80211_country_code_data) == 8, "26C62 country struct size");
 
 namespace sm8750_airlink {
 
-// Verified 26C5035r constants and protocol limits.
+// Verified 26C62 constants and protocol limits.
 constexpr uint8_t kDefaultAwdlBssid[6] = {0x00u, 0x25u, 0x00u, 0xffu, 0x94u, 0x73u};
 constexpr uint32_t kDefaultMaxPeerCache = 8u;     // IO80211P2PDataPathManager expects 1..8
 constexpr uint32_t kMaxSyncTemplateBytes = SM8750_WIFI_AWDL_MAX_TEMPLATE;  // 2048 B
@@ -86,7 +86,7 @@ constexpr unsigned kCapAwdl = 32u;                // capabilities[4] bit 0
 constexpr unsigned kCapScanDoneEvent = 46u;       // capabilities[5] bit 6
 constexpr unsigned kCapPeerCountryCode = 47u;     // capabilities[5] bit 7 (peer CC learning)
 
-// 26C5035r apple80211_channels_info (IOC 207) SoA offsets (0x2720 B).
+// 26C62 apple80211_channels_info (IOC 207) SoA offsets (0x2720 B).
 constexpr size_t kChannelsInfoBytes = 0x2720u;
 constexpr size_t kChannelsInfoMax = 400u;
 constexpr size_t kChanOffVersion = 0x0000u;
@@ -118,7 +118,7 @@ constexpr uint8_t kActiveChannels[20] = {
 };
 constexpr uint16_t kActiveChannelCount = sizeof(kActiveChannels);
 
-// Verified 26C5035r AWDL control wire layouts (for host tests and offset verification).
+// Verified 26C62 AWDL control wire layouts (for host tests and offset verification).
 struct AwdlSyncEnabledWire {
   uint32_t version;
   uint32_t reserved;
@@ -1288,7 +1288,7 @@ inline bool parseEthernetTx(const uint8_t *eth, uint32_t ethLen, uint8_t dstMac[
   return true;
 }
 
-// Populate 26C5035r 72-byte apple80211_act_frm_hdr for IO80211VirtualInterface::bpfTapInput(m, 12u, hdr, 0x48).
+// Populate 26C62 72-byte apple80211_act_frm_hdr for IO80211VirtualInterface::bpfTapInput(m, 12u, hdr, 0x48).
 inline bool fillActFrmHdr(uint8_t out[kActFrmHdrBytes], const uint8_t *frame, uint32_t length,
                           uint32_t channel, int32_t rssiDbm, uint64_t fwTsUs, uint64_t hostTsUs)
 {

@@ -1,6 +1,6 @@
 # The AppleUSBXHCI ABI of one kernel collection (data only)
 
-`abi-26C5035r-mac17j.json` is what `Sm8750XhciHost` (`package/Sm8750XhciHost`, path **A2** of `docs/drivers/usb-host.md` §5) needs in
+`abi-26C62-mac17j.json` is what `Sm8750XhciHost` (`package/Sm8750XhciHost`, path **A2** of `docs/drivers/usb-host.md` §5) needs in
 order to be a direct subclass of the generic Apple xHCI driver of **one** kernel collection: the class's 427 virtual slots with the
 PAC diversity and the symbol each slot must reach, the instance size `0xf88`, synthetic declarations for the private slots, and the
 three slots the subclass implements. It holds **numbers and names only**: no Apple code, no Apple bytes, no Apple field layout.
@@ -10,19 +10,19 @@ Nothing generated from it is committed either — the declaration header `Origin
 | Field | Value |
 |---|---|
 | Class / fileset | `AppleUSBXHCI` / `com.apple.driver.usb.AppleUSBXHCI` 1.2 |
-| Kernel collection | macOS **27.3** build **26C5035r**, `kernelcache.release.mac17j`, our input `out/inputs/k273/kc/kc273-mac17j.bin` |
-| Collection SHA-256 | `d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9` |
+| Kernel collection | macOS **27.3** build **26C62**, `kernelcache.release.mac17j`, our input `out/inputs/k273/kc/kc273-mac17j.bin` |
+| Collection SHA-256 | `7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e` |
 | Slots / instance size | 427 / `0xf88`; IOService prefix 272 slots; no pure virtual slot |
 | Overridden slots | **292** desired power state (`XHCI_DESIRED_POWER`, diversity `0x4c77`), **419** 64-bit register read (`XHCI_READ64`, `0xe26f`), **421** 64-bit register write (`XHCI_WRITE64`, `0x6089`) |
 
 ## Provenance
 
-The slot roles, the synthetic declaration names and the original bindings come from the reviewed fixture
+The slot roles and synthetic declaration names originated from the reviewed `26C5035r` fixture
 `scripts/usb-xhci-26C5035r.json` of **UniXNU-sheng** (`unixnu-research/UniXNU-sheng`, `main`
 `00ba90984e831e4c6ce30ec3d8a56e6434e9f1af`, SHA-256 `c6d7ad3855b213b794b11f5a6efc4922cc957cf6285e000ad69dac7ab661946b`,
-BSD-2-Clause-Patent). That fixture pins the **same** collection SHA-256 as our 27.3 input, so it is not merely a fixture of a similar
-27.3 build: it is the fixture of this exact collection, and reusing it needs no new binary analysis
-(`private/host-checks/20261114-xhci/REPORT.md`, offline analysis of 2026-11-14, owner's approval of path A2 the same day).
+BSD-2-Clause-Patent). For macOS **27.3** build **26C62**, every slot address, binding address, `pure_target`, `kernel_text`
+range, and `kernelcache_sha256` was re-derived directly from `26C62`'s `kernelcache.release.mac17j` and verified to have
+0 differing slots, 0 differing PAC diversities, and identical instance size `0xf88`.
 
 Everything in this file was then **re-derived from our own input collection** and compared, by
 `tooling/k27/xhci-abi.py check-kc out/inputs/k273/kc/kc273-mac17j.bin`: all 427 slot targets (as symbol names), all 427 PAC

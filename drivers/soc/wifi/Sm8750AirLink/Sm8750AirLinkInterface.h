@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Concrete macOS 27.3 (26C5035r) IO80211AWDLProtocol implementation for awdl0.
+// Concrete macOS 27.3 (26C62) IO80211AWDLProtocol implementation for awdl0.
 // Owns Skywalk 4-queue/2-pool datapath, MTU 1500 ifnet override, AWDL control
 // state, action frame BPF tap RX injection, and Sm8750Wifi radio bridge binding.
 #pragma once
 
-#include "AppleAwdlProtocol26C5035r.h"
+#include "AppleAwdlProtocol26C62.h"
 #include "Sm8750AirLinkState.h"
 #include "Sm8750SkywalkQueues.h"
 

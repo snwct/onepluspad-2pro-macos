@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Four-queue / two-pool Skywalk datapath for Sm8750AirLink (macOS 27.3 / 26C5035r).
+// Four-queue / two-pool Skywalk datapath for Sm8750AirLink (macOS 27.3 / 26C62).
 #include "Sm8750SkywalkQueues.h"
 
 #include <IOKit/IOEventSource.h>
@@ -12,7 +12,7 @@ class IOSkywalkTxCompletionQueue;
 
 namespace {
 
-// 32-byte IOSkywalkPacketBufferPool::PoolOptions layout (26C5035r).
+// 32-byte IOSkywalkPacketBufferPool::PoolOptions layout (26C62).
 struct PoolOptions {
   uint32_t packets;
   uint32_t buffers;
@@ -22,14 +22,14 @@ struct PoolOptions {
   uint32_t flags;
   uint64_t reserved;
 };
-static_assert(sizeof(PoolOptions) == 32u, "26C5035r PoolOptions size");
+static_assert(sizeof(PoolOptions) == 32u, "26C62 PoolOptions size");
 
 using SubmitAction = uint32_t (*)(OSObject *, IOSkywalkTxSubmissionQueue *, IOSkywalkPacket *const *, uint32_t, void *);
 using SupplyAction = uint32_t (*)(OSObject *, IOSkywalkRxSubmissionQueue *, IOSkywalkPacket *const *, uint32_t, void *);
 using TxCompletionAction = uint32_t (*)(OSObject *, IOSkywalkTxCompletionQueue *, IOSkywalkPacket **, uint32_t, void *);
 using RxCompletionAction = uint32_t (*)(OSObject *, IOSkywalkRxCompletionQueue *, IOSkywalkPacket **, uint32_t, void *);
 
-// Non-virtual exported IOSkywalkFamily entry points (verified in 26C5035r-mac17j.json).
+// Non-virtual exported IOSkywalkFamily entry points (verified in 26C62-mac17j.json).
 extern "C" IOSkywalkPacketBufferPool *skywalkMakePool(const char *, OSObject *, uint32_t, const PoolOptions *)
     __asm__("__ZN25IOSkywalkPacketBufferPool8withNameEPKcP8OSObjectjPKNS_11PoolOptionsE");
 extern "C" IOEventSource *skywalkMakeTxSubmit(IOSkywalkPacketBufferPool *, uint32_t, uint32_t, OSObject *,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Concrete IO80211AWDLProtocol implementation for awdl0 (macOS 27.3 / 26C5035r).
+// Concrete IO80211AWDLProtocol implementation for awdl0 (macOS 27.3 / 26C62).
 #include "Sm8750AirLinkInterface.h"
 
 #include <IOKit/IOLib.h>
@@ -13,13 +13,13 @@
 
 namespace {
 
-// 304-byte opaque IOSkywalkEthernetInterface::RegistrationInfo buffer (26C5035r).
+// 304-byte opaque IOSkywalkEthernetInterface::RegistrationInfo buffer (26C62).
 struct alignas(8) SkywalkRegistrationInfo {
   uint8_t bytes[0x130];
 };
-static_assert(sizeof(SkywalkRegistrationInfo) == 0x130u, "26C5035r RegistrationInfo size");
+static_assert(sizeof(SkywalkRegistrationInfo) == 0x130u, "26C62 RegistrationInfo size");
 
-// Verified 26C5035r non-virtual exported symbols from IOSkywalkFamily and IO80211Family.
+// Verified 26C62 non-virtual exported symbols from IOSkywalkFamily and IO80211Family.
 extern "C" IOReturn appleDeferBSD(IOSkywalkNetworkInterface *, bool)
     __asm__("__ZN25IOSkywalkNetworkInterface14deferBSDAttachEb");
 extern "C" void *appleBSDInterface(const IOSkywalkNetworkInterface *)
@@ -151,7 +151,7 @@ IOReturn Sm8750AirLinkInterface::activate(IOService *controller, IOWorkLoop *loo
   memcpy(&family, reg.bytes + 0x08u, sizeof(family));
   if (family != kIfnetFamilyEthernet) return failActivate(4u, kIOReturnUnsupported);
 
-  // Patch verified 26C5035r RegistrationInfo fields so wifip2pd claims awdl0:
+  // Patch verified 26C62 RegistrationInfo fields so wifip2pd claims awdl0:
   //   +0x0c subfamily = 3 (IFNET_SUBFAMILY_WIFI)
   //   +0x24/+0x28 active/current media = 0x80 (IFM_IEEE80211 | IFM_AUTO)
   //   +0x30 BSD prefix pointer = "awdl"

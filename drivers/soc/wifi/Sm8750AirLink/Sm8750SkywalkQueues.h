@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Four-queue / two-pool IOSkywalkEthernetInterface datapath for Sm8750AirLink (awdl0).
-// Pinned to macOS 27.3 (26C5035r) IOSkywalkFamily exported symbols.
+// Pinned to macOS 27.3 (26C62) IOSkywalkFamily exported symbols.
 #pragma once
 
 #include <IOKit/IOLocks.h>
