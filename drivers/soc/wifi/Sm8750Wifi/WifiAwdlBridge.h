@@ -52,6 +52,22 @@ constexpr uint32_t kAwdlDataRetryDelayMs = 35u;
 // matching kRestartBackoffMs[0] (1000 ms) in Sm8750Wifi.cpp.
 constexpr uint32_t kAwdlMaxBringupFailures = 3u;
 constexpr uint32_t kAwdlBackoffMs = 1000u;
+// Cross-channel same-band MCC governance (qca-wifi-host-cmn wmi_unified_concurrency_tlv.c:52,104,182):
+// disable Adaptive OCS and enforce 80/20 quota + 30 ms STA latency cap while idle (50/50 + default when active).
+constexpr uint8_t kAwdlMccIdleStaQuota = uint8_t(kWmiMccMaxQuota);
+constexpr uint8_t kAwdlMccActiveStaQuota = uint8_t((kWmiMccMinQuota + kWmiMccMaxQuota) / 2u);
+constexpr uint32_t kAwdlMccIdleStaLatencyMs = kWmiMccMinLatencyMs;
+// 24 AW slots (384 ms; Sm8750AirLinkState.h) idle MIF+PSF cadence and 200 TU vdev 1 beacon interval (2 * 100 TU).
+constexpr uint32_t kAwdlMccIdleSyncIntervalMs = 384u;
+constexpr uint32_t kAwdlVdevBeaconIntervalTu = 200u;
+// Session hold and traffic-aware MccQuiet timers (multiples of kAwdlBackoffMs in WifiAwdlBridge.h).
+constexpr uint32_t kAwdlSessionHoldMs = 10u * kAwdlBackoffMs;
+constexpr uint32_t kAwdlMccStaWindowMs = kAwdlBackoffMs / 4u;
+constexpr uint32_t kAwdlMccStaBusyPkts = kAwdlDataQueueCap / 4u;
+// STA busy hold (2 s), quiet cap (6 s), and discovery pulse (384 ms) from WifiAwdlBridge.h / Sm8750AirLinkState.h.
+constexpr uint32_t kAwdlMccStaHoldMs = 2u * kAwdlBackoffMs;
+constexpr uint32_t kAwdlMccQuietMaxMs = 6u * kAwdlBackoffMs;
+constexpr uint32_t kAwdlMccDiscoveryPulseMs = kAwdlMccIdleSyncIntervalMs;
 // Reorder queue DMA pool for AWDL BSSID peer (TID 0 QoS = 512 B + TID 16 non-QoS = 128 B = 640 B per bringup).
 // Cycle across 4 distinct slots so WCN7860 REO cache never reuses an address across teardown/re-bringup (boot 10s).
 constexpr uint32_t kAwdlReoqBytes = kReoQueueQosBytes + kReoQueueNonQosBytes;
@@ -100,6 +116,10 @@ enum class AwdlState : uint8_t {
   SwitchingDown,
   WaitingSwitchStop,
   WaitingSwitchStart,
+  MccPausing,
+  WaitingMccPause,
+  MccQuiet,
+  WaitingMccResume,
   TeardownPeers,
   TeardownVdevStop,
   WaitingTeardownStop,
@@ -143,6 +163,19 @@ struct AwdlPeerCmd {
   bool add = false;
   uint8_t mac[6] = {};
   uint32_t flags = 0;
+};
+
+struct AwdlMccState {
+  uint32_t staFreq = 0;
+  bool adaptiveOcsDisabled = false;
+  uint32_t quotaStaFreq = 0, quotaAwdlFreq = 0;
+  uint8_t appliedStaQuota = 0;
+  uint32_t latencyStaFreq = 0, appliedLatencyMs = 0, cmdsSent = 0;
+  bool staTrafficInit = false;
+  uint32_t staPktsBaseline = 0, quietCount = 0;
+  uint64_t staWindowStartMs = 0, staBusyUntilMs = 0, quietEnteredMs = 0, quietBlockedUntilMs = 0;
+  bool dataEvent = false;
+  uint64_t lastDataMs = 0;
 };
 
 struct AwdlBridgeIo {
@@ -220,6 +253,7 @@ struct WifiAwdlBridge {
   uint32_t shutdownStepTimeoutMs = kAwdlStepTimeoutMs;
   uint32_t rxAmsduSubframes = 0;
   uint32_t txDataRetries = 0;
+  AwdlMccState mcc{};
 
   // HW TSF calibration anchor (updated from WmiMgmtRx words 13-14 when non-zero).
   bool hwTsfValid = false;
@@ -286,6 +320,7 @@ struct WifiAwdlBridge {
     hwTsfValid = false;
     anchorHwTsf = 0;
     anchorHostUs = 0;
+    mcc = {};
     dmaReady = false;
     reoqDma = {};
     reoqSlotIdx = 0;
@@ -377,10 +412,15 @@ struct WifiAwdlBridge {
       return;
     }
     if (len > SM8750_WIFI_AWDL_MAX_TEMPLATE) len = SM8750_WIFI_AWDL_MAX_TEMPLATE;
+    const bool hadPrior = mifTemplateLen > 0u;
+    const bool lenChanged = !hadPrior || len != mifTemplateLen;
     __builtin_memcpy(mifTemplate, frame, len);
     mifTemplateLen = len;
     mifIntervalMs = (intervalMs >= 16u && intervalMs <= 1000u) ? intervalMs : kAwdlDefaultSyncIntervalMs;
-    nextMifTxMs = 0;  // Emit fresh DNS-SD / ServiceResponse MIF on the next ladder turn
+    if (lenChanged || !isCrossChannelMcc()) {
+      nextMifTxMs = 0;
+      if (hadPrior && lenChanged) mcc.dataEvent = true;
+    }
   }
 
   bool enqueueAction(const uint8_t *frame, uint32_t len, uint32_t freqMhz)
@@ -391,6 +431,7 @@ struct WifiAwdlBridge {
     it.length = uint16_t(len);
     __builtin_memcpy(it.frame, frame, len);
     ++actionCount;
+    mcc.dataEvent = true;
     return true;
   }
 
@@ -407,6 +448,7 @@ struct WifiAwdlBridge {
     it.length = uint16_t(len);
     if (len) __builtin_memcpy(it.payload, payload, len);
     ++dataCount;
+    mcc.dataEvent = true;
     return true;
   }
 
@@ -422,6 +464,48 @@ struct WifiAwdlBridge {
   }
 
   // ---- Ladder-side queries & event hooks ----
+  void setStaChannel(uint32_t freqMhz) { mcc.staFreq = freqMhz; }
+  void noteStaTraffic(uint32_t totalPkts, uint64_t nowMs)
+  {
+    if (!mcc.staTrafficInit) {
+      mcc.staTrafficInit = true;
+      mcc.staPktsBaseline = totalPkts;
+      mcc.staWindowStartMs = nowMs;
+      return;
+    }
+    const uint64_t elapsed = (nowMs > mcc.staWindowStartMs) ? (nowMs - mcc.staWindowStartMs) : 1ull;
+    const uint32_t delta = totalPkts - mcc.staPktsBaseline;
+    const bool busy = (elapsed <= kAwdlMccStaWindowMs)
+                          ? (delta >= kAwdlMccStaBusyPkts)
+                          : (uint64_t(delta) * kAwdlMccStaWindowMs >= uint64_t(kAwdlMccStaBusyPkts) * elapsed);
+    if (busy) mcc.staBusyUntilMs = nowMs + kAwdlMccStaHoldMs;
+    if (busy || elapsed > kAwdlMccStaWindowMs) {
+      mcc.staPktsBaseline = totalPkts;
+      mcc.staWindowStartMs = nowMs;
+    }
+  }
+  bool staTrafficBusy(uint64_t nowMs) const { return mcc.staFreq != 0u && mcc.staBusyUntilMs != 0u && nowMs < mcc.staBusyUntilMs; }
+  bool isCrossChannelMcc() const
+  {
+    return mcc.staFreq != 0u && activeFreq != 0u && mcc.staFreq != activeFreq &&
+           (mcc.staFreq >= 4900u) == (activeFreq >= 4900u);
+  }
+  bool awdlDataActive(uint64_t nowMs) const
+  {
+    return mcc.dataEvent || dataCount > 0u || dataWmiInFlight > 0u || hasRetryWaitSlot() ||
+           (mcc.lastDataMs != 0u && nowMs < mcc.lastDataMs + kAwdlSessionHoldMs);
+  }
+  bool shouldEnterMccQuiet(uint64_t nowMs) const
+  {
+    return isCrossChannelMcc() && !awdlDataActive(nowMs) && staTrafficBusy(nowMs) &&
+           nowMs >= mcc.quietBlockedUntilMs && mgmtInFlight == 0u && dataWmiInFlight == 0u && !hasRetryWaitSlot();
+  }
+  uint32_t effectiveSyncPeriodMs(uint32_t baseMs, uint64_t nowMs) const
+  {
+    return (isCrossChannelMcc() && !awdlDataActive(nowMs) && baseMs < kAwdlMccIdleSyncIntervalMs)
+               ? kAwdlMccIdleSyncIntervalMs
+               : baseMs;
+  }
   bool rxActive() const { return state == AwdlState::Running && vdevUp; }
   bool rxFilterDirty() const { return rxFilterMask != 0u; }
   bool hasFreeActionSlot() const
@@ -450,6 +534,7 @@ struct WifiAwdlBridge {
   }
   bool hasReadyTx() const
   {
+    if (state == AwdlState::MccQuiet) return awdlDataActive(lastStepMs);
     if (state != AwdlState::Running) return false;
     if (actionCount > 0 && hasFreeActionSlot()) return true;
     if (desiredSyncEnabled && mifTemplateLen >= 40 && nextMifTxMs == 0 && hasFreeActionSlot()) return true;
@@ -643,6 +728,7 @@ struct WifiAwdlBridge {
         if (awdlParseActionFrame(rx.frame, rx.bytes, av)) {
           if (macEquals(av.srcMac, activeSelfMac)) return true;
           ++stats.rx_action;
+          if (!macIsMulticast(rx.frame + 4)) mcc.dataEvent = true;
           if (io && io->onRxAction) {
             sm8750_wifi_awdl_rx_action meta{};
             meta.freq_mhz = rx.freq;
@@ -671,6 +757,7 @@ struct WifiAwdlBridge {
     return awdlForEachRxData(meta, frame, length, rxFilter(), [&](const AwdlRxData &view) {
       if (macEquals(view.srcMac, activeSelfMac)) return;
       ++stats.rx_data;
+      mcc.dataEvent = true;
       if (view.strippedRfc1042) ++stats.rx_rfc1042_stripped;
       if (view.fromAmsdu) ++rxAmsduSubframes;
       if (io.onRxData) {
@@ -700,6 +787,10 @@ struct WifiAwdlBridge {
   void step(const AwdlBridgeIo &io, uint64_t nowMs, uint64_t hostUs, const HttRx *htt)
   {
     lastStepMs = nowMs;
+    if (mcc.dataEvent || dataCount > 0u || dataWmiInFlight > 0u || hasRetryWaitSlot()) {
+      mcc.lastDataMs = nowMs;
+      mcc.dataEvent = false;
+    }
     if (!radioReady || !dmaReady || !io.sendWmi) return;
 
     // 1. Drain any new HTT peer map/unmap events into our deterministic peer table.
@@ -903,8 +994,13 @@ struct WifiAwdlBridge {
           return;
         }
       }
+      if (shouldEnterMccQuiet(nowMs)) {
+        enterState(AwdlState::MccPausing, nowMs);
+        return;
+      }
       // At most one WMI command per ladder turn so we never exhaust the 2-credit HTC endpoint.
       bool wmiUsed = processPeerCommands(io);
+      if (!wmiUsed) wmiUsed = stepMccPolicy(io, nowMs);
       if (!wmiUsed) wmiUsed = drainActions(io, nowMs, hostUs);
       if (!wmiUsed) wmiUsed = maybeSendMifTemplate(io, nowMs, hostUs);
       if (!wmiUsed) wmiUsed = maybeSendSyncTemplate(io, nowMs, hostUs);
@@ -977,6 +1073,76 @@ struct WifiAwdlBridge {
       stats.freq_mhz = activeFreq;
       enterState(AwdlState::Running, nowMs);
       if (io.onChannelChanged) io.onChannelChanged(io.ctx, activeFreq, activeChannel, activeBwMhz);
+      break;
+    }
+
+    case AwdlState::MccPausing: {
+      WmiWriter w;
+      const uint32_t n = (subStep == 0) ? assocBuildVdevDown(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId)
+                                        : assocBuildVdevStop(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId);
+      if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) {
+        if (stepTimedOut(nowMs)) enterState(AwdlState::TeardownPeers, nowMs);
+        return;
+      }
+      if (subStep == 0) { vdevUp = false; stats.vdev_up = 0; subStep = 1; stateEnteredMs = nowMs; return; }
+      stopEvtSeen = false;
+      vdevStarted = false;
+      enterState(AwdlState::WaitingMccPause, nowMs);
+      break;
+    }
+
+    case AwdlState::WaitingMccPause: {
+      if (!stopEvtSeen) {
+        if (stepTimedOut(nowMs)) enterState(AwdlState::TeardownPeers, nowMs);
+        return;
+      }
+      mcc.quietEnteredMs = nowMs;
+      ++mcc.quietCount;
+      mcc.appliedStaQuota = 0u;
+      mcc.quotaStaFreq = mcc.quotaAwdlFreq = mcc.appliedLatencyMs = mcc.latencyStaFreq = 0u;
+      enterState(AwdlState::MccQuiet, nowMs);
+      break;
+    }
+
+    case AwdlState::MccQuiet: {
+      if (!desiredEnabled || shuttingDown) { enterState(AwdlState::TeardownPeers, nowMs); return; }
+      if (configDirty) {
+        configDirty = false;
+        if (!macEquals(activeSelfMac, desiredSelfMac) || !macEquals(activeBssid, desiredBssid)) {
+          enterState(AwdlState::TeardownPeers, nowMs);
+          return;
+        }
+        activeFreq = desiredFreq; activeChannel = desiredChannel; activeBwMhz = desiredBwMhz;
+      }
+      (void)processPeerCommands(io);
+      const bool pulseDue = nowMs >= mcc.quietEnteredMs + kAwdlMccQuietMaxMs;
+      if (!awdlDataActive(nowMs) && isCrossChannelMcc() && staTrafficBusy(nowMs) && !pulseDue) return;
+      if (pulseDue && !awdlDataActive(nowMs)) { mcc.quietBlockedUntilMs = nowMs + kAwdlMccDiscoveryPulseMs; nextMifTxMs = 0; }
+      startRespSeen = false; startRespStatus = 0;
+      if (!sendVdevStart(io, activeFreq, activeChannel, activeBwMhz, false)) {
+        if (stepTimedOut(nowMs)) enterState(AwdlState::TeardownPeers, nowMs);
+        return;
+      }
+      vdevStarted = true; vdevStopConfirmed = false; ++stats.vdev_restarts;
+      enterState(AwdlState::WaitingMccResume, nowMs);
+      break;
+    }
+
+    case AwdlState::WaitingMccResume: {
+      if (!startRespSeen) {
+        if (stepTimedOut(nowMs)) { stats.last_start_status = kAwdlTxReasonTimeout; enterState(AwdlState::TeardownPeers, nowMs); }
+        return;
+      }
+      stats.last_start_status = startRespStatus;
+      if (startRespStatus != kWmiVdevStartOk) { enterState(AwdlState::TeardownPeers, nowMs); return; }
+      WmiWriter w;
+      const uint32_t n = assocBuildVdevUp(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, 1u, activeBssid);
+      if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) {
+        if (stepTimedOut(nowMs)) enterState(AwdlState::TeardownPeers, nowMs);
+        return;
+      }
+      vdevUp = true; stats.vdev_up = 1; stats.freq_mhz = activeFreq;
+      enterState(AwdlState::Running, nowMs);
       break;
     }
 
@@ -1162,6 +1328,9 @@ struct WifiAwdlBridge {
     activeFreq = 0;
     activeChannel = 0;
     vdevUp = false;
+    const uint32_t savedStaFreq = mcc.staFreq;
+    mcc = {};
+    mcc.staFreq = savedStaFreq;
     stats.vdev_up = 0;
     stats.freq_mhz = 0;
     stats.peers_active = 0;
@@ -1259,7 +1428,7 @@ struct WifiAwdlBridge {
     VdevStart st;
     st.vdevId = kAwdlVdevId;
     st.freq = freqMhz;
-    st.beaconIntervalTu = 100;   // Standard 100 TU cadence so WCN7860 MCC balances vdev 1 alongside en0 (vdev 0)
+    st.beaconIntervalTu = kAwdlVdevBeaconIntervalTu;
     st.dtimPeriod = 1;
     st.txStreams = chains;
     st.rxStreams = chains;
@@ -1522,6 +1691,46 @@ struct WifiAwdlBridge {
     return true;
   }
 
+  bool stepMccPolicy(const AwdlBridgeIo &io, uint64_t nowMs)
+  {
+    WmiWriter w;
+    if (!isCrossChannelMcc()) {
+      if (mcc.appliedLatencyMs && mcc.latencyStaFreq) {
+        const uint32_t n = assocBuildResmgrChanLatency(w, wmiScratch, sizeof wmiScratch, mcc.latencyStaFreq, 0u);
+        if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
+        mcc.appliedLatencyMs = mcc.latencyStaFreq = 0u;
+        mcc.appliedStaQuota = 0u; mcc.quotaStaFreq = mcc.quotaAwdlFreq = 0u; ++mcc.cmdsSent;
+        return true;
+      }
+      mcc.appliedStaQuota = 0u; mcc.quotaStaFreq = mcc.quotaAwdlFreq = 0u;
+      return false;
+    }
+    // Firmware ignores explicit MCC quota/latency while Adaptive OCS is enabled (qcacld wma_data.c).
+    if (!mcc.adaptiveOcsDisabled) {
+      const uint32_t n = assocBuildResmgrAdaptiveOcs(w, wmiScratch, sizeof wmiScratch, false, pdevId);
+      if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
+      mcc.adaptiveOcsDisabled = true; ++mcc.cmdsSent;
+      return true;
+    }
+    const bool active = awdlDataActive(nowMs);
+    const uint8_t wantQuota = active ? kAwdlMccActiveStaQuota : kAwdlMccIdleStaQuota;
+    const uint32_t wantLatency = active ? 0u : kAwdlMccIdleStaLatencyMs;
+    if (mcc.appliedStaQuota != wantQuota || mcc.quotaStaFreq != mcc.staFreq || mcc.quotaAwdlFreq != activeFreq) {
+      const uint32_t n = assocBuildResmgrChanTimeQuota(w, wmiScratch, sizeof wmiScratch, mcc.staFreq, wantQuota, activeFreq);
+      if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
+      mcc.appliedStaQuota = wantQuota; mcc.quotaStaFreq = mcc.staFreq; mcc.quotaAwdlFreq = activeFreq; ++mcc.cmdsSent;
+      return true;
+    }
+    if (mcc.appliedLatencyMs != wantLatency || (wantLatency && mcc.latencyStaFreq != mcc.staFreq)) {
+      const uint32_t targetFreq = wantLatency ? mcc.staFreq : (mcc.latencyStaFreq ? mcc.latencyStaFreq : mcc.staFreq);
+      const uint32_t n = assocBuildResmgrChanLatency(w, wmiScratch, sizeof wmiScratch, targetFreq, wantLatency);
+      if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
+      mcc.appliedLatencyMs = wantLatency; mcc.latencyStaFreq = wantLatency ? mcc.staFreq : 0u; ++mcc.cmdsSent;
+      return true;
+    }
+    return false;
+  }
+
   bool maybeSendMifTemplate(const AwdlBridgeIo &io, uint64_t nowMs, uint64_t hostUs)
   {
     if (!desiredSyncEnabled || mifTemplateLen < 40 || nowMs < nextMifTxMs) return false;
@@ -1533,8 +1742,12 @@ struct WifiAwdlBridge {
     stampAwdlActionTiming(txScratch, mifTemplateLen, nextSeq, hostUs);
     if (!submitMgmtFrame(io, txScratch, mifTemplateLen, activeFreq, nowMs)) return false;
     mgmtSeq = nextSeq;
-    nextMifTxMs = nowMs + mifIntervalMs;
-    if (nextSyncTxMs <= nowMs) nextSyncTxMs = nowMs + (mifIntervalMs / 2u);
+    nextMifTxMs = nowMs + effectiveSyncPeriodMs(mifIntervalMs, nowMs);
+    if (isCrossChannelMcc()) {
+      if (syncTemplateLen >= 40u) nextSyncTxMs = nowMs;
+    } else if (nextSyncTxMs <= nowMs) {
+      nextSyncTxMs = nowMs + (mifIntervalMs / 2u);
+    }
     return true;
   }
 
@@ -1549,7 +1762,7 @@ struct WifiAwdlBridge {
     stampAwdlActionTiming(txScratch, syncTemplateLen, nextSeq, hostUs);
     if (!submitMgmtFrame(io, txScratch, syncTemplateLen, activeFreq, nowMs)) return false;
     mgmtSeq = nextSeq;
-    nextSyncTxMs = nowMs + syncIntervalMs;
+    nextSyncTxMs = nowMs + effectiveSyncPeriodMs(syncIntervalMs, nowMs);
     return true;
   }
 

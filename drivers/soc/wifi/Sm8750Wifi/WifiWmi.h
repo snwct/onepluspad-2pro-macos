@@ -137,7 +137,7 @@ struct WmiServiceReady {
   uint32_t fwBuild = 0, phyCapability = 0, rfChains = 0, htCaps = 0, vhtCaps = 0, sysCaps = 0, memRequests = 0,
            scanChannels = 0, boardId = 0, supportedMacs = 0, dbsHwModes = 0, chainMask = 0, defaultHwMode = 0;
   uint32_t serviceBitmap[4] = {};
-  bool bitmapSeen = false, heBitmapSeen = false, he = false;
+  bool bitmapSeen = false, heBitmapSeen = false, he = false, adaptiveOcs = false;
   HeRadio heRadio;
   uint32_t hwMode = 0, phyMap = 0, hwModeConfig = 0;
   uint32_t regCap1 = 0, regCap2 = 0, regModes = 0;
@@ -171,6 +171,7 @@ inline bool wmiParseServiceReady(WmiServiceReady &out, const uint8_t *payload, u
   // WMI_SERVICE_READY encodes 4 bits per 32-bit word (ath12k_wmi_service_bitmap_copy, wmi.c:679).
   out.heBitmapSeen = bitmap && bitmapSize >= 32 * 4;
   out.he = out.heBitmapSeen && (wmiGet(bitmap, kWmiSvc11ax / 4) & (1u << (kWmiSvc11ax % 4)));
+  out.adaptiveOcs = out.heBitmapSeen && (wmiGet(bitmap, kWmiSvcAdaptiveOcs / 4) & (1u << (kWmiSvcAdaptiveOcs % 4)));
   if (bitmap && bitmapSize >= 16) {
     for (unsigned i = 0; i < 4; ++i) out.serviceBitmap[i] = wmiGet(bitmap, i);
     out.bitmapSeen = true;

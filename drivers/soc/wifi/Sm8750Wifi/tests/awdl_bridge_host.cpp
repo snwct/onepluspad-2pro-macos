@@ -963,6 +963,247 @@ static void testUnicastNoAckRetryAndAmsduRx()
   std::free(mem);
 }
 
+static void testMccGovernanceAndQuietMode()
+{
+  // 1. Verify exact wire layout of WMI Resource Manager commands (ADAPTIVE_OCS, SET_CHAN_TIME_QUOTA, SET_CHAN_LATENCY).
+  {
+    WmiWriter w;
+    uint8_t buf[64] = {};
+    const uint32_t nOcs = assocBuildResmgrAdaptiveOcs(w, buf, sizeof buf, false, kWmiPdevIdSoc);
+    assert(nOcs == 16u && wmiGet(buf, 0) == kWmiCmdResmgrAdaptiveOcs);
+    assert(wmiGet(buf, 1) == ((kWmiTagResmgrAdaptiveOcsCmd << 16) | 8u));
+    assert(wmiGet(buf, 2) == 0u && wmiGet(buf, 3) == kWmiPdevIdSoc);
+
+    const uint32_t nQuota = assocBuildResmgrChanTimeQuota(w, buf, sizeof buf, 5180u, 95u, 5745u);
+    assert(nQuota == 32u && wmiGet(buf, 0) == kWmiCmdResmgrSetChanTimeQuota);
+    assert(wmiGet(buf, 1) == ((kWmiTagResmgrSetChanTimeQuotaCmd << 16) | 4u) && wmiGet(buf, 2) == 2u);
+    assert(wmiGet(buf, 3) == ((kWmiTagArrayByte << 16) | 16u));
+    assert(wmiGet(buf, 4) == 5180u && wmiGet(buf, 5) == kWmiMccMaxQuota);
+    assert(wmiGet(buf, 6) == 5745u && wmiGet(buf, 7) == kWmiMccMinQuota);
+    assert(assocBuildResmgrChanTimeQuota(w, buf, sizeof buf, 5745u, 80u, 5745u) == 0u);
+
+    const uint32_t nLat = assocBuildResmgrChanLatency(w, buf, sizeof buf, 5180u, 10u);
+    assert(nLat == 24u && wmiGet(buf, 0) == kWmiCmdResmgrSetChanLatency);
+    assert(wmiGet(buf, 1) == ((kWmiTagResmgrSetChanLatencyCmd << 16) | 4u) && wmiGet(buf, 2) == 1u);
+    assert(wmiGet(buf, 4) == 5180u && wmiGet(buf, 5) == kWmiMccMinLatencyMs);
+    assert(assocBuildResmgrChanLatency(w, buf, sizeof buf, 5180u, 0u) == 24u && wmiGet(buf, 5) == 0u);
+  }
+
+  // 2. Verify WMI_SERVICE_READY adaptiveOcs service bit parsing (bit 39 -> word 9 bit 3).
+  {
+    WmiWriter w;
+    uint8_t ev[256] = {};
+    wmiBegin(w, ev, sizeof ev, kWmiEvtServiceReady);
+    (void)wmiStruct(w, kWmiTagServiceReadyEvent, 20);
+    uint8_t *bm = wmiTlv(w, kWmiTagArrayUint32, 32 * 4);
+    assert(bm);
+    wmiPut(bm, kWmiSvcAdaptiveOcs / 4, 1u << (kWmiSvcAdaptiveOcs % 4));
+    const uint32_t len = wmiEnd(w);
+    WmiServiceReady sr;
+    assert(wmiParseServiceReady(sr, ev + 4, len - 4) && sr.adaptiveOcs && !sr.he);
+  }
+
+  // 3. Drive WifiAwdlBridge across DBS, SCC, idle MCC (80/20 + 30 ms, 200 TU BI, 384 ms co-located sync),
+  //    active session (50/50 + 0 ms), and traffic-aware MccQuiet pause / 6 s discovery pulse / AWDL wake.
+  void *mem = std::aligned_alloc(4096, 2u << 20);
+  assert(mem);
+  std::memset(mem, 0, 2u << 20);
+  Arena arena{};
+  arenaInit(arena, static_cast<uint8_t *>(mem), 0x85000000ull, 2u << 20);
+
+  auto *bridge = new WifiAwdlBridge();
+  MockRadio radio;
+  HttRx htt;
+  AwdlBridgeIo io{};
+  io.ctx = &radio;
+  io.sendWmi = MockRadio::sendWmi;
+  io.onChannelChanged = MockRadio::onChan;
+  io.setRxFilter = MockRadio::setRxFilter;
+  assert(bridge->initDma(arena));
+  bridge->setRadioReady(true, 2, 0);
+
+  const uint8_t selfMac[6] = {0x02, 0x51, 0x52, 0x53, 0x54, 0x55};
+  const uint8_t peerMac[6] = {0x02, 0x61, 0x62, 0x63, 0x64, 0x65};
+  sm8750_wifi_awdl_config cfg{};
+  cfg.enabled = 1;
+  cfg.master_channel = 149;
+  cfg.sync_enabled = 1;
+  cfg.bw_mhz = 80;
+  macCopy(cfg.self_mac, selfMac);
+  macCopy(cfg.bssid, kAwdlDefaultBssid);
+  bridge->setDesiredConfig(cfg);
+
+  uint8_t psf[48] = {};
+  psf[0] = 0xd0u;
+  psf[24] = kAwdlActionCategoryVendor;
+  psf[25] = 0x00u; psf[26] = 0x17u; psf[27] = 0xf2u; psf[28] = kAwdlActionType;
+  psf[29] = kAwdlActionVersion; psf[30] = kAwdlActionSubtypePsf;
+  uint8_t mif[96] = {};
+  mif[0] = 0xd0u;
+  mif[24] = kAwdlActionCategoryVendor;
+  mif[25] = 0x00u; mif[26] = 0x17u; mif[27] = 0xf2u; mif[28] = kAwdlActionType;
+  mif[29] = kAwdlActionVersion; mif[30] = kAwdlActionSubtypeMif;
+  mif[40] = 0x04u; mif[41] = 39u;
+  bridge->setSyncTemplate(psf, sizeof psf, 100);
+  bridge->setMifTemplate(mif, sizeof mif, 100);
+
+  uint64_t t = 10000;
+  auto tick = [&](uint64_t dt = 1) {
+    t += dt;
+    radio.wmiPerStep = 0;
+    bridge->step(io, t, t * 1000, &htt);
+  };
+  auto completeAllMgmt = [&]() {
+    for (uint32_t i = 0; i < kAwdlMgmtBufCount; ++i) {
+      if (bridge->mgmtSlots[i].busy && !bridge->mgmtSlots[i].retryWait) {
+        WmiWriter cw;
+        uint8_t ev[64] = {};
+        wmiBegin(cw, ev, sizeof ev, kWmiEvtMgmtTxCompletion);
+        uint8_t *p = wmiStruct(cw, kWmiTagMgmtTxComplEvent, 5);
+        wmiPut(p, 0, bridge->mgmtSlots[i].descId);
+        wmiPut(p, 1, kWmiMgmtTxStatusOk);
+        const uint32_t elen = wmiEnd(cw);
+        assert(bridge->onWmiEvent(kWmiEvtMgmtTxCompletion, ev + 4, elen - 4, t * 1000, &io, t));
+      }
+    }
+  };
+  auto feedVdevStopped = [&]() {
+    WmiWriter sw;
+    uint8_t ev[32] = {};
+    wmiBegin(sw, ev, sizeof ev, kWmiEvtVdevStopped);
+    uint8_t *p = wmiStruct(sw, kWmiTagVdevStoppedEvent, 1);
+    wmiPut(p, 0, kAwdlVdevId);
+    const uint32_t elen = wmiEnd(sw);
+    assert(bridge->onWmiEvent(kWmiEvtVdevStopped, ev + 4, elen - 4, t * 1000, &io, t));
+  };
+
+  for (int i = 0; i < 20 && bridge->state != AwdlState::WaitingBssMap; ++i) tick();
+  pushHttPeer(htt, false, kAwdlVdevId, 10, 0x100, 0x1, kAwdlDefaultBssid);
+  for (int i = 0; i < 10 && bridge->state != AwdlState::WaitingStartResp; ++i) tick();
+  bool sawVdevStart200 = false;
+  for (const auto &pkt : radio.wmiPayloads) {
+    if (pkt.size() >= 20 && wmiGet(pkt.data(), 0) == kWmiCmdVdevStart)
+      sawVdevStart200 = (wmiGet(pkt.data(), 4) == kAwdlVdevBeaconIntervalTu);
+  }
+  assert(sawVdevStart200);
+  feedVdevStartResp(*bridge, kAwdlVdevId, 0, t * 1000);
+  for (int i = 0; i < 10 && bridge->state != AwdlState::Running; ++i) tick();
+
+  // DBS (2.4 GHz + 5 GHz) and SCC (5745 + 5745) are not cross-channel MCC.
+  bridge->setStaChannel(2412u);
+  assert(!bridge->isCrossChannelMcc());
+  bridge->setStaChannel(5745u);
+  assert(!bridge->isCrossChannelMcc());
+  tick();
+  assert(bridge->mcc.cmdsSent == 0u);
+  completeAllMgmt();
+
+  // Cross-channel 5 GHz MCC (5180 vs 5745): ADAPTIVE_OCS(0), QUOTA(80/20), LATENCY(30 ms).
+  bridge->setStaChannel(5180u);
+  assert(bridge->isCrossChannelMcc());
+  const size_t baseCmds = radio.wmiCmds.size();
+  tick(1); tick(1); tick(1);
+  assert(radio.maxWmiPerStep <= 1u && radio.wmiCmds.size() == baseCmds + 3u);
+  assert(radio.wmiCmds[baseCmds + 0] == kWmiCmdResmgrAdaptiveOcs && wmiGet(radio.wmiPayloads[baseCmds + 0].data(), 2) == 0u);
+  assert(radio.wmiCmds[baseCmds + 1] == kWmiCmdResmgrSetChanTimeQuota && wmiGet(radio.wmiPayloads[baseCmds + 1].data(), 5) == kAwdlMccIdleStaQuota);
+  assert(radio.wmiCmds[baseCmds + 2] == kWmiCmdResmgrSetChanLatency && wmiGet(radio.wmiPayloads[baseCmds + 2].data(), 5) == kAwdlMccIdleStaLatencyMs);
+  assert(bridge->mcc.adaptiveOcsDisabled && bridge->mcc.appliedStaQuota == kAwdlMccIdleStaQuota &&
+         bridge->mcc.appliedLatencyMs == kAwdlMccIdleStaLatencyMs);
+
+  // Co-located MIF + PSF at 384 ms during idle MCC.
+  bridge->nextMifTxMs = t + 1;
+  bridge->nextSyncTxMs = t + 100;
+  tick(1);
+  assert(bridge->lastMgmtTxLen == sizeof mif && bridge->nextMifTxMs == t + kAwdlMccIdleSyncIntervalMs && bridge->nextSyncTxMs == t);
+  tick(1);
+  assert(bridge->lastMgmtTxLen == sizeof psf && bridge->nextSyncTxMs == t + kAwdlMccIdleSyncIntervalMs);
+  completeAllMgmt();
+
+  // Same-length MIF refresh does not wake active quota; length change shifts to 50/50 + latency 0.
+  const uint64_t savedNextMif = bridge->nextMifTxMs;
+  mif[90] = 0x55u;
+  bridge->setMifTemplate(mif, sizeof mif, 100);
+  assert(bridge->nextMifTxMs == savedNextMif && !bridge->awdlDataActive(t));
+  uint8_t largerMif[128] = {};
+  std::memcpy(largerMif, mif, sizeof mif);
+  bridge->setMifTemplate(largerMif, sizeof largerMif, 100);
+  tick(1); tick(1);
+  assert(bridge->mcc.appliedStaQuota == kAwdlMccActiveStaQuota && bridge->mcc.appliedLatencyMs == 0u);
+  completeAllMgmt();
+
+  // After 10 s hold, quota returns to 80/20 + 30 ms.
+  tick(kAwdlSessionHoldMs); tick(1);
+  assert(bridge->mcc.appliedStaQuota == kAwdlMccIdleStaQuota && bridge->mcc.appliedLatencyMs == kAwdlMccIdleStaLatencyMs);
+
+  // Low STA traffic (< 32 pkts/250 ms or 40 pkts/1000 ms) stays Running.
+  uint32_t staPkts = 1000u;
+  bridge->noteStaTraffic(staPkts, t);
+  staPkts += 40u;
+  bridge->noteStaTraffic(staPkts, t + 1000u);
+  tick(1000u);
+  assert(bridge->state == AwdlState::Running && !bridge->staTrafficBusy(t));
+
+  // STA burst (>= 32 pkts in <= 250 ms) enters MccQuiet without deleting vdev/peer.
+  completeAllMgmt();
+  staPkts += kAwdlMccStaBusyPkts;
+  bridge->noteStaTraffic(staPkts, t);
+  tick(1); assert(bridge->state == AwdlState::MccPausing);
+  tick(1); tick(1); assert(bridge->state == AwdlState::WaitingMccPause);
+  feedVdevStopped();
+  tick(1);
+  assert(bridge->state == AwdlState::MccQuiet && !bridge->vdevUp && !bridge->vdevStarted && bridge->vdevCreated);
+  assert(bridge->mcc.quietCount == 1u);
+
+  // Sustained 128+ pkts/s stays in MccQuiet until 6 s discovery pulse, pulses 384 ms, then pauses again.
+  for (uint32_t s = 0; s < 5u; ++s) {
+    t += 1000u;
+    staPkts += 4u * kAwdlMccStaBusyPkts;
+    bridge->noteStaTraffic(staPkts, t);
+    radio.wmiPerStep = 0;
+    bridge->step(io, t, t * 1000, &htt);
+    assert(bridge->state == AwdlState::MccQuiet);
+  }
+  t += 1100u;
+  staPkts += 5u * kAwdlMccStaBusyPkts;
+  bridge->noteStaTraffic(staPkts, t);
+  radio.wmiPerStep = 0;
+  bridge->step(io, t, t * 1000, &htt);
+  assert(bridge->state == AwdlState::WaitingMccResume);
+  feedVdevStartResp(*bridge, kAwdlVdevId, 0, t * 1000);
+  tick(1);
+  assert(bridge->state == AwdlState::Running && bridge->vdevUp && bridge->nextMifTxMs == 0u);
+  tick(100u);
+  assert(bridge->state == AwdlState::Running);
+  completeAllMgmt();
+  staPkts += kAwdlMccStaBusyPkts;
+  bridge->noteStaTraffic(staPkts, t + kAwdlMccDiscoveryPulseMs);
+  tick(kAwdlMccDiscoveryPulseMs);
+  assert(bridge->state == AwdlState::MccPausing);
+  tick(1); tick(1); feedVdevStopped(); tick(1);
+  assert(bridge->state == AwdlState::MccQuiet && bridge->mcc.quietCount == 2u);
+
+  // Enqueuing AWDL data while in MccQuiet sets hasReadyTx() and immediately wakes Running + 50/50.
+  const uint8_t payload[16] = {1, 2, 3, 4};
+  assert(bridge->enqueueData(peerMac, 0x86ddu, payload, sizeof payload) && bridge->hasReadyTx());
+  tick(1); assert(bridge->state == AwdlState::WaitingMccResume);
+  feedVdevStartResp(*bridge, kAwdlVdevId, 0, t * 1000);
+  tick(1);
+  assert(bridge->state == AwdlState::Running && bridge->vdevUp);
+  for (int i = 0; i < 6 && (bridge->dataCount > 0u || bridge->mcc.appliedLatencyMs != 0u); ++i) tick(1);
+  assert(bridge->mcc.appliedStaQuota == kAwdlMccActiveStaQuota && bridge->dataCount == 0u);
+  completeAllMgmt();
+
+  // Decay back to idle, then leave cross-channel MCC -> clears STA latency to 0.
+  tick(kAwdlSessionHoldMs + 1u); tick(1); tick(1);
+  assert(bridge->mcc.appliedLatencyMs == kAwdlMccIdleStaLatencyMs);
+  bridge->setStaChannel(5745u);
+  tick(1);
+  assert(bridge->mcc.appliedLatencyMs == 0u && bridge->mcc.appliedStaQuota == 0u);
+
+  delete bridge;
+  std::free(mem);
+}
+
 }  // namespace
 
 int main()
@@ -973,6 +1214,7 @@ int main()
   testAuditSafetyGuards();
   testMifTemplateSchedule();
   testUnicastNoAckRetryAndAmsduRx();
-  std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, A-MSDU RX, RX filter retry, timeouts, audit guards, and teardown PASS");
+  testMccGovernanceAndQuietMode();
+  std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, A-MSDU RX, RX filter retry, timeouts, audit guards, MCC governance, and teardown PASS");
   return 0;
 }
