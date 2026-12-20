@@ -157,11 +157,11 @@ def files(settings, originals):
     verifier = hashlib.pbkdf2_hmac('sha512', password, salt, rounds, 128)
     shadow = plistlib.dumps({'SALTED-SHA512-PBKDF2': dict(entropy=verifier, iterations=rounds, salt=salt)},
                             fmt=plistlib.FMT_BINARY)
-    # DisabledTags keeps the default account on the shadow hash alone; the software SecureToken (KeyStoreStandIn aks_fv_*)
-    # serves accounts created later in System Settings.
+    # Omit ;DisabledTags;SecureToken so opendirectoryd (PlistFile.bundle) grants a software SecureToken via
+    # KeyStoreStandIn aks_fv_* on authentication, matching accounts created in System Settings.
     record = dict(name=[name], realname=[name], uid=[str(uid)], gid=['20'], home=['/' + home],
                   shell=['/bin/zsh'], generateduid=[str(uuid.uuid4()).upper()], passwd=['********'],
-                  authentication_authority=[';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>', ';DisabledTags;SecureToken'],
+                  authentication_authority=[';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>'],
                   ShadowHashData=[shadow])
     yield updated(f'{USERS}/{name}.plist', record, 0o600)
     # The account's own overrides, as `launchctl disable gui/501/...` records them.

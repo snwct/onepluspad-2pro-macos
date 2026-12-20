@@ -110,6 +110,12 @@ class NativeDefaults(unittest.TestCase):
         self.assertIn('/usr/bin/defaults delete "$bt" ScanEnhancements', links)
         self.assertIn('/usr/bin/defaults write "$bt" GATT -dict-add MTU -int 512', links)
 
+    def test_seeded_account_allows_software_securetoken(self):
+        entries = seeded(auto_login=True)
+        auth = entries[ACCOUNT][0]['authentication_authority']
+        self.assertIn(';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>', auth)
+        self.assertNotIn(';DisabledTags;SecureToken', auth)
+
 
 class ScreenLock(unittest.TestCase):
     def assertForcesNothing(self, entries):
