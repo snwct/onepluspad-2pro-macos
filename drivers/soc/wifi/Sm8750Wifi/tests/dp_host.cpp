@@ -119,7 +119,7 @@ int main()
   CHECK(kRxRefillEntries == 8192 && kRxMacBufEntries == 4096 && kRxErrDstEntries == 1024);
   CHECK(kDpTclEntries == 512 && kDpTxCompEntries == 1024 && kDpReoEntries == 2048);
   CHECK(kDpReoExcEntries == 128 && kDpRelEntries == 16384 && kDpIdleEntries == 32768 && kDpTxBuffers == 1023);
-  CHECK(kDpLinkReturnEntries == 64 && dp.linkReturn.entries == 64 && dp.linkReturn.words == 8);
+  CHECK(kDpLinkReturnEntries == 512 && dp.linkReturn.entries == 512 && dp.linkReturn.words == 8);
   CHECK(httUsed == 17264640u && arena.used == 27260928u && arena.used < kDmaWindowBytesL5);
   CHECK(dp.planned && dp.linkDescs == kDpIdleEntries - 1);
   CHECK((dp.linkBus & 127) == 0);

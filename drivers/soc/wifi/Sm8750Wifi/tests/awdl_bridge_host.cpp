@@ -963,6 +963,167 @@ static void testUnicastNoAckRetryAndAmsduRx()
   std::free(mem);
 }
 
+static void testIdleAwdlRxFilterAndMifDedup()
+{
+  void *mem = std::aligned_alloc(4096, 2u << 20);
+  assert(mem);
+  std::memset(mem, 0, 2u << 20);
+  Arena arena{};
+  arenaInit(arena, static_cast<uint8_t *>(mem), 0x85000000ull, 2u << 20);
+
+  auto *bridge = new WifiAwdlBridge();
+  MockRadio radio;
+  HttRx htt;
+  uint32_t rxActions = 0;
+  struct Ctx {
+    MockRadio *radio;
+    uint32_t *rxActions;
+  } ctx{&radio, &rxActions};
+  AwdlBridgeIo io{};
+  io.ctx = &ctx;
+  io.sendWmi = [](void *c, const uint8_t *buf, uint32_t len) {
+    return MockRadio::sendWmi(static_cast<Ctx *>(c)->radio, buf, len);
+  };
+  io.onChannelChanged = [](void *c, uint32_t freq, uint8_t ch, uint8_t bw) {
+    MockRadio::onChan(static_cast<Ctx *>(c)->radio, freq, ch, bw);
+  };
+  io.setRxFilter = [](void *c, uint32_t r, bool on) {
+    return MockRadio::setRxFilter(static_cast<Ctx *>(c)->radio, r, on);
+  };
+  io.onRxAction = [](void *c, const sm8750_wifi_awdl_rx_action *, const uint8_t *, uint32_t) {
+    ++(*static_cast<Ctx *>(c)->rxActions);
+  };
+
+  assert(bridge->initDma(arena));
+  bridge->setRadioReady(true, 2, 0);
+
+  const uint8_t selfMac[6] = {0x02, 0x51, 0x52, 0x53, 0x54, 0x55};
+  const uint8_t peerMac[6] = {0x02, 0x61, 0x62, 0x63, 0x64, 0x65};
+  const uint8_t bcastMac[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+  sm8750_wifi_awdl_config cfg{};
+  cfg.enabled = 1;
+  cfg.master_channel = 149;
+  cfg.sync_enabled = 1;
+  cfg.bw_mhz = 80;
+  macCopy(cfg.self_mac, selfMac);
+  macCopy(cfg.bssid, kAwdlDefaultBssid);
+  bridge->setDesiredConfig(cfg);
+
+  uint8_t mif[96] = {};
+  mif[0] = 0xd0u;
+  mif[24] = kAwdlActionCategoryVendor;
+  mif[25] = 0x00u; mif[26] = 0x17u; mif[27] = 0xf2u; mif[28] = kAwdlActionType;
+  mif[29] = kAwdlActionVersion; mif[30] = kAwdlActionSubtypeMif;
+  mif[40] = 0x04u; mif[41] = 39u;
+  bridge->setMifTemplate(mif, sizeof mif, 100);
+
+  uint64_t t = 10000;
+  auto tick = [&](uint64_t dt = 1) {
+    t += dt;
+    radio.wmiPerStep = 0;
+    bridge->step(io, t, t * 1000, &htt);
+  };
+  auto completeAllMgmt = [&]() {
+    for (uint32_t i = 0; i < kAwdlMgmtBufCount; ++i) {
+      if (bridge->mgmtSlots[i].busy && !bridge->mgmtSlots[i].retryWait) {
+        WmiWriter cw;
+        uint8_t ev[64] = {};
+        wmiBegin(cw, ev, sizeof ev, kWmiEvtMgmtTxCompletion);
+        uint8_t *p = wmiStruct(cw, kWmiTagMgmtTxComplEvent, 5);
+        wmiPut(p, 0, bridge->mgmtSlots[i].descId);
+        wmiPut(p, 1, kWmiMgmtTxStatusOk);
+        const uint32_t elen = wmiEnd(cw);
+        assert(bridge->onWmiEvent(kWmiEvtMgmtTxCompletion, ev + 4, elen - 4, t * 1000, &io, t));
+      }
+    }
+  };
+
+  for (int i = 0; i < 20 && bridge->state != AwdlState::WaitingBssMap; ++i) tick();
+  pushHttPeer(htt, false, kAwdlVdevId, 10, 0x100, 0x1, kAwdlDefaultBssid);
+  for (int i = 0; i < 10 && bridge->state != AwdlState::WaitingStartResp; ++i) tick();
+  feedVdevStartResp(*bridge, kAwdlVdevId, 0, t * 1000);
+  for (int i = 0; i < 10 && bridge->state != AwdlState::Running; ++i) tick();
+  // Unassociated (staFreq == 0) keeps MD/MO data filters enabled.
+  assert(bridge->state == AwdlState::Running && bridge->rxFilterMask == kAwdlRxFilterAllRadios);
+
+  // Associating STA while AWDL is idle discovery drops rxf to 0x0 (preserving en0 hardware REO2SW1)
+  // while keeping mgmtRxActive() true so broadcast PSF/MIF Action frames still arrive on WMI_MGMT_RX.
+  bridge->setStaChannel(5180u);
+  tick(1);
+  assert(bridge->rxFilterMask == 0u && radio.rxFilterApplied == 0u && !bridge->rxActive() && bridge->mgmtRxActive());
+  completeAllMgmt();
+
+  auto feedMgmtAction = [&](const uint8_t da[6]) {
+    uint8_t frame[48] = {};
+    frame[0] = 0xd0u;
+    macCopy(frame + 4, da);
+    macCopy(frame + 10, peerMac);
+    macCopy(frame + 16, kAwdlDefaultBssid);
+    frame[24] = kAwdlActionCategoryVendor;
+    frame[25] = 0x00u; frame[26] = 0x17u; frame[27] = 0xf2u; frame[28] = kAwdlActionType;
+    frame[29] = kAwdlActionVersion; frame[30] = kAwdlActionSubtypePsf;
+    WmiWriter w;
+    uint8_t ev[256] = {};
+    wmiBegin(w, ev, sizeof ev, kWmiEvtMgmtRx);
+    uint8_t *hdr = wmiStruct(w, kWmiTagMgmtRxHeader, 17);
+    wmiPut(hdr, 0, 149u);
+    wmiPut(hdr, 4, uint32_t(sizeof frame));
+    wmiPut(hdr, 16, 5745u);
+    uint8_t *raw = wmiTlv(w, kWmiTagArrayByte, sizeof frame);
+    std::memcpy(raw, frame, sizeof frame);
+    const uint32_t elen = wmiEnd(w);
+    assert(bridge->onWmiEvent(kWmiEvtMgmtRx, ev + 4, elen - 4, t * 1000, &io, t));
+  };
+
+  // Broadcast AWDL discovery Action is delivered while rxf==0 and does NOT arm rxf=0x3.
+  feedMgmtAction(bcastMac);
+  assert(rxActions == 1u);
+  tick(1);
+  assert(bridge->rxFilterMask == 0u);
+
+  // Same-length periodic MIF refresh while STA is associated must NOT reset nextMifTxMs or turn rxf on.
+  bridge->nextMifTxMs = t + 200u;
+  mif[90] = 0x55u;
+  bridge->setMifTemplate(mif, sizeof mif, 100);
+  assert(bridge->nextMifTxMs == t + 200u && !bridge->awdlDataActive(t));
+  tick(1);
+  assert(bridge->rxFilterMask == 0u);
+
+  // Changing MIF length (e.g. DNS-SD ServiceResponse added) resets nextMifTxMs and enables rxf=0x3 immediately.
+  uint8_t largerMif[128] = {};
+  std::memcpy(largerMif, mif, sizeof mif);
+  bridge->setMifTemplate(largerMif, sizeof largerMif, 100);
+  assert(bridge->nextMifTxMs == 0u && bridge->awdlDataActive(t));
+  tick(1);
+  assert(bridge->rxFilterMask == kAwdlRxFilterAllRadios && radio.rxFilterApplied == kAwdlRxFilterAllRadios &&
+         bridge->rxActive());
+  completeAllMgmt();
+
+  // After kAwdlSessionHoldMs (10 s) without AWDL session activity, rxf returns to 0x0.
+  tick(kAwdlSessionHoldMs - 10u);
+  assert(bridge->rxFilterMask == kAwdlRxFilterAllRadios);
+  tick(10u);
+  assert(bridge->rxFilterMask == 0u && radio.rxFilterApplied == 0u && !bridge->rxActive());
+
+  // Unicast incoming AWDL Action immediately re-enables rxf=0x3.
+  feedMgmtAction(selfMac);
+  assert(rxActions == 2u);
+  tick(1);
+  assert(bridge->rxFilterMask == kAwdlRxFilterAllRadios && bridge->rxActive());
+
+  // Decay back to 0x0, then verify enqueueData immediately enables rxf=0x3.
+  tick(kAwdlSessionHoldMs + 1u);
+  assert(bridge->rxFilterMask == 0u);
+  const uint8_t payload[16] = {1, 2, 3, 4};
+  assert(bridge->enqueueData(peerMac, 0x86ddu, payload, sizeof payload));
+  tick(1);
+  assert(bridge->rxFilterMask == kAwdlRxFilterAllRadios && bridge->rxActive());
+  completeAllMgmt();
+
+  delete bridge;
+  std::free(mem);
+}
+
 }  // namespace
 
 int main()
@@ -973,6 +1134,7 @@ int main()
   testAuditSafetyGuards();
   testMifTemplateSchedule();
   testUnicastNoAckRetryAndAmsduRx();
-  std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, A-MSDU RX, RX filter retry, timeouts, audit guards, and teardown PASS");
+  testIdleAwdlRxFilterAndMifDedup();
+  std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, A-MSDU RX, RX filter retry, timeouts, audit guards, idle REO filter, and teardown PASS");
   return 0;
 }

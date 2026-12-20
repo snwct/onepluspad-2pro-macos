@@ -5154,6 +5154,8 @@ AwdlBridgeIo awdlBridgeIo()
 __attribute__((noinline)) bool awdlWmiEvent(uint32_t id, const uint8_t *payload, uint32_t length, uint64_t now)
 {
   if (!gAwdlBridge) return false;
+  const uint32_t staFreq = (gL8.live && gSta.vdevUp && gSta.choice.found) ? gSta.choice.freq : 0u;
+  gAwdlBridge->setStaChannel(staFreq);
   const AwdlBridgeIo io = awdlBridgeIo();
   return gAwdlBridge->onWmiEvent(id, payload, length, nowUs(), &io, now);
 }
@@ -5210,9 +5212,9 @@ __attribute__((noinline)) void awdlPublishProperty(IOService *owner, uint64_t no
   gAwdlLastPropState = st;
   gAwdlLastPropMs = now;
   const sm8750_wifi_awdl_stats &s = gAwdlBridge->stats;
-  char line[416];
+  char line[448];
   snprintf(line, sizeof line,
-           "state=%u.%u up=%u type=%u freq=%u st=%u peers=%u tsf=%u rx_act=%u tx_act=%u/%u(to=%u,st=%u) rx_data=%u(snap=%u,amsdu=%u) tx_data=%u/%u(ok=%u,er=%u,rt=%u,fw=%u,r=%#x) td=%u rxf=%#x dp=rxd:%u/reo:%u/err:%u/rxe:%u ed=%u/%u/%u(c=%u/%u,p=%u,e=%u,d=%u,l=%u,i13=%#x,fc=%#x) lr=%u/%u",
+           "state=%u.%u up=%u type=%u freq=%u st=%u peers=%u tsf=%u rx_act=%u tx_act=%u/%u(to=%u,st=%u) rx_data=%u(snap=%u,amsdu=%u) tx_data=%u/%u(ok=%u,er=%u,rt=%u,fw=%u,r=%#x) td=%u rxf=%#x dp=rxd:%u/reo:%u/err:%u/rxe:%u ed=%u/%u/%u(c=%u/%u,p=%u,e=%u,d=%u,l=%u,i13=%#x,fc=%#x) lr=%u/%u reo_rx=%u",
            st, unsigned(gAwdlBridge->subStep), s.vdev_up, s.vdev_type, s.freq_mhz, s.last_start_status, s.peers_active,
            s.hw_tsf_seen, s.rx_action, s.tx_action_ok, s.tx_action_err, s.tx_action_timeout, s.last_tx_act_status,
            s.rx_data, s.rx_rfc1042_stripped, gAwdlBridge->rxAmsduSubframes, s.tx_data_ok, s.tx_data_drop,
@@ -5222,7 +5224,7 @@ __attribute__((noinline)) void awdlPublishProperty(IOService *owner, uint64_t no
            gHttPlanned ? gHtt.errorsSeen : 0u, gDp.st.rxErrors, gDp.st.errDstDelivered, gDp.st.errDstLinks,
            gDp.st.errDstBufRecycled, gDp.st.errDstCoalesced, gDp.st.errDstCoalesceDrop, gDp.st.lastErrDstPush,
            gDp.st.lastErrDstCode, gDp.st.lastErrDstDecap, gDp.st.lastErrDstLen, gDp.st.lastErrDstInfo13,
-           gDp.st.lastErrDstFc, gDp.st.excLinksReturned, gDp.st.excLinkReturnFull);
+           gDp.st.lastErrDstFc, gDp.st.excLinksReturned, gDp.st.excLinkReturnFull, gDp.st.rxEntries);
   owner->setProperty("sm8750-awdl", line);
   if (stateChanged) note("level 8: AWDL %s", line);
 }
@@ -5236,6 +5238,8 @@ __attribute__((noinline)) void awdlTurn(IOService *owner, uint64_t now)
     gAwdlDmaFailed = true;
     note("level 8: AWDL DMA allocation failed (arena %u/%u)", gArena.used, gArena.bytes);
   }
+  const uint32_t staFreq = (gL8.live && gSta.vdevUp && gSta.choice.found) ? gSta.choice.freq : 0u;
+  gAwdlBridge->setStaChannel(staFreq);
   const AwdlBridgeIo io = awdlBridgeIo();
   gAwdlBridge->step(io, now, nowUs(), gHttPlanned ? &gHtt : nullptr);
   awdlPublishProperty(owner, now, false);

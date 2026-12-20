@@ -41,8 +41,9 @@ constexpr uint32_t kDpTclEntries = 512, kDpTxCompEntries = kWmiCfgNumMsduDesc, k
                    kDpRelEntries = 16384, kDpIdleEntries = 32768;
 static_assert(SM8750_WIFI_NET_QUEUE_SLOTS == kDpTclEntries, "software TX queue tracks TCL ring depth");
 constexpr uint32_t kDpTxBuffers = kDpTxCompEntries - 1, kDpTxBufferBytes = 2048;
-// Linux ath12k/dp.h:204 DP_WBM_RELEASE_RING_SIZE = 64.
-constexpr uint32_t kDpLinkReturnEntries = 64;
+// SW2WBM0 link-descriptor return ring: 512 slots (+14 KiB vs ath12k/dp.h:204 64-entry minimum, inside existing
+// 4 MiB arena alignment padding before dp.linkVa) prevents backpressure stalls under 160 MHz STA bursts.
+constexpr uint32_t kDpLinkReturnEntries = 512;
 // Linux ath12k/pci.c netif_napi_add (NAPI_POLL_WEIGHT=64) and wifi7/dp_rx.c:785.
 constexpr uint32_t kDpRxBudget = 64;
 constexpr uint32_t kDpReoErrQueueAddrZero = 0;   // the reorder unit's error 0: no queue descriptor for the frame's TID
@@ -52,8 +53,9 @@ constexpr uint32_t kDpLinkDescBytes = 128;
 // word; the MSDU info at 8). 32 + 6 * 16 = 128 (layout facts as ath12k's hal_rx_msdu_link; no code taken).
 constexpr uint32_t kDpLinkNextAt = 4, kDpLinkMsduAt = 32, kDpLinkMsduBytes = 16, kDpLinkMsduInfoAt = 8, kDpMsdusPerLink = 6;
 static_assert(kDpLinkMsduAt + kDpMsdusPerLink * kDpLinkMsduBytes == kDpLinkDescBytes, "MSDU link descriptor layout");
-// The longest link chain one SW2WBM0 batch returns.
-constexpr uint32_t kDpMaxLinkChain = kDpLinkReturnEntries - 1u;
+// The longest link chain one SW2WBM0 batch returns (bounded scan cap matching ath12k/dp.h:204 64-entry ring).
+constexpr uint32_t kDpMaxLinkChain = 63u;
+static_assert(kDpMaxLinkChain < kDpLinkReturnEntries, "link chain cap fits SW2WBM0");
 constexpr uint32_t kDpFrameMax = 1600;   // an 802.3 frame of en0 (1514 and a VLAN tag, rounded)
 // An AWDL MSDU over several receive buffers (an A-MSDU up to 7935 bytes, ath12k's 5-buffer limit).
 constexpr uint32_t kDpReasmBytes = 8192, kDpReasmMaxBufs = 5;

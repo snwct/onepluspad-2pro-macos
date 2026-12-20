@@ -52,6 +52,8 @@ constexpr uint32_t kAwdlDataRetryDelayMs = 35u;
 // matching kRestartBackoffMs[0] (1000 ms) in Sm8750Wifi.cpp.
 constexpr uint32_t kAwdlMaxBringupFailures = 3u;
 constexpr uint32_t kAwdlBackoffMs = 1000u;
+// Hold MD/MO AWDL data RX filters on for 10 s after session activity (10 * kAwdlBackoffMs in WifiAwdlBridge.h).
+constexpr uint32_t kAwdlSessionHoldMs = 10u * kAwdlBackoffMs;
 // Reorder queue DMA pool for AWDL BSSID peer (TID 0 QoS = 512 B + TID 16 non-QoS = 128 B = 640 B per bringup).
 // Cycle across 4 distinct slots so WCN7860 REO cache never reuses an address across teardown/re-bringup (boot 10s).
 constexpr uint32_t kAwdlReoqBytes = kReoQueueQosBytes + kReoQueueNonQosBytes;
@@ -221,6 +223,11 @@ struct WifiAwdlBridge {
   uint32_t rxAmsduSubframes = 0;
   uint32_t txDataRetries = 0;
 
+  // On-demand AWDL data RX filter state (keep STA on hardware REO2SW1 during idle discovery).
+  uint32_t staFreq = 0;
+  bool awdlDataEvent = false;
+  uint64_t lastAwdlDataMs = 0;
+
   // HW TSF calibration anchor (updated from WmiMgmtRx words 13-14 when non-zero).
   bool hwTsfValid = false;
   uint64_t anchorHwTsf = 0;
@@ -286,6 +293,9 @@ struct WifiAwdlBridge {
     hwTsfValid = false;
     anchorHwTsf = 0;
     anchorHostUs = 0;
+    staFreq = 0;
+    awdlDataEvent = false;
+    lastAwdlDataMs = 0;
     dmaReady = false;
     reoqDma = {};
     reoqSlotIdx = 0;
@@ -377,10 +387,17 @@ struct WifiAwdlBridge {
       return;
     }
     if (len > SM8750_WIFI_AWDL_MAX_TEMPLATE) len = SM8750_WIFI_AWDL_MAX_TEMPLATE;
+    const bool hadPrior = mifTemplateLen > 0u;
+    const bool lenChanged = !hadPrior || len != mifTemplateLen;
     __builtin_memcpy(mifTemplate, frame, len);
     mifTemplateLen = len;
     mifIntervalMs = (intervalMs >= 16u && intervalMs <= 1000u) ? intervalMs : kAwdlDefaultSyncIntervalMs;
-    nextMifTxMs = 0;  // Emit fresh DNS-SD / ServiceResponse MIF on the next ladder turn
+    // Periodic AirLink refreshes rewrite the same-length MIF every ~1 s with updated election/sync fields;
+    // only a length change (e.g. DNS-SD ServiceResponse added/removed) or unassociated operation emits immediately.
+    if (lenChanged || staFreq == 0u) {
+      nextMifTxMs = 0;
+      if (hadPrior && lenChanged) awdlDataEvent = true;
+    }
   }
 
   bool enqueueAction(const uint8_t *frame, uint32_t len, uint32_t freqMhz)
@@ -391,6 +408,7 @@ struct WifiAwdlBridge {
     it.length = uint16_t(len);
     __builtin_memcpy(it.frame, frame, len);
     ++actionCount;
+    awdlDataEvent = true;
     return true;
   }
 
@@ -407,6 +425,7 @@ struct WifiAwdlBridge {
     it.length = uint16_t(len);
     if (len) __builtin_memcpy(it.payload, payload, len);
     ++dataCount;
+    awdlDataEvent = true;
     return true;
   }
 
@@ -422,7 +441,15 @@ struct WifiAwdlBridge {
   }
 
   // ---- Ladder-side queries & event hooks ----
-  bool rxActive() const { return state == AwdlState::Running && vdevUp; }
+  void setStaChannel(uint32_t freqMhz) { staFreq = freqMhz; }
+  bool awdlDataActive(uint64_t nowMs) const
+  {
+    return awdlDataEvent || dataCount > 0u || dataWmiInFlight > 0u || hasRetryWaitSlot() ||
+           (lastAwdlDataMs != 0u && nowMs < lastAwdlDataMs + kAwdlSessionHoldMs);
+  }
+  bool wantRxFilter(uint64_t nowMs) const { return staFreq == 0u || awdlDataActive(nowMs); }
+  bool mgmtRxActive() const { return state == AwdlState::Running && vdevUp; }
+  bool rxActive() const { return state == AwdlState::Running && vdevUp && rxFilterMask != 0u; }
   bool rxFilterDirty() const { return rxFilterMask != 0u; }
   bool hasFreeActionSlot() const
   {
@@ -634,7 +661,7 @@ struct WifiAwdlBridge {
       return false;
     }
     if (id == kWmiEvtMgmtRx) {
-      if (!rxActive()) return false;
+      if (!mgmtRxActive()) return false;
       WmiMgmtRx rx;
       if (wmiParseMgmtRx(rx, payload, length)) {
         if (rx.status & kWmiRxStatusBad) return false;
@@ -643,6 +670,7 @@ struct WifiAwdlBridge {
         if (awdlParseActionFrame(rx.frame, rx.bytes, av)) {
           if (macEquals(av.srcMac, activeSelfMac)) return true;
           ++stats.rx_action;
+          if (!macIsMulticast(rx.frame + 4)) awdlDataEvent = true;
           if (io && io->onRxAction) {
             sm8750_wifi_awdl_rx_action meta{};
             meta.freq_mhz = rx.freq;
@@ -671,6 +699,7 @@ struct WifiAwdlBridge {
     return awdlForEachRxData(meta, frame, length, rxFilter(), [&](const AwdlRxData &view) {
       if (macEquals(view.srcMac, activeSelfMac)) return;
       ++stats.rx_data;
+      awdlDataEvent = true;
       if (view.strippedRfc1042) ++stats.rx_rfc1042_stripped;
       if (view.fromAmsdu) ++rxAmsduSubframes;
       if (io.onRxData) {
@@ -700,6 +729,10 @@ struct WifiAwdlBridge {
   void step(const AwdlBridgeIo &io, uint64_t nowMs, uint64_t hostUs, const HttRx *htt)
   {
     lastStepMs = nowMs;
+    if (awdlDataEvent || dataCount > 0u || dataWmiInFlight > 0u || hasRetryWaitSlot()) {
+      lastAwdlDataMs = nowMs;
+      awdlDataEvent = false;
+    }
     if (!radioReady || !dmaReady || !io.sendWmi) return;
 
     // 1. Drain any new HTT peer map/unmap events into our deterministic peer table.
@@ -876,7 +909,7 @@ struct WifiAwdlBridge {
       refreshPeerCount();
       nextSyncTxMs = nowMs;
       nextMifTxMs = nowMs;
-      syncRxFilter(io, true);
+      if (wantRxFilter(nowMs)) syncRxFilter(io, true);
       enterState(AwdlState::Running, nowMs);
       if (io.onChannelChanged) io.onChannelChanged(io.ctx, activeFreq, activeChannel, activeBwMhz);
       break;
@@ -887,7 +920,9 @@ struct WifiAwdlBridge {
         enterState(AwdlState::TeardownPeers, nowMs);
         return;
       }
-      if (rxFilterMask != kAwdlRxFilterAllRadios) syncRxFilter(io, true);
+      const bool wantRxf = wantRxFilter(nowMs);
+      if (wantRxf && rxFilterMask != kAwdlRxFilterAllRadios) syncRxFilter(io, true);
+      else if (!wantRxf && rxFilterMask != 0u) syncRxFilter(io, false);
       if (configDirty) {
         configDirty = false;
         const bool macOrBssChanged = !macEquals(activeSelfMac, desiredSelfMac) || !macEquals(activeBssid, desiredBssid);
@@ -1162,6 +1197,8 @@ struct WifiAwdlBridge {
     activeFreq = 0;
     activeChannel = 0;
     vdevUp = false;
+    awdlDataEvent = false;
+    lastAwdlDataMs = 0;
     stats.vdev_up = 0;
     stats.freq_mhz = 0;
     stats.peers_active = 0;
