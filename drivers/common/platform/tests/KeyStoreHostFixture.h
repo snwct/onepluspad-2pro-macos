@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#define ERHAI_HOST_TEST 1
 #include <algorithm>
 #include <condition_variable>
 #include <cstdarg>
@@ -10,7 +11,10 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
 #include <openssl/evp.h>
+#include <openssl/param_build.h>
 #include <set>
 #include <string>
 #include <thread>
@@ -246,7 +250,7 @@ class OSDictionary : public OSObject {};
 
 class IOMemoryDescriptor : public OSObject {
 public:
-    uint8_t bytes[512]{};
+    uint8_t bytes[16384]{};
     size_t length = sizeof(bytes);
     unsigned prepared = 0, completed = 0;
     IOReturn prepareResult = kIOReturnSuccess;
@@ -400,7 +404,9 @@ struct vnode {
 using vnode_t = vnode *;
 #define NULLVP nullptr
 constexpr int FREAD = 1, VNODE_LOOKUP_NOFOLLOW = 1, UIO_READ = 0, UIO_SYSSPACE = 2, IO_NOAUTH = 0x8000;
+#ifndef CAST_USER_ADDR_T
 #define CAST_USER_ADDR_T(p) static_cast<user_addr_t>(reinterpret_cast<uintptr_t>(p))
+#endif
 
 inline vfs_context gKernelContext{true};
 inline vfs_context_t vfs_context_kernel() { return &gKernelContext; }
@@ -522,3 +528,342 @@ inline int VNOP_READDIR(vnode_t dir, uio_t u, int, int *eof, int *count, vfs_con
     *eof = index >= names.size();
     return 0;
 }
+
+// Host OpenSSL 3 implementation of the com.apple.kec.corecrypto ccec_* / ccecdh_* / ccrng ABI.
+extern "C" {
+struct ccec_cp {
+    const char *group;
+    size_t primeBytes;
+};
+struct ccrng_state {
+    uint8_t dummy;
+};
+}  // extern "C"
+
+namespace host_ccec {
+inline const ccec_cp kCp256{"prime256v1", 32};
+inline const ccec_cp kCp384{"secp384r1", 48};
+inline ccrng_state gRng{1};
+
+struct Ctx {
+    const ccec_cp *cp;
+    uint8_t pub[97];
+    size_t pubLen;
+    uint8_t priv[48];
+    size_t privLen;
+};
+
+inline EVP_PKEY *makeKey(const ccec_cp *cp, const uint8_t *pub, size_t pubLen, const uint8_t *priv, size_t privLen)
+{
+    if (!cp || !pub || !pubLen)
+        return nullptr;
+    OSSL_PARAM_BLD *bld = OSSL_PARAM_BLD_new();
+    BIGNUM *bn = priv ? BN_bin2bn(priv, static_cast<int>(privLen), nullptr) : nullptr;
+    EVP_PKEY *pkey = nullptr;
+    EVP_PKEY_CTX *ctx = nullptr;
+    OSSL_PARAM *params = nullptr;
+    if (bld && (!priv || bn) &&
+        OSSL_PARAM_BLD_push_utf8_string(bld, OSSL_PKEY_PARAM_GROUP_NAME, cp->group, 0) &&
+        OSSL_PARAM_BLD_push_octet_string(bld, OSSL_PKEY_PARAM_PUB_KEY, pub, pubLen) &&
+        (!bn || OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_PRIV_KEY, bn))) {
+        params = OSSL_PARAM_BLD_to_param(bld);
+        ctx = EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr);
+        if (params && ctx && EVP_PKEY_fromdata_init(ctx) > 0) {
+            if (EVP_PKEY_fromdata(ctx, &pkey, priv ? EVP_PKEY_KEYPAIR : EVP_PKEY_PUBLIC_KEY, params) <= 0) {
+                EVP_PKEY_free(pkey);
+                pkey = nullptr;
+            }
+        }
+    }
+    EVP_PKEY_CTX_free(ctx);
+    OSSL_PARAM_free(params);
+    BN_clear_free(bn);
+    OSSL_PARAM_BLD_free(bld);
+    return pkey;
+}
+}  // namespace host_ccec
+
+extern "C" {
+inline const struct ccec_cp *ccec_cp_256(void) { return &host_ccec::kCp256; }
+inline const struct ccec_cp *ccec_cp_384(void) { return &host_ccec::kCp384; }
+inline struct ccrng_state *ccrng(int *error)
+{
+    if (error)
+        *error = 0;
+    return &host_ccec::gRng;
+}
+
+inline int ccec_compact_generate_key(const struct ccec_cp *cp, struct ccrng_state *rng, void *key)
+{
+    if (!cp || !rng || !key)
+        return -1;
+    auto *ctx = static_cast<host_ccec::Ctx *>(key);
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        EVP_PKEY *pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", cp->group);
+        if (!pkey)
+            return -1;
+        uint8_t pub[133]{};
+        size_t pubLen = 0;
+        BIGNUM *bn = nullptr;
+        const bool ok = EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pub, sizeof(pub), &pubLen) == 1 &&
+                        pubLen == 1 + 2 * cp->primeBytes && pub[0] == 0x04 &&
+                        EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_PRIV_KEY, &bn) == 1 && bn;
+        if (ok && (pub[pubLen - 1] & 1) == 0) {
+            ctx->cp = cp;
+            std::memcpy(ctx->pub, pub, pubLen);
+            ctx->pubLen = pubLen;
+            ctx->privLen = cp->primeBytes;
+            const int n = BN_bn2binpad(bn, ctx->priv, static_cast<int>(cp->primeBytes));
+            BN_clear_free(bn);
+            EVP_PKEY_free(pkey);
+            return n == static_cast<int>(cp->primeBytes) ? 0 : -1;
+        }
+        BN_clear_free(bn);
+        EVP_PKEY_free(pkey);
+    }
+    return -1;
+}
+
+inline void ccec_x963_export(int fullkey, uint8_t *out, void *key)
+{
+    if (!out || !key)
+        return;
+    const auto *ctx = static_cast<const host_ccec::Ctx *>(key);
+    if (!ctx->cp || ctx->pubLen != 1 + 2 * ctx->cp->primeBytes)
+        return;
+    std::memcpy(out, ctx->pub, ctx->pubLen);
+    if (fullkey && ctx->privLen == ctx->cp->primeBytes)
+        std::memcpy(out + ctx->pubLen, ctx->priv, ctx->privLen);
+}
+
+inline int ccec_x963_import_pub(const struct ccec_cp *cp, size_t in_len, const uint8_t *in, void *key)
+{
+    if (!cp || !in || !key)
+        return -1;
+    EVP_PKEY *pkey = host_ccec::makeKey(cp, in, in_len, nullptr, 0);
+    if (!pkey)
+        return -1;
+    EVP_PKEY_CTX *chk = EVP_PKEY_CTX_new_from_pkey(nullptr, pkey, nullptr);
+    auto *ctx = static_cast<host_ccec::Ctx *>(key);
+    uint8_t pub[133]{};
+    size_t pubLen = 0;
+    const bool ok = chk && EVP_PKEY_public_check(chk) == 1 &&
+                    EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pub, sizeof(pub), &pubLen) == 1 &&
+                    pubLen == 1 + 2 * cp->primeBytes;
+    EVP_PKEY_CTX_free(chk);
+    EVP_PKEY_free(pkey);
+    if (!ok)
+        return -1;
+    ctx->cp = cp;
+    std::memcpy(ctx->pub, pub, pubLen);
+    ctx->pubLen = pubLen;
+    ctx->privLen = 0;
+    return 0;
+}
+
+inline int ccec_compact_import_pub(const struct ccec_cp *cp, size_t in_len, const uint8_t *in, void *key)
+{
+    if (!cp || !in || in_len != cp->primeBytes)
+        return -1;
+    uint8_t comp[49]{};
+    comp[0] = 0x02;
+    std::memcpy(comp + 1, in, in_len);
+    return ccec_x963_import_pub(cp, 1 + in_len, comp, key);
+}
+
+inline int ccec_x963_import_priv(const struct ccec_cp *cp, size_t in_len, const uint8_t *in, void *key)
+{
+    if (!cp || !in || !key || in_len != 1 + 3 * cp->primeBytes || in[0] != 0x04)
+        return -1;
+    const size_t pubLen = 1 + 2 * cp->primeBytes;
+    EVP_PKEY *pkey = host_ccec::makeKey(cp, in, pubLen, in + pubLen, cp->primeBytes);
+    if (!pkey)
+        return -1;
+    EVP_PKEY_CTX *chk = EVP_PKEY_CTX_new_from_pkey(nullptr, pkey, nullptr);
+    const bool ok = chk && EVP_PKEY_check(chk) == 1;
+    EVP_PKEY_CTX_free(chk);
+    EVP_PKEY_free(pkey);
+    if (!ok)
+        return -1;
+    auto *ctx = static_cast<host_ccec::Ctx *>(key);
+    ctx->cp = cp;
+    std::memcpy(ctx->pub, in, pubLen);
+    ctx->pubLen = pubLen;
+    std::memcpy(ctx->priv, in + pubLen, cp->primeBytes);
+    ctx->privLen = cp->primeBytes;
+    return 0;
+}
+
+inline int ccec_sign(void *key, size_t digest_len, const uint8_t *digest,
+                     size_t *sig_len, uint8_t *sig, struct ccrng_state *rng)
+{
+    if (!key || !digest || !sig_len || !sig || !rng)
+        return -1;
+    const auto *ctx = static_cast<const host_ccec::Ctx *>(key);
+    EVP_PKEY *pkey = host_ccec::makeKey(ctx->cp, ctx->pub, ctx->pubLen, ctx->priv, ctx->privLen);
+    if (!pkey)
+        return -1;
+    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_from_pkey(nullptr, pkey, nullptr);
+    const bool ok = pctx && EVP_PKEY_sign_init(pctx) > 0 &&
+                    EVP_PKEY_sign(pctx, sig, sig_len, digest, digest_len) > 0;
+    EVP_PKEY_CTX_free(pctx);
+    EVP_PKEY_free(pkey);
+    return ok ? 0 : -1;
+}
+
+inline int ccecdh_compute_shared_secret(void *priv, void *pub, size_t *out_len, uint8_t *out, struct ccrng_state *rng)
+{
+    if (!priv || !pub || !out_len || !out || !rng)
+        return -1;
+    const auto *kPriv = static_cast<const host_ccec::Ctx *>(priv);
+    const auto *kPub = static_cast<const host_ccec::Ctx *>(pub);
+    if (!kPriv->cp || kPriv->cp != kPub->cp)
+        return -1;
+    EVP_PKEY *pPriv = host_ccec::makeKey(kPriv->cp, kPriv->pub, kPriv->pubLen, kPriv->priv, kPriv->privLen);
+    EVP_PKEY *pPub = host_ccec::makeKey(kPub->cp, kPub->pub, kPub->pubLen, nullptr, 0);
+    EVP_PKEY_CTX *pctx = pPriv ? EVP_PKEY_CTX_new_from_pkey(nullptr, pPriv, nullptr) : nullptr;
+    const bool ok = pPriv && pPub && pctx && EVP_PKEY_derive_init(pctx) > 0 &&
+                    EVP_PKEY_derive_set_peer(pctx, pPub) > 0 && EVP_PKEY_derive(pctx, out, out_len) > 0;
+    EVP_PKEY_CTX_free(pctx);
+    EVP_PKEY_free(pPriv);
+    EVP_PKEY_free(pPub);
+    return ok ? 0 : -1;
+}
+
+// Deterministic host test implementation of the com.apple.kec.corecrypto cckem_* ABI
+// (Kyber-768/1024 and ML-KEM-768/1024 exact sizes matching 26C62 kernel corecrypto).
+struct cckem_info {
+    uint8_t id;
+    size_t pubLen;
+    size_t privLen;
+    size_t encLen;
+    size_t sharedLen;
+};
+struct cckem_pub_ctx {
+    const struct cckem_info *info;
+    uint8_t pub[1568];
+    bool hasPub;
+};
+struct cckem_full_ctx {
+    struct cckem_pub_ctx pubCtx;
+    uint8_t priv[3168];
+    bool hasPriv;
+};
+using cckem_full_ctx_t = struct cckem_full_ctx *;
+using cckem_pub_ctx_t = struct cckem_pub_ctx *;
+
+namespace host_cckem {
+inline const cckem_info kKyber768{1, 1184, 2400, 1088, 32};
+inline const cckem_info kKyber1024{2, 1568, 3168, 1568, 32};
+inline const cckem_info kMlKem768{3, 1184, 2400, 1088, 32};
+inline const cckem_info kMlKem1024{4, 1568, 3168, 1568, 32};
+
+inline void deriveSecret(uint8_t id, const uint8_t *seed, size_t seedLen, const uint8_t *nonce, size_t nonceLen,
+                         uint8_t out[32])
+{
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    SHA256_Update(&ctx, &id, 1);
+    SHA256_Update(&ctx, seed, seedLen);
+    SHA256_Update(&ctx, nonce, nonceLen);
+    SHA256_Final(out, &ctx);
+}
+}  // namespace host_cckem
+
+inline const struct cckem_info *cckem_kyber768() { return &host_cckem::kKyber768; }
+inline const struct cckem_info *cckem_kyber1024() { return &host_cckem::kKyber1024; }
+inline const struct cckem_info *cckem_mlkem768() { return &host_cckem::kMlKem768; }
+inline const struct cckem_info *cckem_mlkem1024() { return &host_cckem::kMlKem1024; }
+inline size_t cckem_sizeof_full_ctx(const struct cckem_info *) { return sizeof(cckem_full_ctx); }
+inline size_t cckem_sizeof_pub_ctx(const struct cckem_info *) { return sizeof(cckem_pub_ctx); }
+inline void cckem_full_ctx_init(struct cckem_full_ctx *ctx, const struct cckem_info *info)
+{
+    std::memset(ctx, 0, sizeof(*ctx));
+    ctx->pubCtx.info = info;
+}
+inline void cckem_pub_ctx_init(struct cckem_pub_ctx *ctx, const struct cckem_info *info)
+{
+    std::memset(ctx, 0, sizeof(*ctx));
+    ctx->info = info;
+}
+inline struct cckem_pub_ctx *cckem_public_ctx(struct cckem_full_ctx *ctx) { return ctx ? &ctx->pubCtx : nullptr; }
+inline size_t cckem_encapsulated_key_nbytes_info(const struct cckem_info *info) { return info ? info->encLen : 0; }
+inline size_t cckem_shared_key_nbytes_info(const struct cckem_info *info) { return info ? info->sharedLen : 0; }
+inline size_t cckem_pubkey_nbytes_info(const struct cckem_info *info) { return info ? info->pubLen : 0; }
+inline size_t cckem_privkey_nbytes_info(const struct cckem_info *info) { return info ? info->privLen : 0; }
+inline int cckem_generate_key(struct cckem_full_ctx *ctx, struct ccrng_state *)
+{
+    if (!ctx || !ctx->pubCtx.info)
+        return -1;
+    const auto *info = ctx->pubCtx.info;
+    uint8_t seed[32];
+    read_random(seed, sizeof(seed));
+    std::memset(ctx->pubCtx.pub, 0, info->pubLen);
+    std::memset(ctx->priv, 0, info->privLen);
+    ctx->pubCtx.pub[0] = info->id;
+    ctx->priv[0] = info->id;
+    std::memcpy(ctx->pubCtx.pub + 1, seed, sizeof(seed));
+    std::memcpy(ctx->priv + 1, seed, sizeof(seed));
+    ctx->pubCtx.hasPub = true;
+    ctx->hasPriv = true;
+    return 0;
+}
+inline int cckem_export_pubkey(const struct cckem_pub_ctx *ctx, size_t *pubkey_nbytes, uint8_t *pubkey)
+{
+    if (!ctx || !ctx->info || !ctx->hasPub || !pubkey_nbytes || !pubkey || *pubkey_nbytes < ctx->info->pubLen)
+        return -1;
+    std::memcpy(pubkey, ctx->pub, ctx->info->pubLen);
+    *pubkey_nbytes = ctx->info->pubLen;
+    return 0;
+}
+inline int cckem_export_privkey(const struct cckem_full_ctx *ctx, size_t *privkey_nbytes, uint8_t *privkey)
+{
+    if (!ctx || !ctx->pubCtx.info || !ctx->hasPriv || !privkey_nbytes || !privkey ||
+        *privkey_nbytes < ctx->pubCtx.info->privLen)
+        return -1;
+    std::memcpy(privkey, ctx->priv, ctx->pubCtx.info->privLen);
+    *privkey_nbytes = ctx->pubCtx.info->privLen;
+    return 0;
+}
+inline int cckem_import_pubkey(const struct cckem_info *info, size_t pubkey_nbytes, const uint8_t *pubkey,
+                               struct cckem_pub_ctx *ctx)
+{
+    if (!info || !ctx || !pubkey || pubkey_nbytes != info->pubLen || pubkey[0] != info->id)
+        return -1;
+    ctx->info = info;
+    std::memcpy(ctx->pub, pubkey, info->pubLen);
+    ctx->hasPub = true;
+    return 0;
+}
+inline int cckem_import_privkey(const struct cckem_info *info, size_t privkey_nbytes, const uint8_t *privkey,
+                                struct cckem_full_ctx *ctx)
+{
+    if (!info || !ctx || !privkey || privkey_nbytes != info->privLen || privkey[0] != info->id)
+        return -1;
+    ctx->pubCtx.info = info;
+    std::memcpy(ctx->priv, privkey, info->privLen);
+    ctx->hasPriv = true;
+    return 0;
+}
+inline int cckem_encapsulate(const struct cckem_pub_ctx *ctx, size_t ek_nbytes, uint8_t *ek, size_t sk_nbytes,
+                             uint8_t *sk, struct ccrng_state *)
+{
+    if (!ctx || !ctx->info || !ctx->hasPub || !ek || !sk || ek_nbytes != ctx->info->encLen ||
+        sk_nbytes != ctx->info->sharedLen)
+        return -1;
+    std::memset(ek, 0, ek_nbytes);
+    ek[0] = ctx->info->id;
+    read_random(ek + 1, 32);
+    host_cckem::deriveSecret(ctx->info->id, ctx->pub + 1, 32, ek + 1, 32, sk);
+    return 0;
+}
+inline int cckem_decapsulate(const struct cckem_full_ctx *ctx, size_t ek_nbytes, const uint8_t *ek, size_t sk_nbytes,
+                             uint8_t *sk)
+{
+    if (!ctx || !ctx->pubCtx.info || !ctx->hasPriv || !ek || !sk || ek_nbytes != ctx->pubCtx.info->encLen ||
+        sk_nbytes != ctx->pubCtx.info->sharedLen || ek[0] != ctx->pubCtx.info->id)
+        return -1;
+    host_cckem::deriveSecret(ctx->pubCtx.info->id, ctx->priv + 1, 32, ek + 1, 32, sk);
+    return 0;
+}
+}  // extern "C"
