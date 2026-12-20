@@ -52,6 +52,14 @@ Release 提供不含 Apple 文件、没有和 Apple 内核扩展链接过的预�
 - x86 应用；
 - 外接显示器的画面输出。
 
+## 为什么同一 Apple 账户的设备之间无法使用隔空投送
+
+未登录 Apple 账户时，隔空投送可以使用公开的 Bonjour 发现路径。macOS 27.3 中，登录同一 Apple 账户的设备会优先使用 Rapport/IDS 的 AppService 路径。要把这台平板注册到 Apple 的生产 IDS，需要由 SEP 提供硬件保护的 BAA 或 Device Attestation 证书链。
+
+这台平板没有 Apple SEP，因此 `SecKeyCopySystemKey` 无法提供工厂硬件证明，IDS 服务会以 `ServerRegistrationUnsupported` 状态 `6001` 拒绝注册。平板没有进入 IDS 云端设备列表时，Rapport 不会把它提升为同账号活跃设备，现代同账号隔空投送路径也就无法建立会话。
+
+本项目的软件参考密钥支持可以避免 `identityservicesd` 崩溃，并保持未登录时的 Bonjour 隔空投送路径可用，但无法生成 Apple 工厂签发的硬件证明链。因此，系统设置或本地生成的软件密钥不能消除这个服务端限制。需要保持 Apple 账户登录时，请使用 LocalSend 或 SMB 等网络传输工具，或者退出登录后使用隔空投送。
+
 已知限制：
 
 - 睡眠时只能用电源键唤醒，系统安排的定时唤醒暂不生效。

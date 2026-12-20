@@ -52,6 +52,14 @@ Not available:
 - x86 apps;
 - picture output to an external display.
 
+## Why does AirDrop fail between devices using the same Apple Account
+
+When no Apple Account is signed in, AirDrop can use the public Bonjour discovery path. On macOS 27.3, devices signed in to the same Apple Account prefer the Rapport/IDS AppService path instead. Registering this tablet in Apple's production IDS requires a hardware-backed SEP BAA or Device Attestation certificate chain.
+
+This tablet has no Apple SEP. `SecKeyCopySystemKey` therefore cannot provide the factory-backed proof, and the IDS service rejects registration with `ServerRegistrationUnsupported` status `6001`. Without an IDS cloud-device entry, Rapport does not promote the tablet to the active same-account device list, so the modern same-account AirDrop path cannot establish a session.
+
+The software reference-key support in this project prevents `identityservicesd` from crashing and keeps the anonymous Bonjour path working. It cannot create Apple's factory-signed attestation chain, so a software setting or a locally generated key cannot remove this service-side limitation. Use AirDrop while signed out, or use a network transfer tool such as LocalSend or SMB when the Apple Account must remain signed in.
+
 Known limitations:
 
 - Only the power key wakes the tablet from sleep; wakes scheduled by the system do not happen yet.
