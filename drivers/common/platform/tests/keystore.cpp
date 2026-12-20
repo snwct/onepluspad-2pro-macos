@@ -309,7 +309,7 @@ int main()
     MockTask nonRootAksd{false, {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid"}};
 
     MockTask bluetoothd{true, {"com.apple.BluetoothServices"}};
-    MockTask systemSecd{true, {"com.apple.keystore.access-keychain-keys"}};
+    MockTask systemSecd{true, {"com.apple.keystore.access-keychain-keys", "com.apple.keystore.info"}};
     MockTask coreauthd{true, {"com.apple.keystore.access-keychain-keys", "com.apple.keystore.device",
                               "com.apple.keystore.device.verify", "com.apple.keystore.filevault"}};
     MockTask userSecd{false, {"com.apple.keystore.access-keychain-keys"}};
@@ -703,9 +703,18 @@ int main()
     IOUserClient *secd = openAs(service, systemSecd, 0);
     assert(secd->externalMethod(7, nullptr) == kAksError);
 
-    for (uint32_t sel : {0u, 26u, 27u, 55u, 101u, 102u, 160u}) {
+    for (uint32_t sel : {0u, 26u, 27u, 55u, 101u, 102u, 150u, 160u}) {
         IOExternalMethodArguments h{};
         assert(secd->externalMethod(sel, &h) == kIOReturnSuccess);
+    }
+    // Selector 150 rejects non-zero scalar or struct inputs.
+    {
+        uint64_t badIn = 1;
+        IOExternalMethodArguments h1{&badIn, 1};
+        assert(secd->externalMethod(150, &h1) == kIOReturnBadArgument);
+        uint8_t extra[4]{};
+        IOExternalMethodArguments h2{nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, extra, sizeof(extra)};
+        assert(secd->externalMethod(150, &h2) == kIOReturnBadArgument);
     }
     for (uint32_t bagSel : {2u, 3u, 4u, 5u, 6u, 12u, 13u}) {
         uint64_t hIn[2] = {1, 501}, hOut = 0;
@@ -737,6 +746,54 @@ int main()
 
         IOExternalMethodArguments uState{&userBag, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
         assert(secd->externalMethod(sel, &uState) == kAksError);
+    }
+    // Selector 142 (internal-state query): requires com.apple.keystore.info, exact 1 scalar input,
+    // and honors readsDeviceLock() on -3/-6 as well as system bag 0 and user bag -uid.
+    {
+        uint64_t bag0 = 0;
+        IOExternalMethodArguments internal{&bag0, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+        assert(secd->externalMethod(142, &internal) == kIOReturnSuccess);
+        std::map<std::string, int64_t> decoded;
+        assert(decodeDerState(stateBuf, internal.structureOutputSize, decoded));
+        assert(decoded.size() == 10 && decoded["sls"] == 0 && decoded["ss"] == 4 && decoded["bh"] == 0);
+
+        // Missing scalar input or extra scalar output is rejected.
+        IOExternalMethodArguments bad0{nullptr, 0, nullptr, 0, stateBuf, sizeof(stateBuf)};
+        assert(secd->externalMethod(142, &bad0) == kIOReturnBadArgument);
+        uint64_t sOut = 0;
+        IOExternalMethodArguments badOut{&bag0, 1, &sOut, 1, stateBuf, sizeof(stateBuf)};
+        assert(secd->externalMethod(142, &badOut) == kIOReturnBadArgument);
+
+        // access-keychain-keys without com.apple.keystore.info is denied selector 142.
+        IOUserClient *noInfo = openAs(service, userSecd, 501);
+        IOExternalMethodArguments denied142{&bag0, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+        assert(noInfo->externalMethod(142, &denied142) == kIOReturnNotPermitted);
+        noInfo->release();
+
+        // UID 501 caller with com.apple.keystore.info sees device lock state on -3 and -6.
+        MockTask infoTask{false, {"com.apple.keystore.info"}};
+        IOUserClient *info501 = openAs(service, infoTask, 501);
+        IOUserClient *lw142 = openAs(service, loginwindow, 501);
+        assert(lockDevice(lw142, -3, true) == kIOReturnSuccess);
+        for (int64_t h : {int64_t(-3), int64_t(-6)}) {
+            uint64_t raw = static_cast<uint64_t>(h);
+            IOExternalMethodArguments q{&raw, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+            assert(info501->externalMethod(142, &q) == kIOReturnSuccess);
+            decoded.clear();
+            assert(decodeDerState(stateBuf, q.structureOutputSize, decoded));
+            assert(decoded["sls"] == 1);
+        }
+        assert(unlockDevice(lw142, -3, "secret") == kIOReturnSuccess);
+        {
+            uint64_t raw = static_cast<uint64_t>(static_cast<int64_t>(-3));
+            IOExternalMethodArguments q{&raw, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+            assert(info501->externalMethod(142, &q) == kIOReturnSuccess);
+            decoded.clear();
+            assert(decodeDerState(stateBuf, q.structureOutputSize, decoded));
+            assert(decoded["sls"] == 0);
+        }
+        lw142->release();
+        info501->release();
     }
 
     // Missing or all-zero unique-chip-id refuses key derivation with kAksError.
@@ -806,7 +863,7 @@ int main()
         IOExternalMethodArguments genArgs{userWrap, 2, &genOut, 1};
         assert(secd->externalMethod(40, &genArgs) == kAksError);
     }
-    for (uint32_t sel : {1u, 16u, 18u, 36u, 43u, 73u, 79u, 83u, 86u, 142u, 1000u}) {
+    for (uint32_t sel : {1u, 16u, 18u, 36u, 43u, 73u, 79u, 83u, 86u, 1000u}) {
         IOExternalMethodArguments x{wrapIn, 2, &wrapOut, 1, stateBuf, sizeof(stateBuf)};
         assert(secd->externalMethod(sel, &x) == kAksError);
     }
@@ -1477,6 +1534,48 @@ int main()
         gChosenChipId.data[0] ^= 1;
         od2->release();
         destroyService(afterBoot);
+    }
+
+    // com.apple.keystore.device.uuid (sharingd): allows reading the device keybag UUID (selector 23, bag 0)
+    // while keeping user bags, get_system (selector 14), and key wrapping closed; selector 142 reads user bag -501.
+    {
+        MockTask sharingTask{false, {"com.apple.keystore.device.uuid"}};
+        IOUserClient *sharingd = openAs(rebooted, sharingTask, 501);
+        assert(sharingd);
+        uint64_t bag0 = 0;
+        uint8_t uuidOut[16]{};
+        IOExternalMethodArguments u0{&bag0, 1, nullptr, 0, uuidOut, sizeof(uuidOut)};
+        assert(sharingd->externalMethod(23, &u0) == kIOReturnSuccess && u0.structureOutputSize == 16);
+        uint8_t expectedUuid[16]{};
+        IOExternalMethodArguments uRef{&bag0, 1, nullptr, 0, expectedUuid, sizeof(expectedUuid)};
+        assert(secd501r->externalMethod(23, &uRef) == kIOReturnSuccess && uRef.structureOutputSize == 16);
+        assert(std::memcmp(uuidOut, expectedUuid, 16) == 0);
+
+        uint64_t userBag = static_cast<uint64_t>(static_cast<int64_t>(-501));
+        IOExternalMethodArguments uUser{&userBag, 1, nullptr, 0, uuidOut, sizeof(uuidOut)};
+        assert(sharingd->externalMethod(23, &uUser) == kAksError);
+
+        uint64_t sOut = 0;
+        IOExternalMethodArguments gs{nullptr, 0, &sOut, 1, nullptr, 0};
+        assert(sharingd->externalMethod(14, &gs) == kIOReturnNotPermitted);
+        sharingd->release();
+
+        MockTask infoOnly{false, {"com.apple.keystore.info"}};
+        IOUserClient *info501 = openAs(rebooted, infoOnly, 501);
+        uint8_t stBuf[160]{};
+        IOExternalMethodArguments q501{&userBag, 1, nullptr, 0, stBuf, sizeof(stBuf)};
+        assert(info501->externalMethod(142, &q501) == kAksNotFound);
+        info501->release();
+
+        MockTask infoKeys{false, {"com.apple.keystore.info", "com.apple.keystore.access-keychain-keys"}};
+        IOUserClient *infoKeys501 = openAs(rebooted, infoKeys, 501);
+        assert(infoKeys501->externalMethod(142, &q501) == kIOReturnSuccess);
+        std::map<std::string, int64_t> dec;
+        assert(decodeDerState(stBuf, q501.structureOutputSize, dec) && dec["bh"] == -501 && dec["sls"] == 0);
+        uint64_t otherBag = static_cast<uint64_t>(static_cast<int64_t>(-502));
+        IOExternalMethodArguments q502{&otherBag, 1, nullptr, 0, stBuf, sizeof(stBuf)};
+        assert(infoKeys501->externalMethod(142, &q502) == kAksNotFound);
+        infoKeys501->release();
     }
 
     secd501r->release();

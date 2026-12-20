@@ -46,6 +46,11 @@ constexpr uint32_t kSelCreateBag = 2, kSelSaveBag = 3, kSelUnloadBag = 4, kSelSe
 constexpr uint32_t kSelLockState = 7, kSelWrapKey = 10, kSelUnwrapKey = 11, kSelUnlockBag = 12, kSelLockBag = 13;
 constexpr uint32_t kSelGetSystem = 14, kSelDeviceState = 17, kSelBagUuid = 23, kSelExtendedDeviceState = 35;
 constexpr uint32_t kSelSetConfig = 30, kSelGetConfig = 31, kSelGeneration = 40, kSelCacheFlow = 160;
+// macOS 26C62 AppleKeyStore.framework uses selector 142 for the read-only internal-state query
+// (same 1-handle / bounded DER state contract as selectors 17 and 35) and selector 150 for a
+// zero-argument system-capability probe.
+constexpr uint32_t kSelInternalState = 142;
+constexpr uint32_t kSelSystemCapability = 150;
 constexpr uint32_t kSelLockDevice = 8, kSelUnlockDevice = 9, kSelChangeSecret = 15, kSelLockDeviceNow = 32;
 constexpr uint32_t kSelFvNewVek = 74, kSelFvVerify = 75, kSelFvNewKek = 76;
 constexpr uint32_t kSelFvRewrap = 77, kSelFvGetSize = 78, kSelFvSetProtection = 84, kSelFvGetBlobState = 85;
@@ -71,6 +76,8 @@ constexpr uint32_t kCapDevice = 1u << 3;  // lock and unlock the device keybag, 
 constexpr uint32_t kCapConfig = 1u << 4;  // change the configuration without a passcode (30)
 constexpr uint32_t kCapFileVault = 1u << 5;     // software FileVault / SecureToken operations (74..78, 84, 85)
 constexpr uint32_t kCapDomainSelect = 1u << 6;  // console-domain selection in aks_fv_verify_user_opts (opts & 2)
+constexpr uint32_t kCapInfo = 1u << 8;          // keystore.info internal-state query (selector 142)
+constexpr uint32_t kCapBagUuid = 1u << 9;       // device keybag UUID query (selector 23)
 
 struct ClientRule {
     const char *entitlement;
@@ -89,6 +96,8 @@ struct ClientRule {
 //   - config.set: loginwindow
 //   - filevault (root): opendirectoryd, storagekitd, authd, coreauthd, keybagd, applekeystored, syspolicyd
 //   - domain.select (root): opendirectoryd, applekeystored (console domain opts & 2 in aks_fv_verify_user_opts)
+//   - info: AppleKeyStore read-only internal-state query (selector 142)
+//   - device.uuid: sharingd (device keybag UUID query via selector 23)
 constexpr ClientRule kClientPolicy[] = {
     {"com.apple.keystore.access-keychain-keys", nullptr, false, kCapState | kCapKeys},
     {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid", true, kCapState | kCapBags},
@@ -97,6 +106,8 @@ constexpr ClientRule kClientPolicy[] = {
     {"com.apple.keystore.config.set", nullptr, false, kCapConfig},
     {"com.apple.keystore.filevault", nullptr, true, kCapFileVault},
     {"com.apple.keystore.domain.select", nullptr, true, kCapDomainSelect},
+    {"com.apple.keystore.info", nullptr, false, kCapInfo},
+    {"com.apple.keystore.device.uuid", nullptr, false, kCapBagUuid},
 };
 
 void wipe(void *buf, size_t n)
@@ -2381,6 +2392,13 @@ public:
         case 0: case 26: case 27: case 55: case 101: case 102:
             args->scalarOutputCount = 0;
             return kIOReturnSuccess;
+        case kSelSystemCapability:
+            if (args->scalarInputCount != 0 || args->structureInputSize != 0 || args->structureInputDescriptor)
+                return kIOReturnBadArgument;
+            args->scalarOutputCount = 0;
+            args->structureOutputSize = 0;
+            args->structureOutputDescriptorSize = 0;
+            return kIOReturnSuccess;
         case kSelLockDevice:
             return lockDevice(args, false);
         case kSelLockDeviceNow:
@@ -2531,9 +2549,16 @@ public:
             return kIOReturnSuccess;
         }
         case kSelDeviceState:
-        case kSelExtendedDeviceState: {
-            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0)
+        case kSelExtendedDeviceState:
+        case kSelInternalState: {
+            if (selector == kSelInternalState) {
+                if (!hasCap(kCapInfo))
+                    return kIOReturnNotPermitted;
+                if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 0)
+                    return kIOReturnBadArgument;
+            } else if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) {
                 return kIOReturnBadArgument;
+            }
             int64_t ss = kStateFlags, sls = kUnlockedState, bh = 0;
             if (args->scalarInputCount == 1) {
                 if (!args->scalarInput)
@@ -2562,7 +2587,7 @@ public:
         case kSelUnwrapKey:
             return hasCap(kCapKeys) ? unwrapKey(args) : kIOReturnNotPermitted;
         case kSelBagUuid:
-            return hasCap(kCapState) ? bagUuid(args) : kIOReturnNotPermitted;
+            return (hasCap(kCapState) || hasCap(kCapBagUuid)) ? bagUuid(args) : kIOReturnNotPermitted;
         case kSelSetConfig:
             return setConfiguration(args);
         case kSelGetConfig:

@@ -152,6 +152,7 @@ inline void *IOMallocData(size_t n) { return std::malloc(n); }
 inline void IOFreeData(void *p, size_t) { std::free(p); }
 // Log lines, kept so a test can check that none carries a password.
 inline std::vector<std::string> gLog;
+inline std::mutex gLogMutex;
 inline void IOLog(const char *format, ...)
 {
     char line[512];
@@ -159,6 +160,7 @@ inline void IOLog(const char *format, ...)
     va_start(args, format);
     std::vsnprintf(line, sizeof(line), format, args);
     va_end(args);
+    std::lock_guard<std::mutex> lock(gLogMutex);
     gLog.emplace_back(line);
 }
 
