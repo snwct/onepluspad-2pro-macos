@@ -50,6 +50,7 @@
 #include <Sm8750ScmLock.h>
 extern "C" {
 boolean_t pmap_valid_address(uint64_t addr);
+void sm8750_cdsp_ipcc_irq(uint32_t id);
 void erhai_adsp_charger_transport_lost(void);
 void erhai_adsp_publish_irq(bool attached, uint32_t spi);
 // Resolve ArmCpu SPI exports as direct kernel imports (same pattern as Sm8750Video and Sm8750Gpu).
@@ -81,7 +82,7 @@ constexpr uint32_t kIpccRecvEnable = 0x14, kIpccRecvDisable = 0x18, kIpccRecvCle
 constexpr uint32_t kIpccNone = 0xffffffffu;
 // sm8750.dtsi ipcc: mailbox@406000, interrupts = <GIC_SPI 229 IRQ_TYPE_LEVEL_HIGH> (INTID 261).
 constexpr uint32_t kIpccSpi = 229u, kIpccIntid = kIpccSpi + 32u;
-constexpr uint32_t kClientAop = 0, kClientLpass = 3, kSignalGlinkQmp = 0, kSignalSmp2p = 2;
+constexpr uint32_t kClientAop = 0, kClientLpass = 3, kClientCdsp = 6, kSignalGlinkQmp = 0, kSignalSmp2p = 2;
 constexpr uint32_t ipccId(uint32_t client, uint32_t signal) { return client << 16 | (signal & 0xffff); }
 
 constexpr uint64_t kSmem = ERHAI_ADSP_SMEM, kSmemSize = ERHAI_ADSP_SMEM_SIZE, kMutex = ERHAI_ADSP_MUTEX;
@@ -402,6 +403,7 @@ void ipccPrimaryIrq(void *) {
         if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
         else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
         else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
+        else if (id == ipccId(kClientCdsp, kSignalGlinkQmp) || id == ipccId(kClientCdsp, kSignalSmp2p)) sm8750_cdsp_ipcc_irq(id);
         else wr(gIpcc, kIpccRecvDisable, id); // mask unexpected firmware-enabled signal
         wr(gIpcc, kIpccRecvClear, id);
     }
@@ -433,6 +435,7 @@ uint32_t pollHardware() {
             if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
             else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
             else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
+            else if (id == ipccId(kClientCdsp, kSignalGlinkQmp) || id == ipccId(kClientCdsp, kSignalSmp2p)) sm8750_cdsp_ipcc_irq(id);
         }
         if (bits) __atomic_fetch_add(&gDoorbells, 1u, __ATOMIC_RELAXED);
         if (glinkRxPending()) bits |= kEvGlink;

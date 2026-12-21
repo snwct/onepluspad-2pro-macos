@@ -11,6 +11,11 @@
 # python3-packaging zlib1g-dev pkgconf) and rustup with a stable default.
 
 [[test]]
+name = "sm8750-cdsp-wire"
+paths = ["drivers/common/include/Sm8750CdspContract.h", "drivers/soc/power/Sm8750Power/Sm8750Cdsp.cpp", "drivers/soc/power/Sm8750Power/Sm8750CdspWire.h", "drivers/soc/power/Sm8750Power/Sm8750CdspSmmu.h", "drivers/soc/power/Sm8750Power/tests/cdsp_host.cpp"]
+run = "c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/Sm8750Power -Idrivers/common/smmu drivers/soc/power/Sm8750Power/tests/cdsp_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "read-only-syscfg"
 paths = ["boards/erhai/board.toml", "drivers/common/platform/", "tools/build-support/drivers.py", "tests/collection/syscfg/", "tests/collection/test_syscfg.py"]
 run = '''

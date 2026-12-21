@@ -202,16 +202,17 @@ static Sm8750ScmStatus judge(const Sm8750SmcResult *r, Policy policy)
 
 /* Linux __scm_smc_do: locked attempts; EBUSY sleeps 30 ms outside the lock and retries, 20 times. */
 static Sm8750ScmStatus request(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
-                               Sm8750SmcResult *out, Policy policy)
+                               Sm8750SmcResult *out, Policy policy, unsigned max_count)
 {
     Sm8750SmcResult local, *r = out ? out : &local;
     const unsigned count = arginfo & 0xf;
     *r = (Sm8750SmcResult){.fid = fid, .arginfo = arginfo};
-    if (!scm || !ops_valid(scm->ops) || (fid & CALL_FAST) || !(fid & CALL_SMC64) || count > 4 || (count && !args)) {
+    if (!scm || !ops_valid(scm->ops) || (fid & CALL_FAST) || !(fid & CALL_SMC64) || count > max_count || (count && !args)) {
         r->status = Sm8750ScmArgument;
         return Sm8750ScmArgument;
     }
-    for (unsigned i = 0; i < count; i++)
+    const unsigned reg_count = count > 4 ? 4 : count;
+    for (unsigned i = 0; i < reg_count; i++)
         r->args[i] = args[i];
     const Sm8750ScmOps *ops = scm->ops;
     const uint64_t start = ops->now_us(ops->cookie);
@@ -256,7 +257,13 @@ void Sm8750ScmSetIrqAttached(Sm8750Scm *scm, int attached)
 Sm8750ScmStatus Sm8750ScmCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
                               Sm8750SmcResult *out)
 {
-    return request(scm, fid, arginfo, args, out, NeedX0);
+    return request(scm, fid, arginfo, args, out, NeedX0, 4);
+}
+
+Sm8750ScmStatus Sm8750ScmCallExt(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t reg_args[4],
+                                 int need_x1_zero, Sm8750SmcResult *out)
+{
+    return request(scm, fid, arginfo, reg_args, out, need_x1_zero ? NeedX0AndX1 : NeedX0, 10);
 }
 
 Sm8750ScmStatus Sm8750ScmFastCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
@@ -292,7 +299,7 @@ Sm8750ScmStatus Sm8750ScmIsAvailable(Sm8750Scm *scm, uint32_t svc, uint32_t cmd,
     const uint64_t args[4] = {0x02000000u | (svc & 0xffu) << 8 | (cmd & 0xffu)};
     if (available)
         *available = 0;
-    const Sm8750ScmStatus s = request(scm, SM8750_SCM_IS_CALL_AVAIL, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, r, NeedX0);
+    const Sm8750ScmStatus s = request(scm, SM8750_SCM_IS_CALL_AVAIL, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, r, NeedX0, 4);
     if (!s && available)
         *available = r->x1 != 0;
     return s;
@@ -343,13 +350,13 @@ Sm8750ScmStatus Sm8750ScmWaitqInfo(Sm8750Scm *scm, uint32_t *queues, uint32_t *i
 Sm8750ScmStatus Sm8750ScmGpuInitRegs(Sm8750Scm *scm, uint32_t gpu_req, Sm8750SmcResult *out)
 {
     const uint64_t args[4] = {gpu_req};
-    return request(scm, SM8750_SCM_GPU_INIT_REGS, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, out, NeedX0OrUnsupported);
+    return request(scm, SM8750_SCM_GPU_INIT_REGS, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, out, NeedX0OrUnsupported, 4);
 }
 
 Sm8750ScmStatus Sm8750ScmSetGpuSmmuAperture(Sm8750Scm *scm, uint32_t context_bank, Sm8750SmcResult *out)
 {
     const uint64_t args[4] = {0xffff0000u | (context_bank & 0xffu), 0xffffffffu, 0xffffffffu, 0xffffffffu};
-    return request(scm, SM8750_SCM_CP_SMMU_APERTURE, SM8750_SCM_ARGS(4, 0, 0, 0, 0), args, out, NeedX0);
+    return request(scm, SM8750_SCM_CP_SMMU_APERTURE, SM8750_SCM_ARGS(4, 0, 0, 0, 0), args, out, NeedX0, 4);
 }
 
 Sm8750ScmStatus Sm8750ScmPasIsSupported(Sm8750Scm *scm, uint32_t pas_id, int *supported, Sm8750SmcResult *out)
@@ -358,7 +365,7 @@ Sm8750ScmStatus Sm8750ScmPasIsSupported(Sm8750Scm *scm, uint32_t pas_id, int *su
     const uint64_t args[4] = {pas_id};
     if (supported)
         *supported = 0;
-    const Sm8750ScmStatus s = request(scm, SM8750_SCM_PAS_IS_SUPPORTED, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, r, NeedX0);
+    const Sm8750ScmStatus s = request(scm, SM8750_SCM_PAS_IS_SUPPORTED, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, r, NeedX0, 4);
     if (!s && supported)
         *supported = r->x1 != 0;
     return s;
@@ -374,7 +381,7 @@ Sm8750ScmStatus Sm8750ScmPasInitImage(Sm8750Scm *scm, uint32_t pas_id, uint64_t 
     }
     const uint64_t args[4] = {pas_id, metadata_phys};
     return request(scm, SM8750_SCM_PAS_INIT_IMAGE, SM8750_SCM_ARGS(2, Sm8750ScmVal, Sm8750ScmRw, 0, 0), args, out,
-                   NeedX0AndX1);
+                   NeedX0AndX1, 4);
 }
 
 Sm8750ScmStatus Sm8750ScmPasMemSetup(Sm8750Scm *scm, uint32_t pas_id, uint64_t phys, uint64_t bytes,
@@ -386,20 +393,20 @@ Sm8750ScmStatus Sm8750ScmPasMemSetup(Sm8750Scm *scm, uint32_t pas_id, uint64_t p
         return Sm8750ScmArgument;
     }
     const uint64_t args[4] = {pas_id, phys, bytes};
-    return request(scm, SM8750_SCM_PAS_MEM_SETUP, SM8750_SCM_ARGS(3, 0, 0, 0, 0), args, out, NeedX0AndX1);
+    return request(scm, SM8750_SCM_PAS_MEM_SETUP, SM8750_SCM_ARGS(3, 0, 0, 0, 0), args, out, NeedX0AndX1, 4);
 }
 
 Sm8750ScmStatus Sm8750ScmPasAuthAndReset(Sm8750Scm *scm, uint32_t pas_id, Sm8750SmcResult *out)
 {
     const uint64_t args[4] = {pas_id};
-    return request(scm, SM8750_SCM_PAS_AUTH_AND_RESET, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, out, NeedX0AndX1);
+    return request(scm, SM8750_SCM_PAS_AUTH_AND_RESET, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, out, NeedX0AndX1, 4);
 }
 
 Sm8750ScmStatus Sm8750ScmPasSetRemoteState(Sm8750Scm *scm, uint32_t state, uint32_t pas_id, Sm8750SmcResult *out)
 {
     /* qcom_scm_pas_set_remote_state: QCOM_SCM_ARGS(2), args {state, id}, "ret ? : res.result[0]". */
     const uint64_t args[4] = {state, pas_id};
-    return request(scm, SM8750_SCM_SET_REMOTE_STATE, SM8750_SCM_ARGS(2, 0, 0, 0, 0), args, out, NeedX0AndX1);
+    return request(scm, SM8750_SCM_SET_REMOTE_STATE, SM8750_SCM_ARGS(2, 0, 0, 0, 0), args, out, NeedX0AndX1, 4);
 }
 
 void Sm8750ScmWaitqIrq(void *context)

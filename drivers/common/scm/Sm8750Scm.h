@@ -35,6 +35,9 @@ extern "C" {
 /* QCOM_SCM_ARGS: argument count in [3:0], the type of argument i in bits [5 + 2i : 4 + 2i]. */
 #define SM8750_SCM_ARGS(count, t0, t1, t2, t3) \
     ((uint32_t)(((count) & 0xfu) | ((t0) & 3u) << 4 | ((t1) & 3u) << 6 | ((t2) & 3u) << 8 | ((t3) & 3u) << 10))
+#define SM8750_SCM_ARGS7(t0, t1, t2, t3, t4, t5, t6) \
+    ((uint32_t)(7u | ((t0) & 3u) << 4 | ((t1) & 3u) << 6 | ((t2) & 3u) << 8 | ((t3) & 3u) << 10 | \
+                ((t4) & 3u) << 12 | ((t5) & 3u) << 14 | ((t6) & 3u) << 16))
 
 enum {
     Sm8750ScmVal = 0, Sm8750ScmRo = 1, Sm8750ScmRw = 2, Sm8750ScmBufVal = 3,       /* argument types */
@@ -42,7 +45,8 @@ enum {
     Sm8750ScmSvcWaitq = 0x24, Sm8750ScmSvcGpu = 0x28,
     Sm8750ScmBootSetRemoteStateCmd = 0x0a,
     Sm8750ScmPasInitImageCmd = 0x01, Sm8750ScmPasMemSetupCmd = 0x02, Sm8750ScmPasAuthAndResetCmd = 0x05,
-    Sm8750ScmPasIsSupportedCmd = 0x07, Sm8750ScmIsCallAvailCmd = 0x01, Sm8750ScmCpSmmuApertureCmd = 0x1b,
+    Sm8750ScmPasIsSupportedCmd = 0x07, Sm8750ScmIsCallAvailCmd = 0x01, Sm8750ScmMpAssignCmd = 0x16,
+    Sm8750ScmCpSmmuApertureCmd = 0x1b,
     Sm8750ScmWaitqResumeCmd = 0x02, Sm8750ScmWaitqGetWqCtxCmd = 0x03, Sm8750ScmWaitqGetInfoCmd = 0x04,
     Sm8750ScmGpuInitRegsCmd = 0x01,
     Sm8750ScmGpuPasId = 13,                                   /* GPU_PAS_ID (the ZAP shader) */
@@ -53,6 +57,7 @@ enum {
 };
 #define SM8750_SCM_GPU_INIT_REGS SM8750_SCM_FID(0, Sm8750ScmSvcGpu, Sm8750ScmGpuInitRegsCmd)          /* 0x42002801 */
 #define SM8750_SCM_IS_CALL_AVAIL SM8750_SCM_FID(0, Sm8750ScmSvcInfo, Sm8750ScmIsCallAvailCmd)         /* 0x42000601 */
+#define SM8750_SCM_MP_ASSIGN SM8750_SCM_FID(0, Sm8750ScmSvcMp, Sm8750ScmMpAssignCmd)                  /* 0x42000c16 */
 #define SM8750_SCM_CP_SMMU_APERTURE SM8750_SCM_FID(0, Sm8750ScmSvcMp, Sm8750ScmCpSmmuApertureCmd)     /* 0x42000c1b */
 #define SM8750_SCM_PAS_INIT_IMAGE SM8750_SCM_FID(0, Sm8750ScmSvcPil, Sm8750ScmPasInitImageCmd)        /* 0x42000201 */
 #define SM8750_SCM_PAS_MEM_SETUP SM8750_SCM_FID(0, Sm8750ScmSvcPil, Sm8750ScmPasMemSetupCmd)          /* 0x42000202 */
@@ -169,6 +174,10 @@ void Sm8750ScmSetIrqAttached(Sm8750Scm *scm, int attached);
  * Busy: x0[31:0] is EBUSY after the retries; Error: any other nonzero x0. */
 Sm8750ScmStatus Sm8750ScmCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
                               Sm8750SmcResult *out);
+/* A yielding call with >4 arguments (Linux __scm_smc_call extended args): reg_args[0..2] hold args[0..2]
+ * and reg_args[3] holds the physical address of the 64-bit extended argument buffer (args[3..]). */
+Sm8750ScmStatus Sm8750ScmCallExt(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t reg_args[4],
+                                 int need_x1_zero, Sm8750SmcResult *out);
 /* A fast (atomic) call: fid bit 31 set. No lock, no sleep, not recorded in the history. */
 Sm8750ScmStatus Sm8750ScmFastCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
                                   Sm8750SmcResult *out);

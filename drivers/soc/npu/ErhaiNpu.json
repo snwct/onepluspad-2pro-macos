@@ -1,0 +1,24 @@
+{
+  "copyright": "Copyright © 2026 Erhai Contributors",
+  "name": "ErhaiNpu",
+  "bundle": "org.erhai.driver.ErhaiNpu",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/ErhaiNpu/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "org.erhai.driver.ErhaiAdsp": "1.0.0"
+  },
+  "personalities": {
+    "ErhaiNpu": {
+      "CFBundleIdentifier": "org.erhai.driver.ErhaiNpu",
+      "IOClass": "ErhaiNpu",
+      "IOProviderClass": "ErhaiAdsp",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "ErhaiNpu"
+    }
+  }
+}

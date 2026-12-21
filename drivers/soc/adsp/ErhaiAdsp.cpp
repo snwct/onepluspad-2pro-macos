@@ -7,6 +7,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <kern/thread_call.h>
 #include "Sm8750Adsp.h"
+#include "Sm8750Cdsp.h"
 extern "C" void sm8750_adsp_wake_drain(void);
 
 namespace {
@@ -64,6 +65,7 @@ public:
         retain();
         setProperty("IOPlatformWakeAction", 80000u, 32);
         sm8750_adsp_start();
+        sm8750_cdsp_start();
         registerService();
         return true;
     }

@@ -24,7 +24,7 @@ CONTAINER_BUILD = Path('/build')
 MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'NativeGopDisplay',
            'SoftwareAES', 'ErhaiBootMailbox', 'Sm8750Gpu', 'Sm8750Video', 'Sm8750Dpu', 'ErhaiButtons',
            'Sm8750Thermal', 'ErhaiTouch', 'Sm8750Policy', 'Sm8750Dwc3', 'Sm8750Wifi', 'Sm8750WifiEthernet', 'Sm8750AirLink',
-           'Sm8750Bluetooth', 'ErhaiAdsp', 'ErhaiAudio', 'ErhaiAudioOutput', 'ErhaiPower', 'ErhaiPump', 'ErhaiPenCharger',
+           'Sm8750Bluetooth', 'ErhaiAdsp', 'ErhaiNpu', 'ErhaiAudio', 'ErhaiAudioOutput', 'ErhaiPower', 'ErhaiPump', 'ErhaiPenCharger',
            'ErhaiBacklight',
            'ErhaiKeyboard', 'Sm8750Sensors', 'Sm8750UsbHost', 'Sm8750UsbHostStackA2', 'Sm8750XhciHost', 'Sm8750Torch',
            'Sm8750Dp', 'Sm8750Camera')

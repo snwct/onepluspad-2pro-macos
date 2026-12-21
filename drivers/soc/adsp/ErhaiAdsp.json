@@ -14,6 +14,7 @@
     "com.apple.kpi.private": "18.0.0",
     "com.apple.kpi.unsupported": "18.0.0",
     "org.erhai.driver.NativeUfs": "1.0.0",
+    "org.erhai.driver.ARMPlatformStandIn": "1.0.0",
     "org.erhai.driver.Sm8750Gpu": "1.0.0"
   },
   "personalities": {
