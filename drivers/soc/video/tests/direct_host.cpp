@@ -34,6 +34,17 @@ static bool containsBytes(const uint8_t *hay, uint32_t hayLen, const char *needl
   return false;
 }
 
+static bool containsBplistInteger(const uint8_t *hay, uint32_t hayLen, uint64_t value)
+{
+  uint8_t needle[9] = {0x13};
+  for (unsigned i = 0; i < 8; ++i)
+    needle[1 + i] = uint8_t(value >> (56u - 8u * i));
+  if (hayLen < sizeof needle) return false;
+  for (uint32_t i = 0; i <= hayLen - sizeof needle; ++i)
+    if (std::memcmp(hay + i, needle, sizeof needle) == 0) return true;
+  return false;
+}
+
 static uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1u) & ~(a - 1u); }
 
 static native::Layout makeLinearLayout(uint32_t w, uint32_t h, uint32_t codedW, uint32_t codedH,
@@ -109,6 +120,17 @@ static void attributeTests()
   CHECK(containsBytes(plistBuf, plistLen, "ExtendedPixelsBottom"));
   CHECK(containsBytes(plistBuf, plistLen, "ExtendedPixelsRight"));
 
+  const auto a480 = zc::directAttributes(854, 480, 864, 480, 8);
+  CHECK(a480.pictureBytes == 645120u && a480.allocationBytes == 647168u);
+  vtwire::Plist plist480;
+  const int root480 = vt::pixelBufferAttributes(plist480, 854, 480, 864, 480, vtwire::cc("420v"), 8);
+  uint8_t plistBuf480[768] = {};
+  const uint32_t plistLen480 = root480 >= 0 ? plist480.write(root480, plistBuf480, sizeof plistBuf480) : 0;
+  CHECK(root480 >= 0 && plist480.ok() && containsBytes(plistBuf480, plistLen480, "IOSurfaceAllocSize"));
+  CHECK(containsBplistInteger(plistBuf480, plistLen480, 647168u));
+  const auto a720 = zc::directAttributes(1280, 720, 1280, 720, 8);
+  CHECK(a720.pictureBytes == a720.allocationBytes && a720.pictureBytes != 0);
+
   vtwire::Plist plistNoExt;
   const int root2 = vt::pixelBufferAttributes(plistNoExt, 2560, 1440, 2560, 1440, vtwire::cc("x420"), 10);
   uint8_t plistBuf2[512] = {};
@@ -151,7 +173,7 @@ static void planTests()
     CHECK(vt::zeroCopyCompatible(l, s, 4096, vsmmu::kZeroCopyBytes));
   }
 
-  // Test all 9 explicit zeroCopyPlan refusal reasons.
+  // Test the explicit zeroCopyPlan refusal reasons.
   const native::Layout baseL = makeLinearLayout(3840, 2160, 3840, 2160, 10);
   const vt::Surface baseS = makeMatchingSurface(baseL);
   auto checkRefused = [](const native::Layout &l, const vt::Surface &s, uint64_t allocOff,
@@ -185,9 +207,16 @@ static void planTests()
     checkRefused(l, baseS, 0, vsmmu::kZeroCopyBytes, "geometry");
     checkRefused(baseL, baseS, 0, baseL.bytes - 4096u, "geometry");
   }
-  // 4. "alloc-offset-unaligned"
+  // 4. "raw-size-mismatch"
+  {
+    native::Layout l = makeLinearLayout(854, 480, 864, 480, 8, vtwire::cc("avc1"));
+    const vt::Surface s = makeMatchingSurface(l);
+    l.bytes = 645120u;
+    checkRefused(l, s, 0, vsmmu::kZeroCopyBytes, "raw-size-mismatch");
+  }
+  // 5. "alloc-offset-unaligned"
   checkRefused(baseL, baseS, 512, vsmmu::kZeroCopyBytes, "alloc-offset-unaligned");
-  // 5. "plane-0-not-on-4KiB"
+  // 6. "plane-0-not-on-4KiB"
   {
     vt::Surface s = baseS;
     s.plane[0].offset = 64;
@@ -195,7 +224,7 @@ static void planTests()
     s.size += 64;
     checkRefused(baseL, s, 0, vsmmu::kZeroCopyBytes, "plane-0-not-on-4KiB");
   }
-  // 6. "stride"
+  // 7. "stride"
   {
     vt::Surface s = baseS;
     s.plane[0].stride += 256;
@@ -204,26 +233,48 @@ static void planTests()
     s.plane[1].stride += 256;
     checkRefused(baseL, s, 0, vsmmu::kZeroCopyBytes, "stride");
   }
-  // 7. "uv-offset"
+  // 8. "uv-offset"
   {
     vt::Surface s = baseS;
     s.plane[1].offset += 4096;
     s.size += 4096;
     checkRefused(baseL, s, 0, vsmmu::kZeroCopyBytes, "uv-offset");
   }
-  // 8. "short"
+  // 9. "short"
   {
     vt::Surface s = baseS;
     s.size -= 4096;
     checkRefused(baseL, s, 0, vsmmu::kZeroCopyBytes, "short");
   }
-  // 9. "partial-last-frame": 128x96 NV12 -> picture=18432 (4.5 pages), l.bytes=20480 (5 pages).
+  // 10. "partial-last-frame": 128x96 NV12 -> picture=18432 (4.5 pages), l.bytes=20480 (5 pages).
   {
     const native::Layout l = makeLinearLayout(128, 96, 128, 96, 8, vtwire::cc("avc1"));
     const uint64_t pic = uint64_t(l.stride) * l.scanlines + uint64_t(l.stride) * (l.scanlines / 2u);
     CHECK(pic == 18432 && l.bytes == 20480);
     const vt::Surface s = makeMatchingSurface(l, 0, pic);
     checkRefused(l, s, 0, vsmmu::kZeroCopyBytes, "partial-last-frame");
+  }
+  // 11. 854x480 NV12 needs the full 158-page RAW allocation, even though its
+  // active picture ends 2048 bytes before the last page.
+  {
+    const native::Layout l = makeLinearLayout(854, 480, 864, 480, 8, vtwire::cc("avc1"));
+    const uint64_t picture = uint64_t(l.stride) * l.scanlines + uint64_t(l.stride) * (l.scanlines / 2u);
+    CHECK(picture == 645120u && l.bytes == 647168u);
+    vt::Surface s = makeMatchingSurface(l, 0, 645120u);
+    checkRefused(l, s, 0, vsmmu::kZeroCopyBytes, "partial-last-frame");
+    s.size = 647167u;
+    checkRefused(l, s, 0, vsmmu::kZeroCopyBytes, "partial-last-frame");
+    s.size = 647168u;
+    const auto p = vt::zeroCopyPlan(l, s, 0, vsmmu::kZeroCopyBytes);
+    CHECK(p.ok() && p.pages == 158u);
+  }
+  // 12. The final IOVA addition must not wrap.
+  {
+    vt::Surface s = baseS;
+    s.plane[0].offset = 4096;
+    s.plane[1].offset = 4096 + baseL.uvOffset;
+    s.size = 4096 + baseL.bytes;
+    checkRefused(baseL, s, UINT64_MAX - 4095ull, vsmmu::kZeroCopyBytes, "offset-overflow");
   }
 }
 

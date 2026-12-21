@@ -65,8 +65,14 @@ inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t width, uint32_t heig
   const zerocopy::DirectAttributes a = zerocopy::directAttributes(width, height, codedWidth, codedHeight, depth);
   int keys[8] = {p.string("Width"), p.string("Height"), p.string("PixelFormatType"),
                  p.string("BytesPerRowAlignment"), p.string("PlaneAlignment"), p.string("IOSurfaceProperties"), 0, 0};
+  int iosurface = p.dict(nullptr, nullptr, 0);
+  if (a.pictureBytes && a.allocationBytes && a.pictureBytes != a.allocationBytes) {
+    const int iosurfaceKeys[] = {p.string("IOSurfaceAllocSize")};
+    const int iosurfaceValues[] = {p.integer(a.allocationBytes)};
+    iosurface = p.dict(iosurfaceKeys, iosurfaceValues, 1);
+  }
   int values[8] = {p.integer(width), p.integer(height), p.array(&fmt, 1),
-                   p.integer(a.bytesPerRowAlignment), p.integer(a.planeAlignment), p.dict(nullptr, nullptr, 0), 0, 0};
+                   p.integer(a.bytesPerRowAlignment), p.integer(a.planeAlignment), iosurface, 0, 0};
   unsigned count = 6;
   if (a.extendedPixelsBottom) { keys[count] = p.string("ExtendedPixelsBottom"); values[count] = p.integer(a.extendedPixelsBottom); ++count; }
   if (a.extendedPixelsRight) { keys[count] = p.string("ExtendedPixelsRight"); values[count] = p.integer(a.extendedPixelsRight); ++count; }
@@ -558,7 +564,7 @@ inline zerocopy::DirectPlan zeroCopyPlan(const native::Layout &l, const Surface 
     p.refused = "crop-origin";
     return p;
   }
-  if (!l.bytes || (l.bytes & 4095u) || (maxSlotBytes && l.bytes > maxSlotBytes) || !layout(l, l.bytes) ||
+  if (!l.bytes || (maxSlotBytes && l.bytes > maxSlotBytes) || !layout(l, l.bytes) ||
       s.size > kMaxSurfaceBytes) {
     p.refused = "geometry";
     return p;
@@ -581,16 +587,24 @@ inline zerocopy::DirectPlan zeroCopyPlan(const native::Layout &l, const Surface 
     return p;
   }
   const uint64_t picture = uint64_t(l.stride) * l.scanlines + uint64_t(l.stride) * (l.scanlines / 2u);
+  if (picture > UINT64_MAX - 4095ull || ((picture + 4095ull) & ~4095ull) != l.bytes) {
+    p.refused = "raw-size-mismatch";
+    return p;
+  }
   if (s.size < p0Off || (s.size - p0Off) < picture) {
     p.refused = "short";
     return p;
   }
-  if ((s.size - p0Off) / 4096ull < l.bytes / 4096u) {
+  if (l.bytes > s.size - p0Off) {
     p.refused = "partial-last-frame";
     return p;
   }
   if (!surface(s, l.width, l.height, l.format)) {
     p.refused = "geometry";
+    return p;
+  }
+  if (allocOffset > UINT64_MAX - p0Off) {
+    p.refused = "offset-overflow";
     return p;
   }
   p.offset = allocOffset + p0Off;

@@ -210,6 +210,10 @@ struct Slots {
 struct DirectAttributes {
   uint32_t bytesPerRowAlignment = 0;
   uint32_t planeAlignment = 0;
+  // The active VPU picture ends at pictureBytes.  IOSurface must reserve the
+  // complete 4 KiB page range used by the descriptor when the two differ.
+  uint32_t pictureBytes = 0;
+  uint32_t allocationBytes = 0;
   uint32_t extendedPixelsBottom = 0;
   uint32_t extendedPixelsRight = 0;
 };
@@ -225,8 +229,15 @@ inline DirectAttributes directAttributes(uint32_t width, uint32_t height, uint32
   const uint32_t scanlines = (wantH + 31u) & ~31u;
   const uint32_t activeStride = (width * sampleBytes + bprAlign - 1u) & ~(bprAlign - 1u);
   const uint32_t codedStride = (wantW * sampleBytes + bprAlign - 1u) & ~(bprAlign - 1u);
+  const uint64_t picture = uint64_t(codedStride) * scanlines +
+                          uint64_t(codedStride) * (scanlines / 2u);
+  const uint64_t allocation = (picture + 4095ull) & ~4095ull;
   a.bytesPerRowAlignment = bprAlign;
   a.planeAlignment = 4096u;
+  if (picture <= UINT32_MAX && allocation <= UINT32_MAX) {
+    a.pictureBytes = uint32_t(picture);
+    a.allocationBytes = uint32_t(allocation);
+  }
   a.extendedPixelsBottom = scanlines > height ? (scanlines - height) : 0u;
   a.extendedPixelsRight = codedStride > activeStride ? (wantW - width) : 0u;
   return a;
