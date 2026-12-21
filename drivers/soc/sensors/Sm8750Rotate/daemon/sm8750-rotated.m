@@ -46,6 +46,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <time.h>
+#include <unistd.h>
 #include "AutoRotate.h"
 #include "TouchRotation.h"
 
@@ -55,6 +56,13 @@
 #define SEQ_PROPERTY "sm8750-sensors-seq"
 #define SENSORS_LEVEL_PROPERTY "sm8750-sensors"
 #define COVER_PROPERTY "erhai-keyboard-attached"
+#define DISPLAY_POWER_PROPERTY "sm8750-display-power"
+#define DISPLAY_MESSAGES_PROPERTY "sm8750-display-power-messages"
+#define UA_DOMAIN CFSTR("com.apple.universalaccess")
+#define LOGINWINDOW_DOMAIN CFSTR("com.apple.loginwindow")
+#define SCREEN_LOCKED_NOTIFICATION CFSTR("com.apple.screenIsLocked")
+#define SCREEN_UNLOCKED_NOTIFICATION CFSTR("com.apple.screenIsUnlocked")
+#define UA_CHANGED_NOTIFICATION CFSTR("UniversalAccessDomainAssistiveControlSettingsDidChangeNotification")
 
 static os_log_t gLog;
 static int gStderr, gLevel, gTestEdges, gRunning;   // gRunning: the agent's loop (not --probe / --set)
@@ -166,6 +174,24 @@ static int degreesShown(CGDirectDisplayID d)
     return par_valid_degrees(deg) ? deg : -1;
 }
 
+static int cfBoolOrNumber(CFTypeRef value, int *out)
+{
+    long n = 0;
+    if (!value) return 0;
+    if (CFGetTypeID(value) == CFBooleanGetTypeID()) { *out = CFBooleanGetValue((CFBooleanRef)value) ? 1 : 0; return 1; }
+    if (CFGetTypeID(value) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)value, kCFNumberLongType, &n)) {
+        *out = n != 0 ? 1 : 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int sessionBool(CFDictionaryRef s, CFStringRef key)
+{
+    int v = 0;
+    return s && cfBoolOrNumber(CFDictionaryGetValue(s, key), &v) ? v : 0;
+}
+
 static int onConsole(void)
 {
     CFDictionaryRef s = CGSessionCopyCurrentDictionary();
@@ -174,10 +200,46 @@ static int onConsole(void)
         if (!told++) note("no session dictionary (the login window?): acting as the console's session");
         return 1;
     }
-    CFBooleanRef b = (CFBooleanRef)CFDictionaryGetValue(s, kCGSessionOnConsoleKey);
-    const int on = b && CFGetTypeID(b) == CFBooleanGetTypeID() && CFBooleanGetValue(b);
+    const int on = sessionBool(s, kCGSessionOnConsoleKey);
     CFRelease(s);
     return on;
+}
+
+static void querySession(int *loginWindow, int *screenLocked)
+{
+    CFDictionaryRef s = CGSessionCopyCurrentDictionary();
+    if (!s) {
+        *loginWindow = geteuid() == 0 ? 1 : 0;
+        *screenLocked = 0;
+        return;
+    }
+    *loginWindow = !sessionBool(s, kCGSessionLoginDoneKey);
+    *screenLocked = sessionBool(s, CFSTR("CGSSessionScreenIsLocked"));
+    CFRelease(s);
+}
+
+// Stock macOS Accessibility Keyboard (Assistive Control.app) reads virtualKeyboardOnOff from com.apple.universalaccess
+// (UniversalAccessCore UAVirtualKeyboardIsEnabled). At the login window before erhai-osk has written that domain,
+// loginwindow itself reads accessibilitySettings.virtualKeyboardOnOff from /Library/Preferences/com.apple.loginwindow.plist
+// (image/seed_settings.py).
+static int stockVirtualKeyboardEnabled(int loginWindow)
+{
+    CFPreferencesAppSynchronize(UA_DOMAIN);
+    CFTypeRef v = CFPreferencesCopyAppValue(CFSTR("virtualKeyboardOnOff"), UA_DOMAIN);
+    int enabled = 0;
+    const int found = cfBoolOrNumber(v, &enabled);
+    if (v) CFRelease(v);
+    if (found) return enabled;
+    if (!loginWindow) return 0;
+    CFPreferencesSynchronize(LOGINWINDOW_DOMAIN, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+    CFTypeRef settings = CFPreferencesCopyValue(CFSTR("accessibilitySettings"), LOGINWINDOW_DOMAIN,
+                                                kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+    if (settings) {
+        if (CFGetTypeID(settings) == CFDictionaryGetTypeID())
+            cfBoolOrNumber(CFDictionaryGetValue((CFDictionaryRef)settings, CFSTR("virtualKeyboardOnOff")), &enabled);
+        CFRelease(settings);
+    }
+    return enabled;
 }
 
 // ------------------------------------------------------------------------------------------------------------- WindowServer's rotation
@@ -272,7 +334,8 @@ typedef struct {
     io_object_t interest;
     io_iterator_t matching;
 } Watched;
-static Watched gSensors = {"Sm8750Sensors", 0, 0, 0}, gKeyboard = {"ErhaiKeyboard", 0, 0, 0}, gTouch = {"ErhaiTouchHID", 0, 0, 0};
+static Watched gSensors = {"Sm8750Sensors", 0, 0, 0}, gKeyboard = {"ErhaiKeyboard", 0, 0, 0},
+               gTouch = {"ErhaiTouchHID", 0, 0, 0}, gDisplay = {"NativeGopDisplay", 0, 0, 0};
 static IONotificationPortRef gPort;
 
 static int readNumber(io_service_t s, const char *key, long *out)
@@ -336,8 +399,24 @@ static int pushTouch(int degrees)
 // ------------------------------------------------------------------------------------------------------------- the policy
 static CFRunLoopTimerRef gTimer, gSensorsTimer;
 static long gSensorsSeq = -1;
-static int gInPolicy, gAgain, gLastShown = -2, gLastWant = -2, gLastEdge = -2, gLastCover = -2;
+static int gInPolicy, gAgain, gNeedPrefs, gNeedInputs, gNeedSensors;
+static int gLastShown = -2, gLastWant = -2, gLastEdge = -2, gLastCover = -2, gLastHold = -2;
 static const char *gLastWhy;
+
+static void reloadPrefs(void);
+static void readInputs(void);
+static void sensorsTick(void);
+
+// Single display-awake source: on tablets with NativeGopDisplay publishing sm8750-display-power, read the exact property
+// whose kIOMessageServicePropertyChange wakes interest() (so the notification can never precede the predicate); fall back
+// to CoreGraphics' CGDisplayIsAsleep when NativeGopDisplay or its property is absent.
+static int displayAwake(CGDirectDisplayID d)
+{
+    if (!d) return 0;
+    long pwr = 0;
+    if (gDisplay.service && readNumber(gDisplay.service, DISPLAY_POWER_PROPERTY, &pwr)) return pwr != 0;
+    return !CGDisplayIsAsleep(d);
+}
 
 static const char *coverName(int c)
 {
@@ -359,17 +438,29 @@ static void runPolicy(void)
         return;
     }
     gInPolicy = 1;
+    uint64_t lastNow = nowMs();
+    int lastCan = 0;
     for (int pass = 0; pass < 6; ++pass) {
         gAgain = 0;
+        if (gNeedPrefs) {
+            gNeedPrefs = 0;
+            reloadPrefs();
+        }
+        if (gNeedInputs) {
+            gNeedInputs = 0;
+            readInputs();
+        }
         const CGDirectDisplayID display = panelDisplay();
         const int shown = degreesShown(display);
-        uint64_t now = nowMs();
+        const uint64_t now = nowMs();
+        lastNow = now;
         if (shown != gLastShown) {
             note("display %#x shows %d degrees", display, shown);
             gLastShown = shown;
         }
         if (shown >= 0) par_observed(&gAgent, shown, now);
-        const int can = gLevel >= 2 && gMp.ready && display && !CGDisplayIsAsleep(display) && onConsole();
+        const int can = gLevel >= 2 && gMp.ready && displayAwake(display) && onConsole();
+        lastCan = can;
         const ParDecision d = par_step(&gAgent, now, can);
         if (d.want != gLastWant || d.why != gLastWhy) {
             if (d.want >= 0) note("wants %d degrees: %s%s", d.want, d.why, d.apply < 0 && gLevel < 2 ? " (observing only)" : "");
@@ -381,17 +472,32 @@ static void runPolicy(void)
             char why[240];
             const int ok = applyRotation(display, d.apply, why, sizeof why);
             note("rotate %d -> %d degrees: %s", shown, d.apply, why);
-            par_applied(&gAgent, d.apply, ok, nowMs());
+            lastNow = nowMs();
+            par_applied(&gAgent, d.apply, ok, lastNow);
             continue;
         }
         if (d.touch >= 0) {
-            par_touch_done(&gAgent, d.touch, gLevel >= 3 ? pushTouch(d.touch) : 1, nowMs());
+            const int ok = gLevel >= 3 ? pushTouch(d.touch) : 1;
+            lastNow = nowMs();
+            par_touch_done(&gAgent, d.touch, ok, lastNow);
             continue;
         }
         if (!gAgain) break;
     }
     gInPolicy = 0;
-    schedule(par_deadline(&gAgent, nowMs()));
+    schedule(par_next_deadline(&gAgent, lastNow, lastCan));
+    if (gNeedSensors) {
+        gNeedSensors = 0;
+        sensorsTick();
+    }
+}
+
+static void refreshPolicy(int prefs, int inputs, int sensors)
+{
+    if (prefs) gNeedPrefs = 1;
+    if (inputs) gNeedInputs = 1;
+    if (sensors) gNeedSensors = 1;
+    runPolicy();
 }
 
 static void readInputs(void)
@@ -418,25 +524,36 @@ static void readInputs(void)
         gLastCover = cover;
         if (gSensorsTimer) CFRunLoopTimerSetNextFireDate(gSensorsTimer, CFAbsoluteTimeGetCurrent());   // polling starts or stops
     }
+    int loginWindow = 0, screenLocked = 0;
+    querySession(&loginWindow, &screenLocked);
+    const int stockOsk = (loginWindow || screenLocked) ? stockVirtualKeyboardEnabled(loginWindow) : 0;
+    const int hold = (loginWindow || screenLocked) && stockOsk;
+    if (hold != gLastHold) {
+        note("landscape hold %s (loginWindow=%d screenLocked=%d stockOsk=%d)",
+             hold ? "on" : "off", loginWindow, screenLocked, stockOsk);
+        gLastHold = hold;
+        if (gSensorsTimer) CFRunLoopTimerSetNextFireDate(gSensorsTimer, CFAbsoluteTimeGetCurrent());
+    }
     par_cover(&gAgent, cover, now);
     par_edge(&gAgent, edge, now);
+    par_landscape_hold(&gAgent, hold);
 }
 
 // Sm8750Sensors' properties come without a notification: its sequence every 250 ms while an edge can matter (level 4, the cover not
-// attached, the display awake; every 5 s while it sleeps), never otherwise. Sm8750Sensors itself is found by its matching notification.
+// attached, not held at 0 for stock OSK, the display awake; every 5 s while it sleeps), never otherwise. Sm8750Sensors itself is found
+// by its matching notification.
 static void sensorsTick(void)
 {
     double next = 0;
     long level = 0, seq = -1;
     const int wanted = gRunning && !gTestEdges && gSensors.service && readNumber(gSensors.service, SENSORS_LEVEL_PROPERTY, &level) &&
-                       level >= 4 && gLastCover != PAR_COVER_ATTACHED;
+                       level >= 4 && gLastCover != PAR_COVER_ATTACHED && !gLastHold;
     if (wanted) {
         const CGDirectDisplayID d = panelDisplay();
-        next = d && CGDisplayIsAsleep(d) ? 5 : 0.25;
+        next = d && !displayAwake(d) ? 5 : 0.25;
         if (readNumber(gSensors.service, SEQ_PROPERTY, &seq) && seq != gSensorsSeq) {
             gSensorsSeq = seq;
-            readInputs();
-            runPolicy();
+            refreshPolicy(0, 1, 0);
         }
     }
     if (gSensorsTimer) CFRunLoopTimerSetNextFireDate(gSensorsTimer, CFAbsoluteTimeGetCurrent() + (next > 0 ? next : 1e9));
@@ -453,54 +570,51 @@ static void reloadPrefs(void)
 
 static void interest(void *ctx, io_service_t service, natural_t type, void *argument)
 {
-    (void)service;
     (void)argument;
     Watched *w = ctx;
+    if (!w->service || !IOObjectIsEqualTo(service, w->service)) return;
     if (type == kIOMessageServiceIsTerminated) {
         note("%s went away", w->cls);
         if (w->interest) IOObjectRelease(w->interest);
-        if (w->service) IOObjectRelease(w->service);
+        IOObjectRelease(w->service);
         w->interest = w->service = 0;
     }
-    if (gRunning && (type == kIOMessageServicePropertyChange || type == kIOMessageServiceIsTerminated)) {
-        readInputs();
-        runPolicy();
-        if (w == &gSensors && type == kIOMessageServiceIsTerminated) sensorsTick();
+    if (gRunning && (type == kIOMessageServicePropertyChange || type == kIOMessageServiceIsTerminated))
+        refreshPolicy(0, 1, (w == &gSensors && type == kIOMessageServiceIsTerminated) || w == &gDisplay);
+}
+
+static void adoptService(Watched *w, io_service_t s)
+{
+    if (w->service) {
+        long cur = 0, cand = 0;
+        const int replace = w == &gDisplay &&
+                            !(readNumber(w->service, DISPLAY_MESSAGES_PROPERTY, &cur) && cur) &&
+                            (readNumber(s, DISPLAY_MESSAGES_PROPERTY, &cand) && cand);
+        if (!replace) {
+            IOObjectRelease(s);
+            return;
+        }
+        if (w->interest) IOObjectRelease(w->interest);
+        IOObjectRelease(w->service);
+        w->interest = w->service = 0;
     }
+    w->service = s;
+    if (w != &gTouch) IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, interest, w, &w->interest);
+    note("found %s", w->cls);
 }
 
 static void matched(void *ctx, io_iterator_t iterator)
 {
     Watched *w = ctx;
-    for (io_service_t s; (s = IOIteratorNext(iterator));) {
-        if (w->service) {
-            IOObjectRelease(s);
-            continue;
-        }
-        w->service = s;
-        if (w != &gTouch) IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, interest, w, &w->interest);
-        note("found %s", w->cls);
-    }
-    if (gRunning) {
-        readInputs();
-        runPolicy();
-        if (w == &gSensors) sensorsTick();
-    }
+    for (io_service_t s; (s = IOIteratorNext(iterator));) adoptService(w, s);
+    if (gRunning) refreshPolicy(0, 1, w == &gSensors || w == &gDisplay);
 }
 
 static void watch(Watched *w)
 {
     if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, IOServiceMatching(w->cls), matched, w, &w->matching) ==
         KERN_SUCCESS) {
-        for (io_service_t s; (s = IOIteratorNext(w->matching));) {   // arms the notification and takes what is there now
-            if (w->service) {
-                IOObjectRelease(s);
-                continue;
-            }
-            w->service = s;
-            if (w != &gTouch) IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, interest, w, &w->interest);
-            note("found %s", w->cls);
-        }
+        for (io_service_t s; (s = IOIteratorNext(w->matching));) adoptService(w, s);   // arms the notification and takes what is there now
     }
 }
 
@@ -508,7 +622,14 @@ static void reconfigured(CGDirectDisplayID display, CGDisplayChangeSummaryFlags 
 {
     (void)display;
     (void)ctx;
-    if (!(flags & kCGDisplayBeginConfigurationFlag)) runPolicy();
+    if (!(flags & kCGDisplayBeginConfigurationFlag)) refreshPolicy(0, 1, 1);
+}
+
+static void distributedChanged(CFNotificationCenterRef center, void *observer, CFNotificationName name,
+                               const void *object, CFDictionaryRef userInfo)
+{
+    (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
+    if (gRunning) refreshPolicy(0, 1, 0);
 }
 
 // ------------------------------------------------------------------------------------------------------------- one-shot modes
@@ -544,7 +665,15 @@ static void probe(void)
            readNumber(gKeyboard.service, COVER_PROPERTY, &v) ? (v ? "1 (attached)" : "0 (detached)") : "absent");
     printf("  ErhaiTouch: %s, %s %s\n", gTouch.service ? "found" : "not found", PAT_PROPERTY,
            readNumber(gTouch.service, PAT_PROPERTY, &v) ? (v == 0 ? "0" : v == 90 ? "90" : v == 180 ? "180" : v == 270 ? "270" : "?") : "absent");
-    printf("  session on the console: %d; rotation lock (preference Locked): %d\n", onConsole(), gAgent.locked);
+    printf("  NativeGopDisplay: %s, %s %s\n", gDisplay.service ? "found" : "not found", DISPLAY_POWER_PROPERTY,
+           readNumber(gDisplay.service, DISPLAY_POWER_PROPERTY, &v) ? (v ? "1 (on)" : "0 (off)") : "absent");
+    int loginWindow = 0, screenLocked = 0;
+    querySession(&loginWindow, &screenLocked);
+    const int stockOsk = stockVirtualKeyboardEnabled(loginWindow);
+    const int hold = (loginWindow || screenLocked) && stockOsk;
+    printf("  session on the console: %d; login window: %d; screen locked: %d; stock OSK: %d; landscape hold: %d; "
+           "rotation lock (preference Locked): %d\n",
+           onConsole(), loginWindow, screenLocked, stockOsk, hold, gAgent.locked);
 }
 
 static int setOnce(int degrees, int touch)
@@ -596,6 +725,7 @@ int main(int argc, char **argv)
         watch(&gSensors);
         watch(&gKeyboard);
         watch(&gTouch);
+        watch(&gDisplay);
         reloadPrefs();
         if (doProbe) {
             probe();
@@ -635,18 +765,25 @@ int main(int argc, char **argv)
         signal(SIGHUP, SIG_IGN);
         dispatch_source_t hup = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGHUP, 0, dispatch_get_main_queue());
         dispatch_source_set_event_handler(hup, ^{
-            reloadPrefs();
-            readInputs();
-            runPolicy();
+            refreshPolicy(1, 1, 0);
         });
         dispatch_resume(hup);
-        int token = 0;
+        int token = 0, sessionTokens[2] = {0};
         notify_register_dispatch(PREFS_NOTIFICATION, &token, dispatch_get_main_queue(), ^(int t) {
             (void)t;
-            reloadPrefs();
-            readInputs();
-            runPolicy();
+            refreshPolicy(1, 1, 0);
         });
+        static const char *const sessionNotifs[2] = {kCGNotifyGUIConsoleSessionChanged, kCGNotifyGUISessionUserChanged};
+        for (size_t i = 0; i < 2; ++i)
+            notify_register_dispatch(sessionNotifs[i], &sessionTokens[i], dispatch_get_main_queue(), ^(int t) {
+                (void)t;
+                refreshPolicy(0, 1, 1);
+            });
+        CFNotificationCenterRef dist = CFNotificationCenterGetDistributedCenter();
+        CFStringRef const distNotifs[3] = {SCREEN_LOCKED_NOTIFICATION, SCREEN_UNLOCKED_NOTIFICATION, UA_CHANGED_NOTIFICATION};
+        for (size_t i = 0; dist && i < 3; ++i)
+            CFNotificationCenterAddObserver(dist, NULL, distributedChanged, distNotifs[i],
+                                            NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         gRunning = 1;
         readInputs();
         runPolicy();

@@ -278,8 +278,124 @@ static void test_rotate(void)
     CHECK(at(3000).touch == 180);
     par_touch_done(&a, 180, 0, 3000);
     CHECK(at(4000).touch == -1 && par_deadline(&a, 4000) == 8000 && at(8000).touch == 180);
+
+    // landscape hold (login/lock screen with stock Accessibility Keyboard): forces 0 from 90/180/270 after min_interval_ms,
+    // ignores edges and turns back manual rotations while held, and settles afresh after release (without cover detach_hold_ms)
+    start(&c);
+    turn(PS_EDGE_LEFT, 1000, 90);
+    par_landscape_hold(&a, 1);
+    CHECK(at(2000).apply == -1 && par_deadline(&a, 2000) == 2600);
+    d = at(2600);
+    CHECK(d.apply == 0 && d.want == 0);
+    par_applied(&a, 0, 1, 2600);
+    par_observed(&a, 0, 2700);
+    CHECK(at(2700).touch == 0);
+    par_touch_done(&a, 0, 1, 2700);
+    par_edge(&a, PS_EDGE_RIGHT, 3500);
+    CHECK(at(3500).apply == -1 && at(5000).apply == -1 && par_deadline(&a, 5000) == 0);
+    par_observed(&a, 180, 6000);
+    CHECK(a.manual == 1 && at(6000).touch == 180);
+    par_touch_done(&a, 180, 1, 6000);
+    CHECK(at(6500).apply == -1 && par_deadline(&a, 6500) == 7000);
+    CHECK(at(7000).apply == 0);
+    par_applied(&a, 0, 1, 7000);
+    par_observed(&a, 0, 7100);
+    CHECK(a.manual == 0 && at(7100).touch == 0);
+    par_touch_done(&a, 0, 1, 7100);
+    par_landscape_hold(&a, 0);
+    CHECK(at(8200).apply == -1 && par_deadline(&a, 8200) == 8800);
+    CHECK(at(8799).apply == -1 && at(8800).apply == 270);
+    par_applied(&a, 270, 1, 8800);
+    par_observed(&a, 270, 8900);
+    par_touch_done(&a, 270, 1, 8900);
+    // hold directly from 270 and while user Rotation Lock is active: prevents portrait password lockout
+    par_lock(&a, 1);
+    par_landscape_hold(&a, 1);
+    CHECK(at(9800).apply == 0);
+    par_applied(&a, 0, 1, 9800);
+    par_observed(&a, 0, 9900);
+    par_touch_done(&a, 0, 1, 9900);
+    par_landscape_hold(&a, 0);
+    CHECK(at(12000).apply == -1 && par_deadline(&a, 12000) == 0);
+    par_lock(&a, 0);
+    CHECK(at(12000).apply == -1 && at(12600).apply == 270);
+
+    // landscape hold clears stale failure backoff, and overrides PAR_LOCK_AT_ATTACH (force == 0) and cover detach hold
+    start(&c);
+    par_edge(&a, PS_EDGE_LEFT, 1000);
+    CHECK(at(1000).apply == -1 && at(1600).apply == 90);
+    par_applied(&a, 90, 0, 1600);
+    CHECK(a.failures == 1 && a.retry_at == 3600);
+    par_observed(&a, 90, 1700);
+    par_touch_done(&a, 90, 1, 1700);
+    par_landscape_hold(&a, 1);
+    CHECK(a.failures == 0 && a.retry_at == 0 && at(2700).apply == 0);
+    start(&once);
+    turn(PS_EDGE_RIGHT, 1000, 270);
+    par_cover(&a, PAR_COVER_ATTACHED, 5000);
+    CHECK(at(5000).apply == 0);
+    par_applied(&a, 0, 1, 5000);
+    par_observed(&a, 0, 5100);
+    par_touch_done(&a, 0, 1, 5100);
+    par_observed(&a, 90, 7000);
+    par_touch_done(&a, 90, 1, 7000);
+    CHECK(a.force == 0 && at(8500).apply == -1);
+    par_landscape_hold(&a, 1);
+    CHECK(at(8500).apply == 0);
+    par_landscape_hold(&a, 0);
+    par_cover(&a, PAR_COVER_DETACHED, 9000);
+    CHECK(at(9500).apply == -1 && par_deadline(&a, 9500) == 10500);
+    par_landscape_hold(&a, 1);
+    CHECK(at(9500).apply == 0);
+
+    // can_apply == 0 (display asleep, off-console, observing only): par_next_deadline suppresses rotation wakeups so
+    // the daemon does not spin at 1 ms, while preserving touch retries and verify deadlines; waking applies 0 at once
+    start(&c);
+    turn(PS_EDGE_LEFT, 1000, 90);
+    par_landscape_hold(&a, 1);
+    d = par_step(&a, 5000, 0);
+    CHECK(d.want == 0 && d.apply == -1);
+    CHECK(par_next_deadline(&a, 5000, 0) == 0);
+    CHECK(par_next_deadline(&a, 5000, 1) == 5000);
+    par_observed(&a, 180, 6000);
+    CHECK(par_step(&a, 6000, 0).touch == 180);
+    par_touch_done(&a, 180, 0, 6000);
+    CHECK(par_next_deadline(&a, 6500, 0) == 7000);
+    CHECK(par_step(&a, 7000, 0).want == 0 && par_next_deadline(&a, 7000, 0) == 11000);
+    par_touch_done(&a, 180, 1, 11000);
+    CHECK(par_next_deadline(&a, 11000, 0) == 0);
+    CHECK(par_step(&a, 12000, 1).apply == 0);
+    par_applied(&a, 0, 1, 12000);
+    CHECK(par_next_deadline(&a, 12100, 0) == 12350);
+
+    // observe-only mode (can_apply == 0): future settle deadlines still fire once so decisions are logged,
+    // then return 0 once due so the timer does not spin; settle_ms == 0 emits want immediately without spinning
+    start(&c);
+    par_edge(&a, PS_EDGE_LEFT, 1000);
+    CHECK(par_step(&a, 1000, 0).want == -1 && par_next_deadline(&a, 1000, 0) == 1600);
+    d = par_step(&a, 1600, 0);
+    CHECK(d.want == 90 && d.apply == -1 && par_next_deadline(&a, 1600, 0) == 0);
+    ParConfig zeroSettle = c;
+    zeroSettle.rot.settle_ms = 0;
+    start(&zeroSettle);
+    par_edge(&a, PS_EDGE_LEFT, 2000);
+    d = par_step(&a, 2000, 0);
+    CHECK(d.want == 90 && d.apply == -1 && par_next_deadline(&a, 2000, 0) == 0);
+    CHECK(par_step(&a, 2000, 1).apply == 90);
+
+    // min_interval_ms == 0 with initial changed_ms == 0: a transient refusal still schedules retry_at instead of 0
+    ParConfig fast = c;
+    fast.rot.min_interval_ms = 0;
+    par_init(&a, &fast);
+    par_observed(&a, 90, 50000);
+    par_touch_done(&a, 90, 1, 50000);
+    par_landscape_hold(&a, 1);
+    CHECK(par_next_deadline(&a, 50000, 1) == 50000 && par_step(&a, 50000, 1).apply == 0);
+    par_applied(&a, 0, 0, 50000);
+    CHECK(a.retry_at == 52000 && par_next_deadline(&a, 50000, 1) == 52000);
+    CHECK(par_step(&a, 52000, 1).apply == 0);
     printf("PASS rotate: settle and interval, the cover (held, at attach, ignored, unknown), detach hold and bounce, reading back, "
-           "backoff and giving up, rotations by hand, the lock, observing only, touch retries, deadlines\n");
+           "backoff and giving up, rotations by hand, the lock, landscape hold, observing only, touch retries, deadlines\n");
 }
 
 int main(void)

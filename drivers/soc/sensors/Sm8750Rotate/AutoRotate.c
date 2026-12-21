@@ -29,6 +29,7 @@ void par_init(ParAgent *a, const ParConfig *c)
     a->force = a->cfg.cover_lock != PAR_LOCK_IGNORE && attached_value(a, PAR_COVER_UNKNOWN);
     a->edge = PS_EDGE_NONE;
     a->locked = 0;
+    a->landscape_hold = 0;
     a->shown = a->asked = -1;
     a->asked_ms = 0;
     a->manual = 0;
@@ -92,6 +93,16 @@ void par_edge(ParAgent *a, int edge, uint64_t now_ms)
 void par_lock(ParAgent *a, int locked)
 {
     a->locked = locked != 0;
+}
+
+void par_landscape_hold(ParAgent *a, int held)
+{
+    held = held != 0;
+    if (held == a->landscape_hold) return;
+    a->landscape_hold = held;
+    a->rot.edge = PS_EDGE_NONE;          /* after any change of the hold an edge settles afresh */
+    a->failures = a->backoff_ms = 0;     /* a new policy transition, not a retry of a failed rotation */
+    a->retry_at = 0;
 }
 
 static void failed(ParAgent *a, uint64_t now)
@@ -171,7 +182,7 @@ ParDecision par_step(ParAgent *a, uint64_t now_ms, int can_apply)
     }
     const int cover = cover_now(a, now_ms);
     const uint64_t changed = a->rot.changed_ms;   /* a rotation wanted but not applied now does not start the minimum interval */
-    if (cover == 1) {
+    if (cover == 1 && (a->force || !a->landscape_hold)) {
         a->rot.edge = PS_EDGE_NONE;
         d.why = "the keyboard cover is attached";
         if (!a->force || a->shown == 0) {
@@ -183,12 +194,23 @@ ParDecision par_step(ParAgent *a, uint64_t now_ms, int can_apply)
             d.why = "the keyboard cover is attached: 0 after the minimum interval";
             return d;
         }
+    } else if (a->landscape_hold) {
+        a->rot.edge = PS_EDGE_NONE;
+        d.why = "held at 0 degrees for the stock on-screen keyboard";
+        if (a->shown == 0) return d;
+        d.want = 0;
+        if (now_ms - a->rot.changed_ms < a->cfg.rot.min_interval_ms) {
+            d.why = "held at 0 degrees for the stock on-screen keyboard: 0 after the minimum interval";
+            return d;
+        }
     } else if (cover == 2) {
         a->rot.edge = PS_EDGE_NONE;
         d.why = "the keyboard cover was just detached";
         return d;
     } else {
-        const int r = ps_rotation_step(&a->rot, &a->cfg.rot, a->edge, 0, a->locked || a->manual, now_ms);
+        int r = ps_rotation_step(&a->rot, &a->cfg.rot, a->edge, 0, a->locked || a->manual, now_ms);
+        if (r < 0 && a->cfg.rot.settle_ms == 0 && a->edge != PS_EDGE_NONE && a->rot.edge == a->edge)
+            r = ps_rotation_step(&a->rot, &a->cfg.rot, a->edge, 0, a->locked || a->manual, now_ms);
         if (r < 0 || r == a->shown) {
             a->rot.rotation = a->shown;
             d.why = a->locked ? "rotation locked" : a->manual ? "a rotation chosen by hand holds until the tablet turns"
@@ -208,7 +230,7 @@ ParDecision par_step(ParAgent *a, uint64_t now_ms, int can_apply)
     return d;
 }
 
-uint64_t par_deadline(const ParAgent *a, uint64_t now_ms)
+uint64_t par_next_deadline(const ParAgent *a, uint64_t now_ms, int can_apply)
 {
     uint64_t best = 0;
 #define TAKE(t) do { const uint64_t t_ = (t); if (t_ && (!best || t_ < best)) best = t_; } while (0)
@@ -218,18 +240,30 @@ uint64_t par_deadline(const ParAgent *a, uint64_t now_ms)
         TAKE(now_ms + 250 < verify ? now_ms + 250 : verify);
     } else if (a->shown >= 0) {
         const int cover = cover_now(a, now_ms);
+        int want = 0;
         uint64_t at = 0;
-        if (cover == 1) {
-            if (a->force && a->shown != 0) at = a->rot.changed_ms + a->cfg.rot.min_interval_ms;
+        if (cover == 1 && (a->force || !a->landscape_hold)) {
+            if (a->force && a->shown != 0) { want = 1; at = a->rot.changed_ms + a->cfg.rot.min_interval_ms; }
+        } else if (a->landscape_hold) {
+            if (a->shown != 0) { want = 1; at = a->rot.changed_ms + a->cfg.rot.min_interval_ms; }
         } else if (cover == 2) {
-            at = a->hold_until;
+            want = 1; at = a->hold_until;
         } else if (!a->locked && !a->manual && a->edge != PS_EDGE_NONE && a->cfg.rot.degrees[a->edge] != a->shown) {
             const uint64_t settle = a->rot.edge == a->edge ? a->rot.edge_since + a->cfg.rot.settle_ms : now_ms;
             const uint64_t interval = a->rot.rotation >= 0 ? a->rot.changed_ms + a->cfg.rot.min_interval_ms : 0;
-            at = settle > interval ? settle : interval;
+            want = 1; at = settle > interval ? settle : interval;
         }
-        if (at) TAKE(at > a->retry_at ? at : a->retry_at);
+        if (want) {
+            const uint64_t t = at > a->retry_at ? at : a->retry_at;
+            if (t > now_ms) TAKE(t);
+            else if (can_apply) TAKE(now_ms);
+        }
     }
 #undef TAKE
     return best && best < now_ms ? now_ms : best;
+}
+
+uint64_t par_deadline(const ParAgent *a, uint64_t now_ms)
+{
+    return par_next_deadline(a, now_ms, 1);
 }

@@ -7,6 +7,9 @@
  *   - the cover: attached forces 0 degrees at once (Ubuntu's rule: docked is the normal landscape) and, by default, keeps it there (a
  *     rotation made while attached is turned back, PAR_LOCK_HOLD); detached, the sensor counts again only after detach_hold_ms (a
  *     cover being put on or taken off makes and breaks its contacts) and an edge that settled afresh;
+ *   - landscape hold: an external 0-degree hold (such as the login window or lock screen while macOS's stock Accessibility Keyboard
+ *     is enabled, whose direct-touch tap does not rotate) forces and holds 0 degrees, overriding rotation lock and manual rotations;
+ *     released, the sensor settles afresh without the cover's detach_hold_ms;
  *   - what is shown: every rotation asked for must be read back within verify_ms; a refused or unconfirmed one backs off (2 s, doubling
  *     to 60 s), and turning the tablet to another edge asks at once; a rotation made by someone else (System Settings)
  *     is adopted, and automatic rotation then waits until the tablet is turned to another edge;
@@ -46,6 +49,7 @@ typedef struct {
     int force;                     /* attached: 0 is wanted */
     int edge;                      /* PS_EDGE_* as last reported */
     int locked;                    /* the user's rotation lock */
+    int landscape_hold;            /* external 0-degree hold (login/lock screen with stock Accessibility Keyboard) */
     int shown;                     /* degrees WindowServer shows, -1 before the first reading */
     int asked;                     /* degrees asked for and not read back yet, -1 none */
     uint64_t asked_ms;
@@ -70,6 +74,7 @@ void par_init(ParAgent *a, const ParConfig *c);
 void par_cover(ParAgent *a, int cover, uint64_t now_ms);
 void par_edge(ParAgent *a, int edge, uint64_t now_ms);
 void par_lock(ParAgent *a, int locked);
+void par_landscape_hold(ParAgent *a, int held);
 /* What WindowServer shows (after a reconfiguration, and while a rotation is awaited). */
 void par_observed(ParAgent *a, int degrees, uint64_t now_ms);
 /* The backend's answer to an apply: ok = it took the request (the reading back confirms it later). */
@@ -78,6 +83,7 @@ void par_touch_done(ParAgent *a, int degrees, int ok, uint64_t now_ms);
 /* What to do now. can_apply: the agent may rotate at all now (its session is on the console, the display is awake, a backend). */
 ParDecision par_step(ParAgent *a, uint64_t now_ms, int can_apply);
 /* When par_step has something to do next (absolute ms), or 0 when only an input can change anything. */
+uint64_t par_next_deadline(const ParAgent *a, uint64_t now_ms, int can_apply);
 uint64_t par_deadline(const ParAgent *a, uint64_t now_ms);
 /* The edge a rotation corresponds to under the map (PS_EDGE_NONE when none does). */
 int par_edge_of_degrees(const ParConfig *c, int degrees);
