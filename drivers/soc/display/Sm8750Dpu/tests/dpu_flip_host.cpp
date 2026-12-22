@@ -202,6 +202,7 @@ struct DpuModel {
   std::vector<std::pair<uint64_t, uint32_t>> writes;
   uint32_t pendingFlush = 0, status = 0, en = 0, frameCount = 1000, mdssOther = 0;
   bool latchNever = false, rawLatch = true, underrunNext = false;
+  uint32_t ubwcErrNext = 0;
   unsigned flushWrites = 0;
   unsigned refusedStores = 0;
   SmmuModel *smmu = nullptr;
@@ -220,7 +221,8 @@ struct DpuModel {
   }
   void wr(uint64_t pa, uint32_t v)
   {
-    if ((pa & 3u) || pa < kMdp || pa > kMdp + kMdpBytes - 4) {
+    const bool allowMdss = ubwc::isMdssUbwcReg(pa, kMdss);
+    if ((pa & 3u) || (!allowMdss && (pa < kMdp || pa > kMdp + kMdpBytes - 4))) {
       ++refusedStores;
       return;
     }
@@ -238,13 +240,20 @@ struct DpuModel {
       en = v;
       return;
     }
+    for (unsigned i = 0; i < kPipeCount; ++i) {
+      if (pa == kMdp + kPipes[i].base + kUbwcError && (v & ubwc::kErrorClearBit)) {
+        regs[pa] = (regs[pa] & ~ubwc::kErrorStatusMask) | (v & ubwc::kErrorClearBit);
+        return;
+      }
+    }
     regs[pa] = v;
   }
   void latchPipe(unsigned i)
   {
     const uint64_t b = kMdp + kPipes[i].base;
-    for (uint32_t off : {kSrc0Addr, kSrc1Addr, kYStride0, kSrcFormat, kSrcFormatRec1, kSrcXy, kSrcXyRec1, kSrcSize, kSrcSizeRec1,
-                         kOutSize, kOutXy, kMultirect})
+    for (uint32_t off : {kSrc0Addr, kSrc1Addr, kSrc2Addr, kYStride0, kYStride1, kSrcFormat, kSrcFormatRec1, kUnpack, kOpMode,
+                         kUbwcStatic, kFetchConfig, kCdpCntl, kCreqLut0, kCreqLut1,
+                         kSrcXy, kSrcXyRec1, kSrcSize, kSrcSizeRec1, kOutSize, kOutXy, kMultirect})
       active[b + off] = rd(b + off);
   }
   uint32_t act(unsigned pipe, uint32_t off) { return active[kMdp + kPipes[pipe].base + off]; }
@@ -256,6 +265,17 @@ struct DpuModel {
     for (unsigned i = 0; i < kPipeCount; ++i) {
       if (!((pipeAct >> kPipes[i].activeBit) & 1u)) continue;
       if (!act(i, kSrcSize) || !act(i, kSrc0Addr)) continue;
+      if ((act(i, kSrcFormat) & ubwc::kSrcFormatFrameMask) == ubwc::kSrcFormatUbwc) {
+        const uint32_t pxBase = act(i, kSrc0Addr), flBase = act(i, kSrc2Addr);
+        const ubwc::Layout ul = ubwc::layoutBgra8(kPanelWidth, kPanelHeight);
+        for (uint32_t iova : {flBase, flBase + ul.pixelOffset - 1u, pxBase, pxBase + ul.pixelSize - 1u}) {
+          uint64_t pa = 0;
+          fetchIova.push_back(iova);
+          if (!smmu || smmu->translate(iova, &pa)) lastFetch.push_back(pa);
+          else status |= 1u << 26;
+        }
+        continue;
+      }
       const bool two = act(i, kMultirect) & 1u;
       for (unsigned r = 0; r < (two ? 2u : 1u); ++r) {
         const uint32_t addr = act(i, r ? kSrc1Addr : kSrc0Addr), xy = act(i, r ? kSrcXyRec1 : kSrcXy),
@@ -286,6 +306,10 @@ struct DpuModel {
     if (underrunNext) {
       status |= 1u << 26;
       underrunNext = false;
+    }
+    if (ubwcErrNext) {
+      regs[kMdp + kPipes[1].base + kUbwcError] |= ubwcErrNext;
+      ubwcErrNext = 0;
     }
   }
   std::set<uint64_t> written() const
@@ -346,6 +370,9 @@ static void bootState(DpuModel &d, int variant = 0)
       set(b + kUbwcStatic, 0xc0000101u);
       set(b + kFetchConfig, 0x00000087u);
       set(b + kQosCtrl, 0x00000001u);
+      set(b + kCdpCntl, 0x00000009u);
+      set(b + kCreqLut0, 0x22335777u);
+      set(b + kCreqLut1, 0x00112222u);
       set(kMdp + kLmBase + kLmStride * v + lmStage(0) + kLmFgSrcSel, 0xc040u | v);
       set(kMdp + kLmBase + kLmStride * v + kLmOutSize, kPanelHeight << 16 | (kPanelWidth / 4));
       set(kMdp + kLmBase + kLmStride * v + kLmOpMode, (v & 1) ? 0x80000000u : 0u);
@@ -1923,6 +1950,179 @@ static void testCursorOnlyMoves()
   CHECK(r.hw.liveCookies == 0 && d0.refs == 0 && d1.refs == 0 && c0.refs == 0);
 }
 
+static Sm8750DpuFlipRequest ubwcReq(FakeSurface *surface)
+{
+  const ubwc::Layout ul = ubwc::layoutBgra8(kPanelWidth, kPanelHeight);
+  Sm8750DpuFlipRequest r = req(surface, ul.pixelPitch, kFourccBgra);
+  r.ubwc = 1;
+  r.ubwcFlagPitch = ul.flagPitch;
+  r.ubwcPixelOffset = ul.pixelOffset;
+  r.ubwcTotalBytes = ul.totalBytes;
+  return r;
+}
+
+static void testUbwc5Scanout()
+{
+  // 1. Exact SM8750 BGRA8888 3392x2400 UBWC 5.0 plane geometry (matches Mesa fd6_layout.c & dpu_formats.c).
+  const ubwc::Layout ul = ubwc::layoutBgra8(3392, 2400);
+  CHECK(ul.ok);
+  CHECK(ul.pixelPitch == 13568u && ul.flagPitch == 256u);
+  CHECK(ul.pixelOffset == 0x26000u && ul.pixelSize == 0x1f0e000u && ul.totalBytes == 0x1f34000u);
+  CHECK(ul.totalBytes <= 33128448u);   // fits in-place in WindowServer's 3392x2400 '&BGA' allocation
+  CHECK(ubwc::kMdssStaticValue == 0x0000103eu && ubwc::kMdssCtrl2Value == 4u && ubwc::kMdssPredModeValue == 1u);
+  CHECK(ubwc::kFetchConfigUbwc == 0x000c0087u && ubwc::kStaticCtrlRgb8 == 0xc0000000u);
+  CHECK(ubwc::kUnpackRgba8 == 0x03010002u);
+
+  // 2. Non-solo topologies (address-offset split or multirect) cannot scan UBWC 5.0 and refuse cleanly.
+  {
+    Rig rOff(1);
+    CHECK(rOff.ready() && !rOff.f.ubwcReady);
+    FakeSurface s(0x8d0000000ull, 33128448ull);
+    Sm8750DpuFlipRequest q = ubwcReq(&s);
+    CHECK(rOff.f.request(q) == kSm8750DpuFlipFormat);
+  }
+  {
+    Rig rMr(2);
+    CHECK(rMr.ready() && !rMr.f.ubwcReady);
+    FakeSurface s(0x8d0000000ull, 33128448ull);
+    Sm8750DpuFlipRequest q = ubwcReq(&s);
+    CHECK(rMr.f.request(q) == kSm8750DpuFlipFormat);
+  }
+
+  // 3. 4-VIG solo topology (OPD2413): full UBWC 5.0 programming, live UBWC<->Linear switching, cursor, error & guard checks.
+  Rig r(3);
+  r.hw.attachIrq();
+  CHECK(r.ready() && r.f.ubwcReady && r.f.cursorReady);
+
+  // Non-allowlisted MDSS top stores are still refused.
+  r.dpu.wr(kMdss + 0x100u, 1u);
+  CHECK(r.dpu.refusedStores == 1);
+  r.dpu.refusedStores = 0;
+
+  FakeSurface u0(0x8d0000000ull, 33128448ull);   // exact OPD2413 WindowServer '&BGA' allocation size
+  FakeSurface lin(0x8d4000000ull, 2400ull * 13568);
+  FakeSurface cur(0x8e0000000ull, 64ull * 256);
+
+  // 3a. First UBWC 5.0 flip programs MDSS global UBWC 5.0 regs + all 4 VIG SSPPs.
+  r.dpu.writes.clear();
+  Sm8750DpuFlipRequest q = ubwcReq(&u0);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1);
+  CHECK(r.dpu.refusedStores == 0 && r.f.fsr() == 0 && r.f.st.underruns == 0);
+  CHECK(r.f.st.ubwcFlips == 1 && r.f.st.linearFlips == 0 && r.f.st.ubwcErrors == 0);
+  CHECK(r.f.current.ubwc && r.f.current.ubwcTotalBytes == ul.totalBytes && r.f.mdssUbwcProgrammed);
+  CHECK(r.dpu.rd(kMdss + ubwc::kMdssStatic) == ubwc::kMdssStaticValue);
+  CHECK(r.dpu.rd(kMdss + ubwc::kMdssCtrl2) == ubwc::kMdssCtrl2Value);
+  CHECK(r.dpu.rd(kMdss + ubwc::kMdssPredMode) == ubwc::kMdssPredModeValue);
+  const uint32_t u0Iova = sm::slotIova(0);
+  for (unsigned v = 0; v < 4; ++v) {
+    const uint64_t b = kMdp + kPipes[v].base;
+    CHECK(r.dpu.rd(b + kSrc0Addr) == u0Iova + ul.pixelOffset);
+    CHECK(r.dpu.rd(b + kSrc2Addr) == u0Iova);
+    CHECK(r.dpu.rd(b + kYStride0) == ul.pixelPitch);
+    CHECK(r.dpu.rd(b + kYStride1) == ul.flagPitch);
+    CHECK(r.dpu.rd(b + kSrcFormat) == ((0x000237ffu & ~(kFormatAlphaEnable | ubwc::kSrcFormatFrameMask)) | ubwc::kSrcFormatUbwc));
+    CHECK(r.dpu.rd(b + kUnpack) == ubwc::kUnpackRgba8);
+    CHECK(r.dpu.rd(b + kOpMode) == ubwc::kOpModeBwcEn);
+    CHECK(r.dpu.rd(b + kUbwcStatic) == ubwc::kStaticCtrlRgb8);
+    CHECK(r.dpu.rd(b + kFetchConfig) == ubwc::kFetchConfigUbwc);
+    CHECK(r.dpu.rd(b + kCdpCntl) == ubwc::kCdpUbwc);
+    CHECK(r.dpu.rd(b + kCreqLut0) == ubwc::kCreqMacrotile0);
+    CHECK(r.dpu.rd(b + kCreqLut1) == ubwc::kCreqMacrotile1);
+  }
+
+  // 3b. Seamless per-frame switch UBWC 5.0 -> Linear restores every SSPP register to boot linear values.
+  q = req(&lin);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1);
+  CHECK(r.f.st.linearFlips == 1 && r.f.st.ubwcFlips == 1 && !r.f.current.ubwc);
+  const uint32_t linIova = sm::slotIova(1);
+  for (unsigned v = 0; v < 4; ++v) {
+    const uint64_t b = kMdp + kPipes[v].base;
+    CHECK(r.dpu.rd(b + kSrc0Addr) == linIova);
+    CHECK(r.dpu.rd(b + kSrc2Addr) == 0u);
+    CHECK(r.dpu.rd(b + kYStride0) == 13568u);
+    CHECK(r.dpu.rd(b + kYStride1) == 0u);
+    CHECK(r.dpu.rd(b + kSrcFormat) == (0x000237ffu & ~kFormatAlphaEnable));
+    CHECK(r.dpu.rd(b + kUnpack) == 0x03020001u);
+    CHECK(r.dpu.rd(b + kOpMode) == 0u);
+    CHECK(r.dpu.rd(b + kUbwcStatic) == 0xc0000101u);
+    CHECK(r.dpu.rd(b + kFetchConfig) == 0x00000087u);
+    CHECK(r.dpu.rd(b + kCdpCntl) == 0x00000009u);
+    CHECK(r.dpu.rd(b + kCreqLut0) == 0x22335777u);
+    CHECK(r.dpu.rd(b + kCreqLut1) == 0x00112222u);
+  }
+
+  // 3c. Switch Linear -> UBWC 5.0 + linear hardware cursor: MDSS regs are not rewritten redundantly, cursor stays linear.
+  r.dpu.writes.clear();
+  q = ubwcReq(&u0);
+  q.cursor = curReq(&cur, 400, 500);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.current.ubwc);
+  for (auto &w : r.dpu.writes) CHECK(!ubwc::isMdssUbwcReg(w.first, kMdss));
+  const uint64_t dma4 = kMdp + kPipes[8].base;
+  CHECK(r.dpu.rd(dma4 + kSrcFormat) == cursor::kFormatValue && r.dpu.rd(dma4 + kOpMode) == cursor::kOpModeValue);
+
+  // 3d. Sleep/wake invalidation forces MDSS UBWC globals to be reprogrammed on next UBWC flip.
+  r.f.invalidateCleanEpochs();
+  CHECK(!r.f.mdssUbwcProgrammed);
+  r.dpu.writes.clear();
+  q = ubwcReq(&u0);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.mdssUbwcProgrammed);
+  bool wroteMdssStatic = false;
+  for (auto &w : r.dpu.writes)
+    if (w.first == kMdss + ubwc::kMdssStatic) wroteMdssStatic = true;
+  CHECK(wroteMdssStatic);
+
+  // 3e. Refusals on malformed UBWC requests.
+  {
+    Sm8750DpuFlipRequest bad = ubwcReq(&u0);
+    bad.sourceWidth = 2714;
+    bad.sourceHeight = 1920;
+    CHECK(r.f.request(bad) == kSm8750DpuFlipSize);
+
+    bad = ubwcReq(&u0);
+    bad.ubwcFlagPitch = 128;
+    CHECK(r.f.request(bad) == kSm8750DpuFlipStride);
+
+    bad = ubwcReq(&u0);
+    bad.ubwcPixelOffset = 0x20000;
+    CHECK(r.f.request(bad) == kSm8750DpuFlipSize);
+
+    bad = ubwcReq(&u0);
+    bad.offset = 256;
+    CHECK(r.f.request(bad) == kSm8750DpuFlipAlign);
+
+    bad = ubwcReq(&u0);
+    bad.format = 0x52476841;
+    CHECK(r.f.request(bad) == kSm8750DpuFlipFormat);
+
+    FakeSurface small(0x8d8000000ull, 2400ull * 13568);   // linear 32,563,200 < UBWC 32,718,848
+    bad = ubwcReq(&small);
+    CHECK(r.f.request(bad) == kSm8750DpuFlipSize);
+  }
+
+  // 3f. SSPP UBWC error status is detected, counted, and cleared with bit 31 (both on watch() and on flip).
+  r.dpu.regs[kMdp + kPipes[2].base + kUbwcError] = 0x00000003u;
+  r.f.watch();
+  CHECK(r.f.st.ubwcErrors == 1 && (r.dpu.rd(kMdp + kPipes[2].base + kUbwcError) & ubwc::kErrorStatusMask) == 0u);
+  FakeSurface u1(0x8dc000000ull, 33128448ull);
+  r.dpu.ubwcErrNext = 0x00000005u;
+  q = ubwcReq(&u1);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown);
+  CHECK(r.f.st.ubwcErrors == 2 && (r.dpu.rd(kMdp + kPipes[1].base + kUbwcError) & ubwc::kErrorStatusMask) == 0u);
+
+  // 3g. toBoot() cleanly restores boot linear splash and revert() releases all surface cookies.
+  q = req(nullptr);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && !r.f.current.ubwc);
+  for (unsigned v = 0; v < 4; ++v) {
+    const uint64_t b = kMdp + kPipes[v].base;
+    CHECK(r.dpu.rd(b + kSrc0Addr) == uint32_t(kSplash) && r.dpu.rd(b + kSrc2Addr) == 0u);
+    CHECK(r.dpu.rd(b + kUnpack) == 0x03020001u);
+    CHECK(r.dpu.rd(b + kOpMode) == 0u && r.dpu.rd(b + kFetchConfig) == 0x00000087u);
+  }
+  r.f.revert("ubwc5 test cleanup");
+  CHECK(r.dpu.refusedStores == 0);
+  CHECK(r.hw.liveCookies == 0 && u0.refs == 0 && lin.refs == 0 && cur.refs == 0);
+}
+
 int main(int argc, char **argv)
 {
   if (argc > 1) {   // dpu_flip_host N: step N against the model, its log lines as the kernel prints them (docs/drivers/dpu.md §8)
@@ -1964,6 +2164,7 @@ int main(int argc, char **argv)
   testVblankOffDelay();
   testCursorPlane();
   testCursorOnlyMoves();
+  testUbwc5Scanout();
   if (failures) {
     std::printf("%d failures\n", failures);
     return 1;

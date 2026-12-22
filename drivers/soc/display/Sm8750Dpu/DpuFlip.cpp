@@ -36,6 +36,7 @@
 
 extern "C" task_t kernel_task;
 extern "C" volatile int32_t sm8750_dpu_stage;
+extern "C" volatile uint32_t sm8750_dpu_ubwc_scanout_mode;
 extern "C" uint64_t gPhysBase, gPhysSize;
 extern "C" vm_offset_t phystokv_range(uint64_t pa, vm_size_t *length);
 extern "C" boolean_t pmap_valid_page(ppnum_t pn);
@@ -195,7 +196,9 @@ class KernelHw {
   }
   void wr(uint64_t pa, uint32_t v)
   {
-    if (!mdss || (pa & 3u) || pa < kMdp || pa > kMdp + kMdpBytes - 4) {   // MDSS top is read only here; nothing outside the DPU
+    const bool inMdp = pa >= kMdp && pa <= kMdp + kMdpBytes - 4;
+    const bool inMdssUbwc = ubwc::isMdssUbwcReg(pa, kMdss);
+    if (!mdss || (pa & 3u) || (!inMdp && !inMdssUbwc)) {   // MDSS top is read only except the three UBWC global registers
       ++refusedStores;
       return;
     }
@@ -561,7 +564,7 @@ IOReturn scanoutRead(Sm8750DpuScanoutRequest *request, Sm8750DpuScanoutDiagnosti
     cookie = static_cast<Cookie *>(gFlipper.slots.slot[shown].cookie);
   if (cookie) {
     offset = (target.base - smmu::slotIova(unsigned(shown))) +
-             uint64_t(target.sourceY) * target.stride + uint64_t(target.sourceX) * 4;
+             (target.ubwc ? 0ull : uint64_t(target.sourceY) * target.stride + uint64_t(target.sourceX) * 4);
     __atomic_add_fetch(&cookie->references, 1, __ATOMIC_RELAXED);
   }
   const bool boot = flip::sameTarget(target, flip::Target{}) && gFlipper.slots.pending < 0;
@@ -571,7 +574,8 @@ IOReturn scanoutRead(Sm8750DpuScanoutRequest *request, Sm8750DpuScanoutDiagnosti
   IOMemoryMap *map = cookie ? cookie->memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly) : nullptr;
   IOMemoryMap *temporary = map;
   request->error = request->read(request->context, cookie ? cookie->surface : nullptr, map, offset, target.stride,
-                                 cookie ? target.sourceWidth : 0, cookie ? target.sourceHeight : 0);
+                                 cookie ? target.sourceWidth : 0, cookie ? target.sourceHeight : 0,
+                                 cookie ? target.ubwc : false, cookie ? target.ubwcTotalBytes : 0u);
   if (temporary) temporary->release();
   gHw.surfaceRelease(cookie);
   if (request->error) return kIOReturnSuccess;
@@ -669,7 +673,10 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
   const bool before = gFlipper.watching();
   gFlipper.request(*r, reinterpret_cast<uintptr_t>(handoff) == kSm8750DpuFlipProducerComplete);
   const bool after = gFlipper.watching();
-  if (gFlipper.state != flip::State::ready) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
+  if (gFlipper.state != flip::State::ready) {
+    __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&sm8750_dpu_ubwc_scanout_mode, 0u, __ATOMIC_RELEASE);
+  }
   IOLockUnlock(lock);
   if (after && !before) gWatch.kick();
   return true;
@@ -765,8 +772,35 @@ int cleanSkipSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
   return 0;
 }
 
+void syncUbwcModeLocked()
+{
+  const uint32_t live = (gFlipper.state == flip::State::ready && gFlipper.ubwcReady) ? gFlipper.cfg.ubwcMode : 0u;
+  __atomic_store_n(&sm8750_dpu_ubwc_scanout_mode, live, __ATOMIC_RELEASE);
+}
+
+int ubwcScanoutSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+  if (!lock) return ENODEV;
+  IOLockLock(lock);
+  int value = int((gFlipper.state == flip::State::ready && gFlipper.ubwcReady) ? gFlipper.cfg.ubwcMode : 0u);
+  IOLockUnlock(lock);
+  if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  const int err = sysctl_handle_int(oid, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 0 && value != 1 && value != 2) return EINVAL;
+  IOLockLock(lock);
+  gFlipper.cfg.ubwcMode = uint32_t(value);
+  syncUbwcModeLocked();
+  const uint32_t effective = __atomic_load_n(&sm8750_dpu_ubwc_scanout_mode, __ATOMIC_ACQUIRE);
+  IOLockUnlock(lock);
+  note("ubwc: machdep.sm8750_dpu_ubwc_scanout=%d (effective %u)", value, effective);
+  return 0;
+}
+
 void publishWatchProperties(uint64_t timeouts, uint64_t late, uint64_t underruns, uint64_t refusedStores,
-                            bool curReady, uint64_t curFlips, uint64_t curOnly, uint64_t curMaps)
+                            bool curReady, uint64_t curFlips, uint64_t curOnly, uint64_t curMaps,
+                            bool ubwcReady, uint32_t ubwcMode, uint64_t ubwcFlips, uint64_t linearFlips, uint64_t ubwcErrors)
 {
   if (!gOwner) return;
   gOwner->setProperty("sm8750-dpu-latch-timeouts", timeouts, 64);
@@ -777,6 +811,11 @@ void publishWatchProperties(uint64_t timeouts, uint64_t late, uint64_t underruns
   gOwner->setProperty("sm8750-dpu-cursor-flips", curFlips, 64);
   gOwner->setProperty("sm8750-dpu-cursor-only-flips", curOnly, 64);
   gOwner->setProperty("sm8750-dpu-cursor-maps", curMaps, 64);
+  gOwner->setProperty("sm8750-dpu-ubwc-ready", ubwcReady);
+  gOwner->setProperty("sm8750-dpu-ubwc-mode", ubwcMode, 32);
+  gOwner->setProperty("sm8750-dpu-ubwc-flips", ubwcFlips, 64);
+  gOwner->setProperty("sm8750-dpu-linear-flips", linearFlips, 64);
+  gOwner->setProperty("sm8750-dpu-ubwc-errors", ubwcErrors, 64);
 }
 
 int misrSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -818,8 +857,12 @@ int misrSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   const uint64_t curFlips = gFlipper.st.cursorFlips, curOnly = gFlipper.st.cursorOnlyFlips, curMaps = gFlipper.st.cursorMaps;
   const uint64_t refusedStores = gHw.refusedStores;
   const bool curReady = gFlipper.cursorReady;
+  const bool ubwcReady = gFlipper.ubwcReady;
+  const uint32_t ubwcMode = __atomic_load_n(&sm8750_dpu_ubwc_scanout_mode, __ATOMIC_ACQUIRE);
+  const uint64_t ubwcFlips = gFlipper.st.ubwcFlips, linearFlips = gFlipper.st.linearFlips, ubwcErrors = gFlipper.st.ubwcErrors;
   IOLockUnlock(lock);
-  publishWatchProperties(timeouts, late, underruns, refusedStores, curReady, curFlips, curOnly, curMaps);
+  publishWatchProperties(timeouts, late, underruns, refusedStores, curReady, curFlips, curOnly, curMaps,
+                         ubwcReady, ubwcMode, ubwcFlips, linearFlips, ubwcErrors);
   char out[192];
   snprintf(out, sizeof out,
            "ok=%u lm0=%08x lm1=%08x lm2=%08x lm3=%08x ctrl=%08x,%08x,%08x,%08x ms=%u",
@@ -850,6 +893,17 @@ void registerCleanSkipSysctl()
   oidMisr.oid_descr = "Sm8750Dpu LM0..LM3 hardware pixel MISR signatures";
   oidMisr.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&oidMisr);
+
+  static struct sysctl_oid oidUbwc;
+  oidUbwc.oid_parent = &sysctl__machdep_children;
+  oidUbwc.oid_number = OID_AUTO;
+  oidUbwc.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oidUbwc.oid_name = "sm8750_dpu_ubwc_scanout";
+  oidUbwc.oid_handler = ubwcScanoutSysctl;
+  oidUbwc.oid_fmt = "I";
+  oidUbwc.oid_descr = "Sm8750Dpu UBWC 5.0 direct scanout mode (0 off/linear, 2 all)";
+  oidUbwc.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oidUbwc);
 }
 
 }  // namespace
@@ -869,6 +923,8 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (cfg.watchS > 3600) cfg.watchS = 3600;
   cfg.cadenceS = bootArg("sm8750-dpu-cadence", 0);
   if (cfg.cadenceS > 3600) cfg.cadenceS = 3600;
+  cfg.ubwcMode = bootArg("sm8750-dpu-ubwc", 2);
+  if (cfg.ubwcMode > 2) cfg.ubwcMode = 2;
   stage(6, "B1b: zero-copy flips (docs/drivers/dpu.md section 8)");
   note("B1b: sm8750-dpu-flip=%u irq=%u flush=%#x underrun-stops-ladder=%u latch=%u ms watch=%u s smmu=%u cadence=%u s", cfg.level,
        cfg.irq, cfg.flush, cfg.underrun, cfg.latchMs, cfg.watchS, smmuLevel, cfg.cadenceS);
@@ -926,6 +982,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   IOLockLock(lock);
   const bool ok = gFlipper.ladder(s, m, identity);
   const bool ready = gFlipper.state == flip::State::ready;
+  syncUbwcModeLocked();
   IOLockUnlock(lock);
   note("B1b: %llu DPU stores, %llu SMMU stores (all to bank page %#x), %llu refused stores", (unsigned long long)gHw.stores,
        (unsigned long long)gHw.smmuStores, gHw.bankOff, (unsigned long long)gHw.refusedStores);
@@ -949,13 +1006,20 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     if (!paused) gFlipper.watch();
     const bool watching = !paused && gFlipper.watching();
     const bool failed = gFlipper.state == flip::State::failed;
-    if (failed) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
+    if (failed) {
+      __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
+      __atomic_store_n(&sm8750_dpu_ubwc_scanout_mode, 0u, __ATOMIC_RELEASE);
+    }
     const uint64_t timeouts = gFlipper.st.latchTimeouts, late = gFlipper.st.lateLatches, underruns = gFlipper.st.underruns;
     const uint64_t curFlips = gFlipper.st.cursorFlips, curOnly = gFlipper.st.cursorOnlyFlips, curMaps = gFlipper.st.cursorMaps;
     const uint64_t refusedStores = gHw.refusedStores;
     const bool curReady = gFlipper.cursorReady;
+    const bool ubwcReady = gFlipper.ubwcReady;
+    const uint32_t ubwcMode = __atomic_load_n(&sm8750_dpu_ubwc_scanout_mode, __ATOMIC_ACQUIRE);
+    const uint64_t ubwcFlips = gFlipper.st.ubwcFlips, linearFlips = gFlipper.st.linearFlips, ubwcErrors = gFlipper.st.ubwcErrors;
     IOLockUnlock(lock);
-    publishWatchProperties(timeouts, late, underruns, refusedStores, curReady, curFlips, curOnly, curMaps);
+    publishWatchProperties(timeouts, late, underruns, refusedStores, curReady, curFlips, curOnly, curMaps,
+                           ubwcReady, ubwcMode, ubwcFlips, linearFlips, ubwcErrors);
     if (failed) {
       IOLockLock(lock);
       gFlipper.summary(true);

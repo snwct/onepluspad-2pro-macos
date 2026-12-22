@@ -41,6 +41,7 @@ constexpr uint32_t kCcMdssGdsc = 0x9000, kCcAhb = 0x80b0, kCcMdp = 0x8010, kCcVs
 
 // ------------------------------------------------------------------------------------------------------------- MDSS top
 constexpr uint32_t kMdssHwVersion = 0x00, kMdssIntrStatus = 0x10;   // msm msm_mdss: HW_INTR_STATUS, one bit per sub-block
+constexpr uint32_t kMdssUbwcDecVer = 0x58, kMdssUbwcStatic = 0x144, kMdssUbwcCtrl2 = 0x150, kMdssUbwcPredMode = 0x154;
 
 // ---------------------------------------------------------------------------------------------------------------- DPU top
 // (msm dpu_hwio.h, the 7xxx interrupt set of dpu_hw_interrupts.c)

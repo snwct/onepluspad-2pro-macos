@@ -309,9 +309,11 @@ void reportVote(const AhbVote &v)
 void reportTop(const Survey &s)
 {
   const TopRegs &t = s.top;
-  note("mdss hw version %08x (%u.%u.%u) intr status %08x; dpu top intf-sel %08x intr en %08x status %08x intr2 en %08x status %08x "
-       "split %08x/%08x/%08x vsync-sel %08x dce-sel %08x dp-phy-intf-sel %08x danger %08x safe %08x",
-       s.mdssVersion, s.mdssVersion >> 28, (s.mdssVersion >> 16) & 0xfffu, s.mdssVersion & 0xffffu, s.mdssIntr, t.intfSel, t.intrEn,
+  note("mdss hw version %08x (%u.%u.%u) intr status %08x ubwc dec %08x static %08x ctrl2 %08x pred %08x; dpu top intf-sel %08x "
+       "intr en %08x status %08x intr2 en %08x status %08x split %08x/%08x/%08x vsync-sel %08x dce-sel %08x dp-phy-intf-sel %08x "
+       "danger %08x safe %08x",
+       s.mdssVersion, s.mdssVersion >> 28, (s.mdssVersion >> 16) & 0xfffu, s.mdssVersion & 0xffffu, s.mdssIntr, s.mdssUbwcDecVer,
+       s.mdssUbwcStatic, s.mdssUbwcCtrl2, s.mdssUbwcPredMode, t.intfSel, t.intrEn,
        t.intrStatus, t.intr2En, t.intr2Status, t.splitEn, t.splitUpper, t.splitLower, t.vsyncSel, t.dceSel, t.dpPhyIntfSel,
        t.danger, t.safe);
   char en[64];

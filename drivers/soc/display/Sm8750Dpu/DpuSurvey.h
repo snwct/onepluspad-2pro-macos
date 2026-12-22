@@ -26,7 +26,7 @@ struct ClockGate {
 };
 struct PipeRegs {
   uint32_t srcSize, srcXy, outSize, outXy, addr[4], ystride[2], format, unpack, opMode, constColor, ubwcStatic, fetchConfig, qos,
-      swStatus, ubwcError, multirect, srcSize1, srcXy1, outSize1, outXy1, format1, unpack1, opMode1;
+      swStatus, creqLut[2], cdpCntl, ubwcError, multirect, srcSize1, srcXy1, outSize1, outXy1, format1, unpack1, opMode1;
 };
 struct CtlRegs {
   uint32_t top, flush, start, prepare, merge3dActive, dscActive, wbActive, cwbActive, intfActive, cdmActive, fetchActive,
@@ -94,6 +94,7 @@ struct TopRegs {
 struct Survey {
   ClockGate clocks;
   uint32_t mdssVersion = 0, mdssIntr = 0;
+  uint32_t mdssUbwcDecVer = 0, mdssUbwcStatic = 0, mdssUbwcCtrl2 = 0, mdssUbwcPredMode = 0;
   TopRegs top{};
   PipeRegs pipes[kPipeCount]{};
   CtlRegs ctls[kCtlCount]{};
@@ -168,6 +169,10 @@ void surveyDpu(Survey &s, Load load)
   };
   s.mdssVersion = rd(kMdss + kMdssHwVersion);
   s.mdssIntr = rd(kMdss + kMdssIntrStatus);
+  s.mdssUbwcDecVer = rd(kMdss + kMdssUbwcDecVer);
+  s.mdssUbwcStatic = rd(kMdss + kMdssUbwcStatic);
+  s.mdssUbwcCtrl2 = rd(kMdss + kMdssUbwcCtrl2);
+  s.mdssUbwcPredMode = rd(kMdss + kMdssUbwcPredMode);
   TopRegs &t = s.top;
   t.intfSel = rd(kMdp + kTopIntfSel);
   t.intr2En = rd(kMdp + kTopIntr2En);
@@ -200,6 +205,9 @@ void surveyDpu(Survey &s, Load load)
     p.fetchConfig = rd(b + kFetchConfig);
     p.qos = rd(b + kQosCtrl);
     p.swStatus = rd(b + kAddrSwStatus);
+    p.creqLut[0] = rd(b + kCreqLut0);
+    p.creqLut[1] = rd(b + kCreqLut1);
+    p.cdpCntl = rd(b + kCdpCntl);
     p.ubwcError = rd(b + kUbwcError);
     p.multirect = rd(b + kMultirect);
     p.srcSize1 = rd(b + kSrcSizeRec1);

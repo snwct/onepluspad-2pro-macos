@@ -22,7 +22,7 @@
 
 #define kSm8750DpuServiceClass "Sm8750Dpu"
 #define kSm8750DpuFlipFunction "Sm8750DpuFlip"
-#define kSm8750DpuFlipVersion 5u
+#define kSm8750DpuFlipVersion 6u
 
 // Hardware vsync subscription and vblank keep-alive for NativeGopDisplay. Non-blocking; safe to call from the
 // work loop or swap path while a flip waits. Callback runs in primary interrupt context with Sm8750Dpu's IRQ lock held.
@@ -62,7 +62,7 @@ class OSObject;
 class IOMemoryMap;
 struct Sm8750DpuScanoutRequest {
   int (*read)(void *context, const OSObject *surface, IOMemoryMap *map, uint64_t offset, uint32_t stride,
-              uint32_t width, uint32_t height);
+              uint32_t width, uint32_t height, bool ubwc, uint32_t ubwcTotalBytes);
   void *context;
   int error;                  // callback result
   bool changed;               // scanout changed while reading (caller keeps the frame)
@@ -137,6 +137,12 @@ struct Sm8750DpuFlipRequest {
   uint32_t copyUs;            // the caller's mean copy time so far (0: unknown): what a flip saves, for Sm8750Dpu's log
   // Full-panel source ROI; zero width/height keeps the legacy native request.
   uint32_t sourceX, sourceY, sourceWidth, sourceHeight;
+  // Direct UBWC 5.0 BGRA8888 scanout (ubwc != 0: unscaled full-panel, flag plane at offset,
+  // pixel plane at offset + ubwcPixelOffset, total span ubwcTotalBytes).
+  uint32_t ubwc;
+  uint32_t ubwcFlagPitch;
+  uint32_t ubwcPixelOffset;
+  uint32_t ubwcTotalBytes;
   Sm8750DpuCursorRequest cursor;
   // out
   uint32_t result;            // Sm8750DpuFlipResult

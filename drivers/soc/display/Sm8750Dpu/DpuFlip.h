@@ -43,6 +43,7 @@
 #include "DpuSmmu.h"
 #include "DpuCadence.h"
 #include "DpuScale.h"
+#include "DpuUbwc.h"
 #include "Sm8750DpuFlipClient.h"
 
 namespace sm8750dpu {
@@ -79,7 +80,9 @@ uint32_t serviceIrq(Rd rd, Wr wr)
 struct PipeState {
   unsigned pipe = 0;          // kPipes index
   bool multirect = false;     // rect 1 fetches too (SRC1, YSTRIDE0's upper half, SRC_FORMAT_REC1)
-  uint32_t addr[2] = {0, 0}, offset[2] = {0, 0}, ystride0 = 0, format[2] = {0, 0};
+  uint32_t addr[2] = {0, 0}, offset[2] = {0, 0}, ystride0 = 0, format[2] = {0, 0}, unpack = 0;
+  uint32_t addr2 = 0, ystride1 = 0, opMode = 0, ubwcStatic = 0, fetchConfig = 0, cdpCntl = 0, creqLut[2] = {0, 0};
+  uint32_t srcXy = 0, srcSize = 0;
 };
 struct FlipPath {
   bool ok = false;
@@ -129,6 +132,17 @@ inline FlipPath flipPath(const Survey &s, uint32_t flushOverride)
     ps.ystride0 = r.ystride[0];
     ps.format[0] = r.format;
     ps.format[1] = r.format1;
+    ps.unpack = r.unpack;
+    ps.addr2 = r.addr[2];
+    ps.ystride1 = r.ystride[1];
+    ps.opMode = r.opMode;
+    ps.ubwcStatic = r.ubwcStatic;
+    ps.fetchConfig = r.fetchConfig;
+    ps.cdpCntl = r.cdpCntl;
+    ps.creqLut[0] = r.creqLut[0];
+    ps.creqLut[1] = r.creqLut[1];
+    ps.srcXy = r.srcXy;
+    ps.srcSize = r.srcSize;
     for (unsigned k = 0; k < (v.rect1 ? 2u : 1u); ++k) {
       ps.addr[k] = v.addr[k];
       ps.offset[k] = v.addr[k] - uint32_t(kSplash);
@@ -146,6 +160,8 @@ struct Target {
   uint32_t base = uint32_t(kSplash), stride = kSplashStride;
   bool surface = false;       // not the boot framebuffer (the alpha bit cleared when the path has one)
   uint32_t sourceX = 0, sourceY = 0, sourceWidth = kPanelWidth, sourceHeight = kPanelHeight;
+  bool ubwc = false;
+  uint32_t ubwcFlagPitch = 0, ubwcPixelOffset = 0, ubwcTotalBytes = 0;
 };
 constexpr uint32_t rectAddress(uint32_t offset, const Target &t)
 {
@@ -166,7 +182,9 @@ inline bool sameTarget(const Target &a, const Target &b)
 {
   return a.base == b.base && a.stride == b.stride && a.surface == b.surface &&
          a.sourceX == b.sourceX && a.sourceY == b.sourceY &&
-         a.sourceWidth == b.sourceWidth && a.sourceHeight == b.sourceHeight;
+         a.sourceWidth == b.sourceWidth && a.sourceHeight == b.sourceHeight &&
+         a.ubwc == b.ubwc && a.ubwcFlagPitch == b.ubwcFlagPitch &&
+         a.ubwcPixelOffset == b.ubwcPixelOffset && a.ubwcTotalBytes == b.ubwcTotalBytes;
 }
 
 // The surface rules (the 'BGRA' requests NativeGopDisplay sends). Rows and offsets in multiples of 64 bytes is this driver's policy,
@@ -186,6 +204,26 @@ inline Need checkSurface(const Sm8750DpuFlipRequest &r)
     return n;
   }
   const uint32_t w = r.sourceWidth ? r.sourceWidth : kPanelWidth, h = r.sourceHeight ? r.sourceHeight : kPanelHeight;
+  if (r.ubwc) {
+    if (r.format != kFourccBgra) n.result = kSm8750DpuFlipFormat;
+    else if (r.planes > 1) n.result = kSm8750DpuFlipPlanes;
+    else if (r.width != kPanelWidth || r.height != kPanelHeight || w != kPanelWidth || h != kPanelHeight || r.sourceX || r.sourceY)
+      n.result = kSm8750DpuFlipSize;
+    else if (r.offset & (ubwc::kPlaneSizeAlign - 1u)) n.result = kSm8750DpuFlipAlign;
+    else {
+      const ubwc::Layout ul = ubwc::layoutBgra8(uint32_t(r.width), uint32_t(r.height));
+      if (!ul.ok || r.rowBytes != ul.pixelPitch || r.ubwcFlagPitch != ul.flagPitch)
+        n.result = kSm8750DpuFlipStride;
+      else if (r.ubwcPixelOffset != ul.pixelOffset || r.ubwcTotalBytes != ul.totalBytes)
+        n.result = kSm8750DpuFlipSize;
+      else {
+        n.bytes = ul.totalBytes;
+        if (r.offset > smmu::kSlotBytes || r.offset + n.bytes + 4096 > smmu::kSlotBytes - smmu::kGuardPages * 4096ull)
+          n.result = kSm8750DpuFlipSize;
+      }
+    }
+    return n;
+  }
   if (r.format != kFourccBgra) n.result = kSm8750DpuFlipFormat;
   else if (r.planes > 1) n.result = kSm8750DpuFlipPlanes;
   else if (!w || !h || w > 8192 || h > 8192 || uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height) n.result = kSm8750DpuFlipSize;
@@ -231,6 +269,7 @@ struct Config {
   uint32_t summaryS = 60;     // the rate-limited summary line
   uint32_t detailFlips = 8;   // flips logged one by one
   uint32_t cadenceS = 0;      // sm8750-dpu-cadence=S (default 0 off): a "cadence N:" line every S s of flips (DpuCadence.h)
+  uint32_t ubwcMode = 2;      // sm8750-dpu-ubwc / machdep.sm8750_dpu_ubwc_scanout: 0 off (linear), 2 on (UBWC 5.0)
 };
 
 enum class State : uint8_t { off, ready, failed };
@@ -311,6 +350,7 @@ struct Cadence {
 
 struct Stats {
   uint64_t flips = 0, reshows = 0, toBoot = 0, maps = 0, evictions = 0, cleans = 0;
+  uint64_t ubwcFlips = 0, linearFlips = 0, ubwcErrors = 0;
   uint64_t cursorFlips = 0, cursorOnlyFlips = 0, cursorMaps = 0, cursorCleans = 0, cursorCleanUs = 0;
   uint64_t latchUs = 0, latchMaxUs = 0, mapUs = 0, cleanUs = 0, workUs = 0, copyUs = 0;
   uint64_t latchTimeouts = 0;   // flushes that did not latch within the timeout (that frame refused, the next one flips)
@@ -361,6 +401,8 @@ class Flipper {
   uint64_t guardPa = 0;
   scale::Saved scaling[4];
   bool scaleReady = false;
+  bool ubwcReady = false;
+  bool mdssUbwcProgrammed = false;
   bool cursorReady = false;
   cursor::PipeDefaults cursorDefaults{};
   Target current;             // what the pipes fetch (latched)
@@ -390,6 +432,7 @@ class Flipper {
   {
     for (auto &epoch : cleanEpochs) epoch = {};
     programmedValid = false;  // timing/power discontinuities also invalidate register assumptions
+    mdssUbwcProgrammed = false;
     cursorProgrammedValid = false;
     cursorCurrent = {};
     cursorProgrammed = {};
@@ -447,9 +490,37 @@ class Flipper {
   // On Erhai (dst_w = 848 per pipe, vtotal = 2658, 120 Hz), 150% (src_h = 3200 -> dst_h = 2400) needs 360.64 MHz raw /
   // 378.67 MHz adjusted. Boot leaves DISP_CC_MDSS_MDP_CLK fixed at SM8750's top OPP of 575 MHz (disp_cc_pll0 = 1725 MHz
   // div 3, MMCX NOM_L1), leaving 34.1% headroom with no runtime clock vote change required.
+  void programMdssUbwc()
+  {
+    if (mdssUbwcProgrammed) return;
+    hw.wr(kMdss + ubwc::kMdssStatic, ubwc::kMdssStaticValue);
+    hw.wr(kMdss + ubwc::kMdssCtrl2, ubwc::kMdssCtrl2Value);
+    hw.wr(kMdss + ubwc::kMdssPredMode, ubwc::kMdssPredModeValue);
+    hw.barrier();
+    mdssUbwcProgrammed = true;
+  }
+  uint32_t checkUbwcErrors(const char *where)
+  {
+    uint32_t err = 0;
+    for (unsigned i = 0; i < path.count; ++i) {
+      const uint64_t b = kMdp + kPipes[path.pipe[i].pipe].base;
+      const uint32_t v = hw.rd(b + kUbwcError) & ubwc::kErrorStatusMask;
+      if (v) {
+        err |= v;
+        hw.wr(b + kUbwcError, ubwc::kErrorClearBit);
+      }
+    }
+    if (err) {
+      if (++st.ubwcErrors <= 8 || st.ubwcErrors % 1000 == 0)
+        hw.note("ubwc-err %08x %s (%llu so far)", err, where, (unsigned long long)st.ubwcErrors);
+    }
+    return err;
+  }
   void programBase(const Target &t)
   {
+    if (t.ubwc) programMdssUbwc();
     const bool scaleChanged = !programmedValid || !sameScale(programmed, t);
+    const bool ubwcTransition = !programmedValid || programmed.ubwc != t.ubwc;
     for (unsigned i = 0; i < path.count; ++i) {
       const PipeState &ps = path.pipe[i];
       const uint64_t b = kMdp + kPipes[ps.pipe].base;
@@ -465,12 +536,42 @@ class Flipper {
         } else
           scale::restore(hw, b, scaling[i]);
       }
-      hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
-      if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));
-      hw.wr(b + kYStride0, ps.multirect ? t.stride << 16 | t.stride : (ps.ystride0 & 0xffff0000u) | t.stride);
-      const uint32_t clear = t.surface && path.alpha ? kFormatAlphaEnable : 0;
-      hw.wr(b + kSrcFormat, ps.format[0] & ~clear);
-      if (ps.multirect) hw.wr(b + kSrcFormatRec1, ps.format[1] & ~clear);
+      if (t.ubwc) {
+        hw.wr(b + kSrc0Addr, t.base + t.ubwcPixelOffset);
+        hw.wr(b + kSrc1Addr, 0);
+        hw.wr(b + kSrc2Addr, t.base);
+        hw.wr(b + kSrc3Addr, 0);
+        hw.wr(b + kYStride0, t.stride);
+        hw.wr(b + kYStride1, t.ubwcFlagPitch);
+        const uint32_t clear = path.alpha ? kFormatAlphaEnable : 0;
+        hw.wr(b + kSrcFormat, ((ps.format[0] & ~(clear | ubwc::kSrcFormatFrameMask)) | ubwc::kSrcFormatUbwc));
+        hw.wr(b + kUnpack, ubwc::kUnpackRgba8);
+        hw.wr(b + kOpMode, (ps.opMode & ~ubwc::kOpModeBwcMask) | ubwc::kOpModeBwcEn);
+        hw.wr(b + kUbwcStatic, ubwc::kStaticCtrlRgb8);
+        hw.wr(b + kFetchConfig, ubwc::kFetchConfigUbwc);
+        hw.wr(b + kCdpCntl, ubwc::kCdpUbwc);
+        hw.wr(b + kCreqLut0, ubwc::kCreqMacrotile0);
+        hw.wr(b + kCreqLut1, ubwc::kCreqMacrotile1);
+        hw.wr(b + kUbwcError, ubwc::kErrorClearBit);
+      } else {
+        if (ubwcTransition && (programmed.ubwc || current.ubwc)) {
+          hw.wr(b + kSrc2Addr, ps.addr2);
+          hw.wr(b + kYStride1, ps.ystride1);
+          hw.wr(b + kUnpack, ps.unpack);
+          hw.wr(b + kUbwcStatic, ps.ubwcStatic);
+          hw.wr(b + kFetchConfig, ps.fetchConfig);
+          hw.wr(b + kCdpCntl, ps.cdpCntl);
+          hw.wr(b + kCreqLut0, ps.creqLut[0]);
+          hw.wr(b + kCreqLut1, ps.creqLut[1]);
+          if (!isScaled(t)) hw.wr(b + kOpMode, ps.opMode);
+        }
+        hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
+        if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));
+        hw.wr(b + kYStride0, ps.multirect ? t.stride << 16 | t.stride : (ps.ystride0 & 0xffff0000u) | t.stride);
+        const uint32_t clear = t.surface && path.alpha ? kFormatAlphaEnable : 0;
+        hw.wr(b + kSrcFormat, ps.format[0] & ~clear);
+        if (ps.multirect) hw.wr(b + kSrcFormatRec1, ps.format[1] & ~clear);
+      }
     }
     // Follow staged values, not current: rollback must restore a failed flush too.
     programmed = t;
@@ -634,6 +735,15 @@ class Flipper {
       programmedValid = true;
     }
     hw.note("QSEED full-panel scaling: %s", scaleReady ? "ready" : "unsupported boot geometry");
+    ubwcReady = path.count > 0;
+    for (unsigned i = 0; i < path.count && ubwcReady; ++i) {
+      const PipeState &ps = path.pipe[i];
+      ubwcReady = ubwc::pipeEligible(ps.multirect, ps.offset[0], ps.srcXy & 0xffffu, ps.srcXy >> 16,
+                                     ps.srcSize & 0xffffu, ps.srcSize >> 16);
+    }
+    mdssUbwcProgrammed = false;
+    hw.note("UBWC 5.0 direct scanout: %s (mode %u)", ubwcReady ? "ready" : "unsupported boot geometry",
+            ubwcReady ? cfg.ubwcMode : 0u);
     cursorReady = cursor::capable(s, path.ctl, &cursorDefaults);
     cursorCurrent = {};
     cursorProgrammed = {};
@@ -1087,6 +1197,7 @@ class Flipper {
     const uint64_t t0 = hw.nowUs();
     r.latchUs = r.workUs = 0;
     if (state != State::ready) return refuse(r, kSm8750DpuFlipOff);
+    if (r.ubwc && !ubwcReady) return refuse(r, kSm8750DpuFlipFormat);
     const Need need = checkSurface(r);
     if (need.result != kSm8750DpuFlipShown) return refuse(r, need.result);
     const uint32_t sw = r.sourceWidth ? r.sourceWidth : kPanelWidth, sh = r.sourceHeight ? r.sourceHeight : kPanelHeight;
@@ -1144,7 +1255,8 @@ class Flipper {
     PreparedCursor pc{};
     const uint32_t curErr = prepareCursor(r.cursor, pc, false);
     if (curErr != kSm8750DpuFlipShown) return refuse(r, curErr);
-    const Target t{smmu::slotIova(unsigned(s)) + uint32_t(r.offset), uint32_t(r.rowBytes), true, r.sourceX, r.sourceY, sw, sh};
+    const Target t{smmu::slotIova(unsigned(s)) + uint32_t(r.offset), uint32_t(r.rowBytes), true,
+                   r.sourceX, r.sourceY, sw, sh, r.ubwc != 0, r.ubwcFlagPitch, r.ubwcPixelOffset, r.ubwcTotalBytes};
     const bool baseChanged = !(s == slots.shown && sameTarget(current, t) && programmedValid && sameTarget(programmed, t));
     const bool curNewProgram = pc.apply && (!cursorProgrammedValid || !cursorProgrammed.sameGeometry(pc.target) ||
                                             cursorSlots.pending >= 0);
@@ -1177,6 +1289,7 @@ class Flipper {
       return refuse(r, kSm8750DpuFlipLatch);
     }
     if (const uint32_t u = underruns()) noteUnderrun(u, "at a flip");
+    if (t.ubwc) checkUbwcErrors("at a flip");
     if (baseChanged) {
       slots.shown = s;
       slots.pending = -1;
@@ -1197,17 +1310,20 @@ class Flipper {
     if (cfg.cadenceS && baseChanged) cadenceFlip(hw.nowUs(), t0, cleanUs, l.us, work);
     r.result = kSm8750DpuFlipShown;
     r.workUs = uint32_t(work);
-    if (baseChanged) ++st.flips;
-    else ++st.reshows;
+    if (baseChanged) {
+      ++st.flips;
+      if (t.ubwc) ++st.ubwcFlips;
+      else ++st.linearFlips;
+    } else ++st.reshows;
     st.recordCleanShown(action);
     ++st.windowFlips;
     st.workUs += work;
     st.copyUs += r.copyUs ? r.copyUs : 39000;
     if (baseChanged && st.flips <= cfg.detailFlips)
-      hw.note("flip %llu: %llux%llu row %llu -> window %d iova %#x%s, clean %llu us, ctl%d flush %08x latched in %u us (%u vsync "
+      hw.note("flip %llu: %llux%llu row %llu%s -> window %d iova %#x%s, clean %llu us, ctl%d flush %08x latched in %u us (%u vsync "
               "interrupts)", (unsigned long long)st.flips, (unsigned long long)r.width, (unsigned long long)r.height,
-              (unsigned long long)r.rowBytes, s, t.base, mapped ? " (mapped now)" : "", (unsigned long long)cleanUs, path.ctl,
-              path.flushMask, l.us, l.irqs);
+              (unsigned long long)r.rowBytes, t.ubwc ? " UBWC5" : "", s, t.base, mapped ? " (mapped now)" : "",
+              (unsigned long long)cleanUs, path.ctl, path.flushMask, l.us, l.irqs);
     summary(false);
     return r.result;
   }
@@ -1265,6 +1381,8 @@ class Flipper {
         revert("an SMMU fault while a surface was shown");
       } else if (const uint32_t u = underruns()) {
         noteUnderrun(u, "while a surface was shown");
+      } else if (current.ubwc) {
+        checkUbwcErrors("while a surface was shown");
       }
     }
     summary(false);

@@ -12,6 +12,8 @@ extern "C" {volatile uint64_t native_adreno_contig_backoff[2];}
 /* 0 keeps user BOs cacheable and maintained by their user (int-070..097); 1 (default) write-combines them, as the GPU maps them
  * non-cacheable. The board's GPU context reads it to write-combine the BO pool once. */
 extern "C" {volatile uint32_t native_adreno_wc_enabled=1;}
+/* Sm8750Dpu publishes its live UBWC 5.0 direct scanout mode (0=off, 1=apps, 2=all) here so sandboxed GPU clients read it via QUERY. */
+extern "C" {volatile uint32_t sm8750_dpu_ubwc_scanout_mode=0;}
 /* ARCHITECTURE 6.5 step 3: the slot encoding of handles stays off until the Turnip order fix and the FIFO quarantine ran on the device. */
 extern "C" {volatile uint32_t native_adreno_slot_handles=0;}
 /* BoImport record: [0] calls, [1] refused, [2..5] last refusal (status, stage, bytes, address), [6..9] first refusal. Stages 1..3 are
@@ -365,6 +367,9 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     params->flags=NativeAdrenoParamsHostImport;
     if(native_adreno_wc_enabled && NativeAdrenoMemory::tierEligible(a830tier::kSlab))
         params->flags|=NativeAdrenoParamsGpuPrivate;
+    const uint32_t ubwc_mode=__atomic_load_n(&sm8750_dpu_ubwc_scanout_mode,__ATOMIC_ACQUIRE) & NativeAdrenoParamsDpuUbwcModeMask;
+    if(ubwc_mode<=2u)
+        params->flags|=ubwc_mode<<NativeAdrenoParamsDpuUbwcModeShift;
     params->max_bo_bytes=maxObjectBytes();   /* UniXNU-piano: the window's in macOS builds */
     return kIOReturnSuccess;
 }
