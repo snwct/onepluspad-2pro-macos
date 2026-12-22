@@ -47,6 +47,7 @@
 #include <sys/sysctl.h>
 #include "../Sm8750Dpu/Sm8750DpuFlipClient.h"   // the zero-copy flip's request (native-gop-display-flip=1)
 #include "../Sm8750Dpu/DpuHw.h"
+#include "../Sm8750Dpu/DpuUbwc.h"
 #include "GopCompose.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
 #include "GopScale.h"
 #include "GopDensity.h"
@@ -286,6 +287,7 @@ uint64_t ioSurfacePlaneBytesPerRow(const IOSurface *, uint32_t) __asm("__ZNK9IOS
 uint64_t ioSurfacePlaneBytesPerElement(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface23getPlaneBytesPerElementEj");
 uint64_t ioSurfacePlaneWidth(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface13getPlaneWidthEj");
 uint64_t ioSurfacePlaneHeight(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface14getPlaneHeightEj");
+OSObject *ioSurfaceCopyValue(const IOSurface *, const OSSymbol *, uint32_t *) __asm("__ZNK9IOSurface9copyValueEPK8OSSymbolPj");
 // A cursor surface's glyph rectangle (x, y, width, height) and hot spot (x, y) as six words, returned through x8: AppleParavirtDisplay
 // zeroes 24 bytes and reads them so (program_hardware_cursor_gated +0xb8..+0x110). GopCompose.h's glyphRect checks them.
 struct IOSurfaceOriginAndExtents {
@@ -409,7 +411,7 @@ private:
     struct sysctl_oid fShotOid;
     void registerShot();
     static int shotSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
-    static int shotRead(void *, const OSObject *, IOMemoryMap *, uint64_t, uint32_t, uint32_t, uint32_t);
+    static int shotRead(void *, const OSObject *, IOMemoryMap *, uint64_t, uint32_t, uint32_t, uint32_t, bool, uint32_t);
     gopcompose::Tables *fTables;   // the 'RGhA' and 'b3a8' conversions, made with the row buffers
     uint8_t *fRow;            // one source row ('RGhA': 8 bytes a pixel)
     uint32_t *fLine;          // one composed row, written to the scanout at once (it is write-combined)
@@ -589,8 +591,10 @@ private:
     bool fBuiltin;
     IOService *fDpu;                  // retained once found
     const OSSymbol *fDpuFlipSymbol;
+    const OSSymbol *fUbwcTagSymbol = nullptr;
     uint64_t fDpuLookupNext;          // mach time of the next lookup while none was found
     uint64_t fFlips, fFlipCopies;
+    bool surfaceIsUbwc5(const IOSurface *surface) const;
     // native-gop-display-flip-lossless=1 (default 0): an '&BGA' frame (WindowServer's framebuffers on 27.3) is offered to Sm8750Dpu as
     // plain 'BGRA' at its plane 0 (gopcompose::flipLayout); off, Sm8750Dpu refuses it by format and it is copied as before.
     // The switch is also machdep.native_gop_flip_lossless (root writes 0/1, flip mode only): one boot compares copied and flipped frames.
@@ -990,6 +994,7 @@ bool NativeGopDisplay::start(IOService *provider)
     fHwCursor = false;
     if (fFlipMode) {
         fDpuFlipSymbol = OSSymbol::withCString(kSm8750DpuFlipFunction);
+        fUbwcTagSymbol = OSSymbol::withCString("Sm8750Ubwc5");
         fFlipMode = fDpuFlipSymbol != nullptr;
         fHwCursor = fFlipMode && fCursorMode != 0 && hwCursor != 0;
         fDefer = gopcompose::kDeferAlways;
@@ -1177,6 +1182,7 @@ void NativeGopDisplay::stop(IOService *provider)
     OSSafeReleaseNULL(fGpuWaitSymbol);
     OSSafeReleaseNULL(fDpu);
     OSSafeReleaseNULL(fDpuFlipSymbol);
+    OSSafeReleaseNULL(fUbwcTagSymbol);
     OSSafeReleaseNULL(fDpuVsyncSymbol);
     OSSafeReleaseNULL(fVsyncEvent);
     OSSafeReleaseNULL(fJobDone);
@@ -2345,6 +2351,17 @@ void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::B
     fFlippedGeometry = surface ? geometry : gopcompose::BaseGeometry{};
 }
 
+bool NativeGopDisplay::surfaceIsUbwc5(const IOSurface *surface) const
+{
+    if (!surface || !fUbwcTagSymbol)
+        return false;
+    uint32_t seed = 0;
+    OSObject *value = ioSurfaceCopyValue(surface, fUbwcTagSymbol, &seed);
+    const bool tagged = (value == kOSBooleanTrue);
+    OSSafeReleaseNULL(value);
+    return tagged;
+}
+
 // Sm8750Dpu's "Sm8750DpuFlip" (the copy thread only): surface on the panel, or with nullptr the boot framebuffer back. True once the
 // hardware latched it. Sm8750Dpu's service is looked up once a second until found (it registers only with sm8750-dpu=2).
 bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request, bool producerComplete,
@@ -2396,6 +2413,18 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
         request->format = layout.format;
         request->planes = planes;
         request->copyUs = fCopies ? static_cast<uint32_t>(fCopyNs / fCopies / 1000) : 0;
+        if (normalized && !geometry && request->width == sm8750dpu::kPanelWidth &&
+            request->height == sm8750dpu::kPanelHeight && surfaceIsUbwc5(surface)) {
+            const sm8750dpu::ubwc::Layout ul = sm8750dpu::ubwc::layoutBgra8(
+                static_cast<uint32_t>(request->width), static_cast<uint32_t>(request->height));
+            if (ul.ok && request->rowBytes == ul.pixelPitch &&
+                (request->offset & (sm8750dpu::ubwc::kPlaneSizeAlign - 1u)) == 0) {
+                request->ubwc = 1u;
+                request->ubwcFlagPitch = ul.flagPitch;
+                request->ubwcPixelOffset = ul.pixelOffset;
+                request->ubwcTotalBytes = ul.totalBytes;
+            }
+        }
         if (normalized && !fLosslessLayoutLogged) {
             fLosslessLayoutLogged = true;
             GOPLOG("flip '&BGA': plane 0 offset %llu row %llu, 4-byte pixels -> 'BGRA' request (linear; no decode, no copy)\n",
@@ -2634,7 +2663,7 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
                 gopcompose::unfinishedBootBack(fPanel, job.refresh, fFlippedSurface, fFlippedGeometry, whole);
             bootBack = fallback.bootBack;
             if (fallback.bootBack) {  // flip mode: the swap completes, so the surface the DPU scans must not stay on the panel
-                if (fallback.preserve)
+                if (fallback.preserve && !surfaceIsUbwc5(fFlippedSurface))
                     compose(fallback.plan, fallback.job, fFlippedSurface, nullptr, gopcompose::Overlay{}, Rect{}, &preserved);
                 Sm8750DpuFlipRequest request;
                 dpuFlip(nullptr, &request);
@@ -2704,6 +2733,9 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
             }
         } else if (scaled && !plan.cursorOnlyFlip) {
             setProperty("hardware-scale-refusals", ++fHardwareScaleRefusals, 64);
+        } else if (request.ubwc && !plan.cursorOnlyFlip) {
+            // Do not CPU-compose UBWC 5.0 compressed bytes into the linear boot framebuffer.
+            return;
         }
     }
     if (fDamageMode && !*flipped && job.kind == Job::kFull && !job.refresh) {   // why a frame was composed whole, or that none of it was
@@ -3084,10 +3116,41 @@ struct GopShotRead {
 };
 
 int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryMap *map, uint64_t offset, uint32_t stride,
-                               uint32_t width, uint32_t height)
+                               uint32_t width, uint32_t height, bool ubwc, uint32_t ubwcTotalBytes)
 {
     auto *read = static_cast<GopShotRead *>(context);
     uint32_t format = GOP_SHOT_BGRA8;
+    if (surface && ubwc) {
+        const uint64_t address = map ? map->getVirtualAddress() : 0;
+        const int bounds = gop_shot_ubwc5_bounds(address != 0, map ? map->getLength() : 0, offset,
+                                                 width, height, ubwcTotalBytes);
+        if (bounds)
+            return bounds;
+        size_t totalBytes = 0;
+        if (gop_shot_ubwc5_frame_bytes(width, height, &totalBytes) ||
+            totalBytes != sizeof(GopShotHeader) + size_t(ubwcTotalBytes))
+            return EINVAL;
+        if (!read->req->oldptr)
+            return SYSCTL_OUT(read->req, nullptr, totalBytes);
+        if (read->req->oldlen < read->req->oldidx || read->req->oldlen - read->req->oldidx < totalBytes)
+            return ENOMEM;
+        const auto *bytes = reinterpret_cast<const uint8_t *>(address) + offset;
+        const bool cached = (map->getMapOptions() & kIOMapCacheMask) == kIOMapCopybackCache;
+        read->header = GopShotHeader{GOP_SHOT_VERSION, width, height, GOP_SHOT_UBWC5, GOP_SHOT_FLIP, 0};
+        int error = SYSCTL_OUT(read->req, &read->header, sizeof read->header);
+        size_t position = 0, count = 0;
+        while (!error && position < size_t(ubwcTotalBytes)) {
+            const size_t rem = size_t(ubwcTotalBytes) - position;
+            count = rem < GOP_SHOT_CHUNK_BYTES ? rem : GOP_SHOT_CHUNK_BYTES;
+            if (cached)
+                invalidateForRead(bytes + position, count);
+            error = SYSCTL_OUT(read->req, bytes + position, count);
+            position += count;
+        }
+        if (read->pixelBytes)
+            *read->pixelBytes = error ? position - count : position;
+        return error;
+    }
     if (surface) {
         format = ioSurfacePixelFormat(reinterpret_cast<const IOSurface *>(surface));
         if (format != GOP_SHOT_BGRA8 && format != GOP_SHOT_BGA)
@@ -3161,7 +3224,7 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
                                 : kIOReturnNotFound;
     OSSafeReleaseNULL(dpu);
     if (result == kIOReturnNotFound)
-        request.error = shotRead(&read, nullptr, nullptr, 0, 0, 0, 0);
+        request.error = shotRead(&read, nullptr, nullptr, 0, 0, 0, 0, false, 0);
     else if (result != kIOReturnSuccess)
         return ENXIO;
     if (request.error)
