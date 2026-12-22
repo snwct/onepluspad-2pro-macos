@@ -37,6 +37,9 @@ public:
     /* buffers are the caller's own array; the fixed record is assembled here. */
     IOReturn submit(const NativeAdrenoAbiSubmitBuffer *buffers,size_t count,
         uint64_t wait_fence,uint64_t wait_timeout_ns,uint64_t *fence,uint64_t queue=0);
+    IOReturn submitManifestFlex(const NativeAdrenoAbiSubmitBuffer *buffers,size_t buffer_count,
+        const NativeAdrenoAbiSubmitAccess *accesses,size_t access_count,uint32_t manifest_flags,
+        uint64_t manifest_seq,uint64_t wait_fence,uint64_t wait_timeout_ns,uint64_t *fence,uint64_t queue=0);
     IOReturn waitFence(uint64_t fence,uint64_t timeout_ns);
     IOReturn timestamp(uint64_t *ticks);
     IOReturn status(uint64_t *faults,uint64_t *suspends);

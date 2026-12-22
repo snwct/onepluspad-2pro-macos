@@ -30,8 +30,13 @@ enum {
     NativeAdrenoMethodBoCpuUnmap = 14,
     NativeAdrenoMethodGetDeviceInfo = 15,
     NativeAdrenoMethodBoImport = 16,
+    NativeAdrenoMethodSubmitManifestFlex = 21,
     NativeAdrenoAbiMetadataBytes = 64,
-    NativeAdrenoAbiMaxQueues = 8
+    NativeAdrenoAbiMaxQueues = 8,
+    NativeAdrenoAbiMaxManifestFlexBuffers = 32,
+    NativeAdrenoAbiMaxManifestFlexAccesses = 160,
+    NativeAdrenoAbiMaxManifestFlexEntries = 168,
+    NativeAdrenoAbiMaxManifestFlexWireBytes = 4080
 };
 struct NativeAdrenoAbiParams {
     uint32_t abi_version;
@@ -43,8 +48,23 @@ struct NativeAdrenoAbiParams {
 enum {
     NativeAdrenoParamsHostImport = 1, /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
     NativeAdrenoParamsGpuPrivate = 4, /* a qualified R1 tier accepts GPU-private BoAlloc requests */
+    NativeAdrenoParamsSubmitManifestFlex = 64, /* Method 21 variable-length SubmitManifestFlex accepted */
     NativeAdrenoParamsDpuUbwcModeShift = 10, /* 2-bit DPU UBWC 5.0 scanout mode (0 off, 1 apps, 2 all) */
-    NativeAdrenoParamsDpuUbwcModeMask = 3
+    NativeAdrenoParamsDpuUbwcModeMask = 3,
+    NativeAdrenoParamsMemoryPressureCap = 4096, /* Direct ABI advertises live GPU/VM memory pressure via bit 13 */
+    NativeAdrenoParamsMemoryPressureActive = 8192 /* GPU/VM memory pressure is currently active */
+};
+enum {
+    NativeAdrenoManifestHasManifest = 1u << 0,
+    NativeAdrenoManifestComplete = 1u << 1,
+    NativeAdrenoManifestHasCpuTags = 1u << 2,
+    NativeAdrenoManifestReasonShift = 8u,
+    NativeAdrenoManifestReasonMask = 0xFFu,
+    NativeAdrenoManifestKnownMask = NativeAdrenoManifestHasManifest | NativeAdrenoManifestComplete |
+        NativeAdrenoManifestHasCpuTags | (NativeAdrenoManifestReasonMask << NativeAdrenoManifestReasonShift),
+    NativeAdrenoAccessPageCountMask = 0x3FFFFFFFu,
+    NativeAdrenoAccessRead = 1u << 30,
+    NativeAdrenoAccessWrite = 1u << 31
 };
 enum { NativeAdrenoBoAllocGpuPrivate = 4 };
 struct NativeAdrenoAbiBoAlloc {
@@ -88,6 +108,25 @@ struct NativeAdrenoAbiSubmit {
     uint64_t wait_fence;          /* zero or an earlier fence of this client */
     uint64_t wait_timeout_ns;     /* used only when wait_fence is nonzero */
     NativeAdrenoAbiSubmitBuffer buffers[NativeAdrenoAbiMaxBuffers];
+};
+struct NativeAdrenoAbiSubmitAccess {
+    uint64_t handle;
+    uint32_t offset_pages;
+    uint32_t pages_and_flags;     /* [29:0] page count, bit 30 Read, bit 31 Write */
+    uint64_t cpu_tag;
+};
+/* Method 21 (NativeAdrenoMethodSubmitManifestFlex) header: followed by buffer_count (1..32)
+ * NativeAdrenoAbiSubmitBuffer and access_count (0..160, buffer_count + access_count <= 168)
+ * NativeAdrenoAbiSubmitAccess; exact wire size is 48 + 24 * (buffer_count + access_count) <= 4080. */
+struct NativeAdrenoAbiSubmitManifestFlexHdr {
+    uint32_t buffer_count;
+    uint32_t access_count;
+    uint32_t manifest_flags;      /* NativeAdrenoManifest* */
+    uint32_t reserved;            /* zero */
+    uint64_t queue;
+    uint64_t wait_fence;
+    uint64_t wait_timeout_ns;
+    uint64_t manifest_seq;
 };
 struct NativeAdrenoAbiMetadata {
     uint64_t handle;              /* object identity */
@@ -184,6 +223,9 @@ static_assert(sizeof(NativeAdrenoAbiBoMap) == 32, "ABI map layout");
 static_assert(sizeof(NativeAdrenoAbiBoImport) == 16, "ABI import layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitBuffer) == 24, "ABI buffer layout");
 static_assert(sizeof(NativeAdrenoAbiSubmit) == 32 + 24 * NativeAdrenoAbiMaxBuffers, "ABI submit layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitAccess) == 24, "ABI submit access layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitManifestFlexHdr) == 48, "ABI submit manifest flex hdr layout");
+static_assert(48 + 24 * NativeAdrenoAbiMaxManifestFlexEntries == NativeAdrenoAbiMaxManifestFlexWireBytes, "ABI flex wire bytes");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMap) == 8, "ABI cpu map layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMapReply) == 16, "ABI cpu map reply layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuUnmap) == 16, "ABI cpu unmap layout");

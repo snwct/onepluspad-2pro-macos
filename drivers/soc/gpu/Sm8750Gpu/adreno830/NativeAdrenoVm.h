@@ -315,6 +315,11 @@ public:
     /* Before a submission: cleans the CPU caches over the maintained list only (GPU-read-only imports mapped non-cacheable; empty
      * from coherence level 1). Own write-combined BOs and GPU-written imports take no maintenance per submission (4.14.1). */
     IOReturn cleanForSubmission();
+    /* Scoped variant for complete Method 21 SubmitManifestFlex manifests: cleans only the declared VM handles that are currently
+     * on the maintained list (O(1) fast-path skip when maintained_count_ == 0). */
+    IOReturn cleanForManifest(const uint64_t *handles,size_t count,uint32_t *cleaned_out=nullptr);
+    /* Lock-free watermark hint for Direct ABI memory pressure reporting (QUERY bit 13). */
+    bool underMemoryPressure() const;
     size_t maintainedCount() const;
     /* The previous names of the submission and completion maintenance: publishMapped() is cleanForSubmission(); acquireImported()
      * does nothing (GPU-written imports were cleaned and invalidated once when mapped, ARCHITECTURE 4.14.1). */

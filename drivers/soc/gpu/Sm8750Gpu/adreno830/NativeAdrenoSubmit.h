@@ -199,7 +199,8 @@ public:
 #ifdef ADRENO830_MACOS
         ,NativeAdrenoSubmitRefusal *refusal=nullptr
 #endif
-        ,const NativeAdrenoStatus *owner=nullptr);
+        ,const NativeAdrenoStatus *owner=nullptr,
+        const uint64_t *access_handles=nullptr,size_t access_count=0,bool manifest_complete=false);
     bool queueOutstanding(uint32_t queue) const;
     /* Queues [first, first+count): whether any of their jobs is outstanding, and a wait for every one of them (oldest first) that
      * leaves other queues' jobs alone. Each client of the shared ring owns one such range. The waits poll with the clock's idle hook

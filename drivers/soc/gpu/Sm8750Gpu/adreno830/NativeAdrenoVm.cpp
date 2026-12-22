@@ -787,6 +787,38 @@ IOReturn NativeAdrenoVm::cleanForSubmission()
     native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+(maintained_count_?0:1);
     return kIOReturnSuccess;
 }
+IOReturn NativeAdrenoVm::cleanForManifest(const uint64_t *handles,size_t count,uint32_t *cleaned_out)
+{
+    if(cleaned_out)*cleaned_out=0;
+    if(!attached_)return kIOReturnNotReady;
+    VM_LOCKED;
+    if(poisoned_)return kIOReturnNotReady;
+    uint32_t cleaned=0;
+    uint64_t p0b_spans=0;
+    if(maintained_count_ && handles && count) {
+        for(size_t i=0;i<count;++i) {
+            const Mapping *m=find(handles[i]);
+            if(!m || !m->maintained)continue;
+            if(m->memory->publishForDevice(0,m->memory->bytes(),false,distrust_write_combined_))return fail(ArmSmmu4KIoError);
+            ++cleaned;
+            p0b_spans+=m->memory->spanCount();
+        }
+    }
+    if(cleaned_out)*cleaned_out=cleaned;
+    NativeAdrenoP0bAdd(&native_adreno_p0b_submit[0],1);
+    NativeAdrenoP0bAdd(&native_adreno_p0b_submit[1],cleaned);
+    NativeAdrenoP0bAdd(&native_adreno_p0b_submit[2],p0b_spans);
+    native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+(cleaned?0:1);
+    return kIOReturnSuccess;
+}
+bool NativeAdrenoVm::underMemoryPressure() const
+{
+    if(!attached_)return false;
+    const size_t objs=__atomic_load_n(&objects_,__ATOMIC_RELAXED);
+    if(objs>=(NativeAdrenoVmMaxObjects*3)/4)return true;
+    const uint64_t mapped=__atomic_load_n(&bytes_,__ATOMIC_RELAXED);
+    return mapped>=(UINT64_C(2)<<30);
+}
 size_t NativeAdrenoVm::maintainedCount() const
 {
     if(!attached_)return 0;

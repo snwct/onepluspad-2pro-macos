@@ -162,7 +162,8 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
 #ifdef ADRENO830_MACOS
     ,NativeAdrenoSubmitRefusal *refusal
 #endif
-    ,const NativeAdrenoStatus *owner)
+    ,const NativeAdrenoStatus *owner,
+    const uint64_t *access_handles,size_t access_count,bool manifest_complete)
 {
     if(!fence)return SUBMIT_REFUSE(Other,kIOReturnBadArgument);
     *fence=0;
@@ -235,8 +236,8 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         }
         ++stats_.references_held;
     }
-    /* GPU-read-only imports that are not mapped coherent (the maintained list; empty from coherence level 1, ARCHITECTURE 4.14.1). */
-    IOReturn status=vm_->cleanForSubmission();
+    /* Scoped cache maintenance when a complete Method 21 manifest was supplied, else global maintained list. */
+    IOReturn status=manifest_complete?vm_->cleanForManifest(access_handles,access_count):vm_->cleanForSubmission();
     if(status) {
         dropReferences(handles,handle_count);
         return SUBMIT_REFUSE(Other,status);
@@ -281,6 +282,9 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         job->handles[i]=handles[i];
         /* The fence of the buffer's last use, for the VM's idle check before an unmap (the job's reference covers it until then). */
         (void)vm_->noteUse(handles[i],value);
+    }
+    if(access_handles && access_count) {
+        for(size_t i=0;i<access_count;++i)(void)vm_->noteUse(access_handles[i],value);
     }
     ++stats_.submissions;
     const size_t now_outstanding=outstandingLocked();

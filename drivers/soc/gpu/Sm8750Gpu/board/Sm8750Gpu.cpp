@@ -1128,6 +1128,46 @@ void registerGpuBusy()
   oid.oid_descr="GPU busy time (all, at the lowest level), submissions, bursts, burst submissions at the lowest level";
   oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
 }
+extern "C" {
+extern volatile uint64_t native_adreno_flex_stats[4];
+extern volatile uint32_t sm8750_gpu_memory_pressure_override;
+}
+int sysctlGpuFlexStats(struct sysctl_oid *,void *,int,struct sysctl_req *req)
+{
+  if(req->newptr)return EPERM;
+  const uint64_t ok=__atomic_load_n(&native_adreno_flex_stats[0],__ATOMIC_RELAXED);
+  const uint64_t fail=__atomic_load_n(&native_adreno_flex_stats[1],__ATOMIC_RELAXED);
+  const uint64_t acc=__atomic_load_n(&native_adreno_flex_stats[2],__ATOMIC_RELAXED);
+  const uint64_t cleans=__atomic_load_n(&native_adreno_flex_stats[3],__ATOMIC_RELAXED);
+  char line[160];
+  const int n=snprintf(line,sizeof line,"ok %llu fail %llu accesses %llu scoped_cleans %llu\n",
+                       (unsigned long long)ok,(unsigned long long)fail,(unsigned long long)acc,(unsigned long long)cleans);
+  if(n<=0)return EIO;
+  return SYSCTL_OUT(req,line,size_t(n)<sizeof line?size_t(n)+1:sizeof line);
+}
+int sysctlGpuMemoryPressure(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
+{
+  int value=int(__atomic_load_n(&sm8750_gpu_memory_pressure_override,__ATOMIC_ACQUIRE));
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if(err || !req->newptr)return err;
+  if(value!=0 && value!=1)return EINVAL;
+  __atomic_store_n(&sm8750_gpu_memory_pressure_override,uint32_t(value),__ATOMIC_RELEASE);
+  return 0;
+}
+void registerGpuFlexAndPressure()
+{
+  static struct sysctl_oid oidFlex,oidPress;
+  oidFlex.oid_parent=&sysctl__machdep_children;oidFlex.oid_number=OID_AUTO;
+  oidFlex.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  oidFlex.oid_name="sm8750_gpu_flex_stats";oidFlex.oid_handler=sysctlGpuFlexStats;oidFlex.oid_fmt="A";
+  oidFlex.oid_descr="Method 21 SubmitManifestFlex counters (ok, fail, accesses, scoped_cleans)";
+  oidFlex.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oidFlex);
+  oidPress.oid_parent=&sysctl__machdep_children;oidPress.oid_number=OID_AUTO;
+  oidPress.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  oidPress.oid_name="sm8750_gpu_memory_pressure";oidPress.oid_handler=sysctlGpuMemoryPressure;oidPress.oid_fmt="I";
+  oidPress.oid_descr="Diagnostic override for Direct ABI GPU memory pressure signal (0 auto, 1 force active)";
+  oidPress.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oidPress);
+}
 void registerGpuRefusals()
 {
   static struct sysctl_oid oid;
@@ -1973,6 +2013,7 @@ bool Sm8750Gpu::start(IOService *provider)
   registerGpuRefusals();
   registerGpuBoost();
   registerGpuBusy();
+  registerGpuFlexAndPressure();
   // GPU-PAGED P0b: the pool bypass switch, off unless sm8750-gpu-pool-bypass=1 (machdep.sm8750_gpu_pool_bypass switches it at run time)
   __atomic_store_n(&native_adreno_pool_bypass, bootArg("sm8750-gpu-pool-bypass", 0) == 1 ? 1u : 0u, __ATOMIC_RELEASE);
   registerGpuPaged();

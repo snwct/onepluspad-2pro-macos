@@ -35,6 +35,10 @@ enum : uint32_t {NativeAdrenoClientSlotQuarantine=4096};
 extern "C" volatile uint32_t native_adreno_slot_handles;
 /* 0 keeps user BOs cacheable (maintained by their user); the board's GPU context reads it to write-combine the BO pool. Default 1. */
 extern "C" volatile uint32_t native_adreno_wc_enabled;
+/* Method 21 SubmitManifestFlex telemetry: [0] ok, [1] fail, [2] accesses validated, [3] scoped manifest cleans. */
+extern "C" volatile uint64_t native_adreno_flex_stats[4];
+/* Diagnostic override (machdep.sm8750_gpu_memory_pressure): nonzero forces QUERY MemoryPressureActive (bit 13). */
+extern "C" volatile uint32_t sm8750_gpu_memory_pressure_override;
 /* {count, last size KiB, last end MiB} of the BoMaps refused for falling outside the client's window, one row per submit range (the
  * publish shell's connection slot); the shell's once-a-second tick sums the counts for the ramoops meter line (M14 P0). */
 extern "C" volatile uint32_t native_adreno_window_overflow[NativeAdrenoSubmitRanges][3];
@@ -170,6 +174,7 @@ class NativeAdrenoUserClient final {
     bool scoped_=false,used_=false;
     NativeAdrenoSubmitBuffer submit_buffers_[NativeAdrenoAbiMaxBuffers]{};   /* submit()'s list: too large for the kernel stack */
     NativeAdrenoAbiSubmit submit_request_{};   /* the submit request as copied in, for the same reason */
+    uint64_t submit_access_handles_[NativeAdrenoAbiMaxManifestFlexAccesses]{};   /* deduplicated Method 21 access VM handles */
     uint32_t retry_fence_=0;   /* after a submit answered NativeAdrenoSubmitRetry: the fence to sleep on */
     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
     /* setReserve(): what this client's mappings leave of the VM's tables, and BO pool bytes its allocations leave (0: none kept). */
@@ -284,6 +289,8 @@ public:
      * answers it can return NativeAdrenoSubmitRetry (the caller has nothing in flight and the ring is full): the IOKit wrapper sleeps
      * on retryFence() without any lock and submits again (NativeAdrenoSubmitWithRetry); that status never reaches user space. */
     IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
+    /* Method 21 variable-length SubmitManifestFlex: packed header + IBs + declared resource accesses. */
+    IOReturn submitManifestFlex(const void *input,size_t input_size,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
     uint32_t retryFence() const {return retry_fence_;}
     /* A submission's wait_fence: zero, or a fence the ring already issued (at most the newest handed out); anything else is refused. */
     IOReturn validateWaitFence(uint64_t fence) const;

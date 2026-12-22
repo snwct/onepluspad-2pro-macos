@@ -12,6 +12,8 @@ IOReturn NativeAdrenoClient::open(const NativeAdrenoTransport *transport)
         nullptr,0,&reply,sizeof(reply));
     if(status) {transport_={};return status;}
     constexpr uint32_t known_flags=uint32_t(NativeAdrenoParamsHostImport)|uint32_t(NativeAdrenoParamsGpuPrivate)|
+        uint32_t(NativeAdrenoParamsSubmitManifestFlex)|uint32_t(NativeAdrenoParamsMemoryPressureCap)|
+        uint32_t(NativeAdrenoParamsMemoryPressureActive)|
         (uint32_t(NativeAdrenoParamsDpuUbwcModeMask)<<NativeAdrenoParamsDpuUbwcModeShift);
     if(reply.abi_version!=NativeAdrenoAbiVersion || reply.input_bits<32 ||
         reply.input_bits>48 || reply.output_bits<32 || reply.output_bits>48 ||
@@ -82,6 +84,35 @@ IOReturn NativeAdrenoClient::submit(const NativeAdrenoAbiSubmitBuffer *buffers,s
     NativeAdrenoAbiSubmitReply reply{};
     const IOReturn status=transport_.call(transport_.cookie,NativeAdrenoMethodSubmit,
         &request,sizeof(request),&reply,sizeof(reply));
+    if(!status)*fence=reply.fence;
+    return status;
+}
+IOReturn NativeAdrenoClient::submitManifestFlex(const NativeAdrenoAbiSubmitBuffer *buffers,size_t buffer_count,
+    const NativeAdrenoAbiSubmitAccess *accesses,size_t access_count,uint32_t manifest_flags,
+    uint64_t manifest_seq,uint64_t wait_fence,uint64_t wait_timeout_ns,uint64_t *fence,uint64_t queue)
+{
+    if(!fence)return kIOReturnBadArgument;*fence=0;
+    if(!open_)return kIOReturnNotReady;
+    if(!buffers || !buffer_count || buffer_count>NativeAdrenoAbiMaxManifestFlexBuffers ||
+        access_count>NativeAdrenoAbiMaxManifestFlexAccesses ||
+        buffer_count+access_count>NativeAdrenoAbiMaxManifestFlexEntries ||
+        (access_count && !accesses))return kIOReturnBadArgument;
+    uint8_t wire[NativeAdrenoAbiMaxManifestFlexWireBytes]{};
+    NativeAdrenoAbiSubmitManifestFlexHdr hdr{};
+    hdr.buffer_count=(uint32_t)buffer_count;
+    hdr.access_count=(uint32_t)access_count;
+    hdr.manifest_flags=manifest_flags;
+    hdr.queue=queue;
+    hdr.wait_fence=wait_fence;
+    hdr.wait_timeout_ns=wait_timeout_ns;
+    hdr.manifest_seq=manifest_seq;
+    size_t off=0;
+    memcpy(wire+off,&hdr,sizeof(hdr));off+=sizeof(hdr);
+    for(size_t i=0;i<buffer_count;++i) {memcpy(wire+off,&buffers[i],sizeof(buffers[i]));off+=sizeof(buffers[i]);}
+    for(size_t i=0;i<access_count;++i) {memcpy(wire+off,&accesses[i],sizeof(accesses[i]));off+=sizeof(accesses[i]);}
+    NativeAdrenoAbiSubmitReply reply{};
+    const IOReturn status=transport_.call(transport_.cookie,NativeAdrenoMethodSubmitManifestFlex,
+        wire,off,&reply,sizeof(reply));
     if(!status)*fence=reply.fence;
     return status;
 }

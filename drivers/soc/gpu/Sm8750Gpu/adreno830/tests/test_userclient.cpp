@@ -185,7 +185,8 @@ int main()
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         NativeAdrenoAbiParams params{};
         CHECK(p.client.query(&params)==kIOReturnSuccess && params.abi_version==NativeAdrenoAbiVersion);
-        CHECK(params.input_bits==32 && params.output_bits==36 && params.flags==NativeAdrenoParamsHostImport);
+        CHECK(params.input_bits==32 && params.output_bits==36 &&
+              params.flags==(NativeAdrenoParamsHostImport|NativeAdrenoParamsSubmitManifestFlex|NativeAdrenoParamsMemoryPressureCap));
 #ifdef ADRENO830_MACOS
         /* UniXNU-piano (2026-11-12): without a window the per-object limit is NativeAdrenoMemoryMaxBytes (4 GiB less a page). */
         CHECK(params.max_bo_bytes==NativeAdrenoMemoryMaxBytes && p.client.maxObjectBytes()==NativeAdrenoMemoryMaxBytes);

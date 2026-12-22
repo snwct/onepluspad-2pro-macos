@@ -408,7 +408,7 @@ class AGXDeviceUserClient : public IOUserClient {
     IOReturn locked(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,NativeAdrenoFailureSnapshot *failure=nullptr);
     IOReturn waitFence(const void *input,size_t input_size,void *output,size_t output_size);
     /* refusal (optional, UniXNU-piano): why the core refused the last try (lastSubmitRefusal, copied under the connection lock). */
-    IOReturn submit(const void *input,size_t input_size,void *output,size_t output_size,NativeAdrenoSubmitRefusal *refusal=nullptr);
+    IOReturn submit(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,NativeAdrenoSubmitRefusal *refusal=nullptr);
     IOReturn importBo(const void *input,size_t input_size,void *output,size_t output_size,NativeAdrenoFailureSnapshot *failure=nullptr);
     IOReturn displayHoldCall(const void *input,size_t input_size,void *output,size_t output_size);
     static bool openWaitingLocked(bool render_server);
@@ -1065,7 +1065,7 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
 /* Submit (ARCHITECTURE 5.4): the core's submission under the connection lock; a caller with nothing in flight whose submission finds the
  * ring full (or the ring halted by a recovery) is never told Busy at once: the connection lock is dropped, the thread sleeps on the
  * fence that frees room (in the ring's completion wait), and the submission is made again, for at most 200 ms. */
-IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *output,size_t output_size,
+IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,
     NativeAdrenoSubmitRefusal *refusal)
 {
 #ifndef ADRENO830_MACOS
@@ -1110,7 +1110,7 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
             }
 #endif
             lockMetered(lock_,Adreno830WaitConnection);
-            IOReturn result=live_ && !closing()?box_->core.dispatch(NativeAdrenoMethodSubmit,input,input_size,output,output_size,&g.clock):
+            IOReturn result=live_ && !closing()?box_->core.dispatch(method,input,input_size,output,output_size,&g.clock):
                 kIOReturnNotReady;
             if(result==NativeAdrenoSubmitRetry)*retry_fence=box_->core.retryFence();
 #ifdef ADRENO830_MACOS
@@ -1273,7 +1273,8 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
     }
     IOReturn status;
     if(method==NativeAdrenoMethodWaitFence)status=connection->waitFence(input,input_size,output,output_size);
-    else if(method==NativeAdrenoMethodSubmit)status=connection->submit(input,input_size,output,output_size,refusal);
+    else if(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifestFlex)
+        status=connection->submit(method,input,input_size,output,output_size,refusal);
     else {
         status=connection->locked(method,input,input_size,output,output_size,snapshot);
         if(method==NativeAdrenoMethodBoMap && !status && !connection->kernel_ && connection->lock_) {
@@ -1348,7 +1349,7 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
             snprintf(line,sizeof line,"call failed: %s[%d] slot %u %s -> %#x%s",name_,proc_selfpid(),slot_,what,unsigned(status),tail);
             boot_progress_gpu_event(line);
             /* 2026-11-21 (20261121-ws-crash): which check refused a Submit, under the same key and decade rule as its line above. */
-            if(method==NativeAdrenoMethodSubmit && refused.why) {
+            if((method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifestFlex) && refused.why) {
                 char detail[NativeAdrenoMapLineBytes];
                 NativeAdrenoSubmitRefusalLine(detail,sizeof detail,refused);
                 boot_progress_gpu_event(detail);
@@ -1462,13 +1463,17 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         {&action,0,sizeof(NativeAdrenoAbiBoCpuUnmap),0,0},
         {&action,0,0,0,sizeof(NativeAdrenoAbiDeviceInfo)},
         {&action,0,sizeof(NativeAdrenoAbiBoImport),0,sizeof(NativeAdrenoAbiBoAllocReply)},
-        {&action,0,sizeof(NativeAdrenoAbiDisplayHold),0,sizeof(NativeAdrenoAbiDisplayHoldReply)}};
+        {&action,0,sizeof(NativeAdrenoAbiDisplayHold),0,sizeof(NativeAdrenoAbiDisplayHoldReply)},
+        {nullptr,0,0,0,0},
+        {nullptr,0,0,0,0},
+        {nullptr,0,0,0,0},
+        {&action,0,kIOUCVariableStructureSize,0,sizeof(NativeAdrenoAbiSubmitReply)}};
     native_adreno_metal_diag.ext_entries=native_adreno_metal_diag.ext_entries+1;
     if(selector<256)native_adreno_metal_diag.sel_bits[selector>>5]|=1u<<(selector&31);
     native_adreno_metal_diag.ext_selector=selector;
     native_adreno_metal_diag.ext_in=arguments?arguments->structureInputSize:0xffff;
     native_adreno_metal_diag.ext_out=arguments?arguments->structureOutputSize:0xffff;
-    if(selector<1 || selector>sizeof(table)/sizeof(table[0])) {
+    if(selector<1 || selector>sizeof(table)/sizeof(table[0]) || !table[selector-1].function) {
         native_adreno_metal_diag.ext_status=uint32_t(kIOReturnUnsupported);
         return kIOReturnUnsupported;
     }
