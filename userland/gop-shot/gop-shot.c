@@ -11,6 +11,9 @@
 
 #include "Pixels.h"
 
+int gop_shot_decode_ubwc5(const uint8_t *payload, size_t payload_bytes,
+                          uint32_t width, uint32_t height, uint8_t *out_rgbx);
+
 static CFDataRef encode_png(const uint8_t *pixels, uint32_t width, uint32_t height)
 {
     const size_t row_bytes = (size_t)width * 4u;
@@ -86,6 +89,28 @@ static int read_frame(GopShotHeader **out_frame, GopShotLayout override_layout, 
     }
     const int error = sysctlbyname(GOP_SHOT_SYSCTL, frame, &size, NULL, 0) != 0 ? errno :
         gop_shot_decode_reply(frame, size, override_layout, layout);
+    if (!error && *layout == GOP_SHOT_LAYOUT_UBWC5) {
+        size_t rgbx_frame_bytes = 0;
+        const int sz_err = gop_shot_frame_bytes(frame->width, frame->height, &rgbx_frame_bytes);
+        GopShotHeader *decoded = !sz_err ? malloc(rgbx_frame_bytes) : NULL;
+        if (!decoded) {
+            free(frame);
+            *alloc_failed = sz_err == 0;
+            return sz_err ? sz_err : ENOMEM;
+        }
+        *decoded = *frame;
+        const int dec_err = gop_shot_decode_ubwc5((const uint8_t *)(frame + 1),
+                                                  size - sizeof(GopShotHeader),
+                                                  frame->width, frame->height,
+                                                  (uint8_t *)(decoded + 1));
+        free(frame);
+        if (dec_err) {
+            free(decoded);
+            return dec_err;
+        }
+        *out_frame = decoded;
+        return 0;
+    }
     if (error)
         free(frame);
     else
@@ -112,9 +137,26 @@ int main(int argc, char **argv)
         return 1;
     }
     GopShotHeader *frame = NULL;
-    GopShotLayout layout;
+    GopShotLayout layout = GOP_SHOT_LAYOUT_AUTO;
     bool alloc_failed = false;
-    const int read_error = read_frame(&frame, override_layout, &layout, &alloc_failed);
+    int read_error = 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        GopShotHeader *candidate = NULL;
+        GopShotLayout candidate_layout = GOP_SHOT_LAYOUT_AUTO;
+        read_error = read_frame(&candidate, override_layout, &candidate_layout, &alloc_failed);
+        if (read_error || alloc_failed) {
+            if (frame) {
+                read_error = 0;
+                alloc_failed = false;
+            }
+            break;
+        }
+        free(frame);
+        frame = candidate;
+        layout = candidate_layout;
+        if (layout != GOP_SHOT_LAYOUT_UBWC5 || !(frame->flags & GOP_SHOT_FLAG_FLIPPED))
+            break;
+    }
     if (alloc_failed) {
         fputs("gop-shot: cannot allocate the caller frame buffer\n", stderr);
         return 1;
@@ -150,6 +192,7 @@ int main(int argc, char **argv)
     fprintf(to_stdout ? stderr : stdout, "source=%s size=%ux%u format=%c%c%c%c layout=%s flipped=%d\n",
             source == GOP_SHOT_FLIP ? "flip" : "boot", width, height, (uint8_t)(format >> 24),
             (uint8_t)(format >> 16), (uint8_t)(format >> 8), (uint8_t)format,
-            layout == GOP_SHOT_LAYOUT_PACKED10 ? "10-bit" : "8-bit", flipped);
+            layout == GOP_SHOT_LAYOUT_PACKED10 ? "10-bit" : layout == GOP_SHOT_LAYOUT_UBWC5 ? "ubwc5" : "8-bit",
+            flipped);
     return 0;
 }

@@ -7,6 +7,7 @@ typedef enum {
     GOP_SHOT_LAYOUT_AUTO,
     GOP_SHOT_LAYOUT_BGRA8,
     GOP_SHOT_LAYOUT_PACKED10,
+    GOP_SHOT_LAYOUT_UBWC5,
 } GopShotLayout;
 
 static inline uint8_t gop_shot_srgb8(uint32_t sample)
@@ -41,9 +42,18 @@ static inline int gop_shot_decode_reply(GopShotHeader *frame, size_t size, GopSh
         return EINVAL;
     size_t expected_bytes = 0;
     if (frame->version != GOP_SHOT_VERSION ||
-        gop_shot_frame_bytes(frame->width, frame->height, &expected_bytes) != 0 ||
+        (frame->flags & ~GOP_SHOT_FLAG_FLIPPED) != 0)
+        return EPROTO;
+    if (frame->format == GOP_SHOT_UBWC5) {
+        if (frame->source != GOP_SHOT_FLIP ||
+            gop_shot_ubwc5_frame_bytes(frame->width, frame->height, &expected_bytes) != 0 ||
+            size != expected_bytes)
+            return EPROTO;
+        *layout = GOP_SHOT_LAYOUT_UBWC5;
+        return 0;
+    }
+    if (gop_shot_frame_bytes(frame->width, frame->height, &expected_bytes) != 0 ||
         size != expected_bytes ||
-        (frame->flags & ~GOP_SHOT_FLAG_FLIPPED) != 0 ||
         (frame->source != GOP_SHOT_FLIP &&
          (frame->source != GOP_SHOT_BOOT || frame->width != GOP_SHOT_WIDTH ||
           frame->height != GOP_SHOT_HEIGHT || frame->format != GOP_SHOT_BGRA8)))

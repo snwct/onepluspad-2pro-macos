@@ -17,6 +17,7 @@
 #define GOP_SHOT_BGRA8 0x42475241u        // 'BGRA', 8 bits per channel
 #define GOP_SHOT_BGA 0x26424741u          // '&BGA', linear plane 0 with BGRA8 pixels
 #define GOP_SHOT_ARGB2101010 0x6c313072u  // 'l10r', full-range little-endian ARGB2101010
+#define GOP_SHOT_UBWC5 0x55425735u        // 'UBW5', raw SM8750 UBWC 5.0 BGRA8 (flag plane + pixel plane)
 #define GOP_SHOT_FLAG_FLIPPED 1u          // scanout changed during copy (frame may mix adjacent frames)
 
 enum { GOP_SHOT_BOOT, GOP_SHOT_FLIP };
@@ -33,6 +34,49 @@ static inline int gop_shot_frame_bytes(uint32_t width, uint32_t height, size_t *
     if (!width || !height || width > GOP_SHOT_MAX_DIM || height > GOP_SHOT_MAX_DIM)
         return EPROTO;
     *bytes = sizeof(GopShotHeader) + (size_t)width * 4u * (size_t)height;
+    return 0;
+}
+
+// SM8750 UBWC 5.0 BGRA8 payload length (flag plane + pixel plane; Linux dpu_formats.c:119-140).
+static inline int gop_shot_ubwc5_payload_bytes(uint32_t width, uint32_t height, size_t *payload)
+{
+    if (!width || !height || width > 8192u || height > 8192u)
+        return EPROTO;
+    const size_t px_pitch = (((size_t)width * 4u + 255u) / 256u) * 256u;
+    if (px_pitch > UINT16_MAX)
+        return EPROTO;
+    const size_t px_lines = (((size_t)height + 15u) / 16u) * 16u;
+    const size_t px_size = ((px_pitch * px_lines + 4095u) / 4096u) * 4096u;
+    const size_t fl_tiles_w = ((size_t)width + 15u) / 16u;
+    const size_t fl_pitch = ((fl_tiles_w + 63u) / 64u) * 64u;
+    const size_t fl_tiles_h = ((size_t)height + 3u) / 4u;
+    const size_t fl_lines = ((fl_tiles_h + 15u) / 16u) * 16u;
+    const size_t fl_size = ((fl_pitch * fl_lines + 4095u) / 4096u) * 4096u;
+    *payload = fl_size + px_size;
+    return 0;
+}
+
+static inline int gop_shot_ubwc5_frame_bytes(uint32_t width, uint32_t height, size_t *bytes)
+{
+    size_t payload = 0;
+    const int err = gop_shot_ubwc5_payload_bytes(width, height, &payload);
+    if (err)
+        return err;
+    *bytes = sizeof(GopShotHeader) + payload;
+    return 0;
+}
+
+static inline int gop_shot_ubwc5_bounds(int mapped, uint64_t length, uint64_t offset,
+                                        uint32_t width, uint32_t height, uint32_t payload_bytes)
+{
+    if (!mapped)
+        return ENXIO;
+    size_t expected = 0;
+    if (gop_shot_ubwc5_payload_bytes(width, height, &expected) != 0)
+        return EINVAL;
+    if (!payload_bytes || (size_t)payload_bytes != expected || (offset & 4095u) != 0u ||
+        offset > length || (uint64_t)payload_bytes > length - offset)
+        return EINVAL;
     return 0;
 }
 

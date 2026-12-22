@@ -117,8 +117,21 @@ def _container_compile():
     cc = '/usr/lib/ccache/clang'
     ld = '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld'
     signer = '/usr/local/bin/rcodesign'
+    gop_source = PROJECT / 'userland/gop-shot'
+    gop_c_obj = work / 'gop-shot.o'
+    gop_m_obj = work / 'gop-shot-ubwc.o'
+    subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-std=c11',
+                    '-D_DARWIN_C_SOURCE', '-O2', '-I', gop_source, '-c', gop_source / 'gop-shot.c', '-o', gop_c_obj], check=True)
+    subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-fobjc-arc',
+                    '-O2', '-I', gop_source, '-c', gop_source / 'UbwcDecode.m', '-o', gop_m_obj], check=True)
+    gop_bin = root / 'usr/local/bin/gop-shot'
+    subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
+                    '-syslibroot', sdk, '-o', gop_bin, gop_c_obj, gop_m_obj,
+                    *(v for f in ('CoreFoundation', 'CoreGraphics', 'Foundation', 'IOSurface', 'ImageIO', 'Metal')
+                      for v in ('-framework', f)), '-lobjc', '-lSystem'], check=True)
+    subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
+                    'org.erhai.gop-shot', gop_bin], check=True)
     for name, folder, src_file, frameworks in [
-        ('gop-shot', 'gop-shot', 'gop-shot.c', ('CoreFoundation', 'CoreGraphics', 'ImageIO')),
         ('erhai-torch', 'torch', 'erhai-torch.c', ('CoreFoundation', 'IOKit')),
         ('erhai-pen', 'stylus', 'erhai-pen.c', ('CoreFoundation', 'IOKit')),
         ('erhai-bench', 'bench', 'erhai-bench.c', ('CoreFoundation', 'CoreGraphics', 'IOKit')),

@@ -118,6 +118,47 @@ static void check_replies(void)
     check_scaled_reply(2714, 1920, GOP_SHOT_FLAG_FLIPPED);
 }
 
+static void check_ubwc5(void)
+{
+    size_t payload_bytes = 0;
+    size_t total = 0;
+    assert(gop_shot_ubwc5_payload_bytes(GOP_SHOT_WIDTH, GOP_SHOT_HEIGHT, &payload_bytes) == 0);
+    assert(payload_bytes == 0x1f34000u);
+    assert(gop_shot_ubwc5_frame_bytes(GOP_SHOT_WIDTH, GOP_SHOT_HEIGHT, &total) == 0);
+    assert(total == sizeof(GopShotHeader) + 0x1f34000u);
+    assert(gop_shot_ubwc5_frame_bytes(0, GOP_SHOT_HEIGHT, &total) == EPROTO);
+    assert(gop_shot_ubwc5_frame_bytes(9000, GOP_SHOT_HEIGHT, &total) == EPROTO);
+
+    assert(gop_shot_ubwc5_bounds(1, 33128448u, 0, GOP_SHOT_WIDTH, GOP_SHOT_HEIGHT, 0x1f34000u) == 0);
+    assert(gop_shot_ubwc5_bounds(0, 33128448u, 0, GOP_SHOT_WIDTH, GOP_SHOT_HEIGHT, 0x1f34000u) == ENXIO);
+    assert(gop_shot_ubwc5_bounds(1, 33128448u, 256, GOP_SHOT_WIDTH, GOP_SHOT_HEIGHT, 0x1f34000u) == EINVAL);
+    assert(gop_shot_ubwc5_bounds(1, 0x1f34000u - 4096u, 0, GOP_SHOT_WIDTH, GOP_SHOT_HEIGHT, 0x1f34000u) == EINVAL);
+    assert(gop_shot_ubwc5_bounds(1, 33128448u, 0, GOP_SHOT_WIDTH, GOP_SHOT_HEIGHT, 0x1f34000u - 4096u) == EINVAL);
+
+    GopShotHeader *reply = calloc(1, total);
+    assert(reply);
+    *reply = (GopShotHeader){GOP_SHOT_VERSION, GOP_SHOT_WIDTH, GOP_SHOT_HEIGHT, GOP_SHOT_UBWC5, GOP_SHOT_FLIP, 0};
+    uint8_t *payload = (uint8_t *)(reply + 1);
+    payload[0] = 0x1f;
+    payload[0x26000u] = 0xab;
+    payload[0x1f34000u - 1u] = 0xcd;
+
+    GopShotLayout layout = GOP_SHOT_LAYOUT_AUTO;
+    assert(gop_shot_decode_reply(reply, total, GOP_SHOT_LAYOUT_AUTO, &layout) == 0);
+    assert(layout == GOP_SHOT_LAYOUT_UBWC5);
+    // Raw UBWC 5.0 bytes must stay untouched by gop_shot_decode_reply for Metal A2D decode.
+    assert(payload[0] == 0x1f && payload[0x26000u] == 0xab && payload[0x1f34000u - 1u] == 0xcd);
+
+    // Reject wrong byte count, boot source, or mismatched dimensions for UBWC5.
+    assert(gop_shot_decode_reply(reply, total - 4, GOP_SHOT_LAYOUT_AUTO, &layout) == EPROTO);
+    reply->source = GOP_SHOT_BOOT;
+    assert(gop_shot_decode_reply(reply, total, GOP_SHOT_LAYOUT_AUTO, &layout) == EPROTO);
+    reply->source = GOP_SHOT_FLIP;
+    reply->width = 2714;
+    assert(gop_shot_decode_reply(reply, total, GOP_SHOT_LAYOUT_AUTO, &layout) == EPROTO);
+    free(reply);
+}
+
 static void check_chunks(uint64_t stride)
 {
     const size_t frame = GOP_SHOT_ROW_BYTES * GOP_SHOT_HEIGHT;
@@ -177,6 +218,7 @@ int main(void)
     assert(gop_shot_srgb8(2) == 0 && gop_shot_srgb8(3) == 1);
     assert(gop_shot_srgb8(1020) == 254 && gop_shot_srgb8(1021) == 255);
     check_replies();
+    check_ubwc5();
 
     check_chunks(GOP_SHOT_ROW_BYTES);
     check_chunks(GOP_SHOT_ROW_BYTES + 64);
