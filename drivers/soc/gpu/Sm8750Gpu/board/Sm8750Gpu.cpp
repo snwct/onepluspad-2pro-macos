@@ -1905,14 +1905,28 @@ int sysctlGpuDeadlineBoost(struct sysctl_oid *oidp, void *, int, struct sysctl_r
   adreno830_dcvs_set_deadline_boost(uint32_t(value));
   return 0;
 }
+int sysctlGpuBurstDeadlineBoost(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = int(adreno830_dcvs_burst_deadline_boost_enabled());
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 0 && value != 1) return EINVAL;
+  adreno830_dcvs_set_burst_deadline_boost(uint32_t(value));
+  return 0;
+}
 void registerGpuDeadlineBoost()
 {
-  static struct sysctl_oid oid;
+  static struct sysctl_oid oid, burstOid;
   oid.oid_parent = &sysctl__machdep_children; oid.oid_number = OID_AUTO;
   oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
   oid.oid_name = "sm8750_gpu_deadline_boost"; oid.oid_handler = sysctlGpuDeadlineBoost; oid.oid_fmt = "I";
   oid.oid_descr = "Display fence deadline GPU clock and bus boost (0/1)";
   oid.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&oid);
+  burstOid.oid_parent = &sysctl__machdep_children; burstOid.oid_number = OID_AUTO;
+  burstOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  burstOid.oid_name = "sm8750_gpu_burst_deadline_boost"; burstOid.oid_handler = sysctlGpuBurstDeadlineBoost; burstOid.oid_fmt = "I";
+  burstOid.oid_descr = "Multi-submit burst early deadline escalation from wake boost (0/1)";
+  burstOid.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&burstOid);
 }
 }  // namespace
 
