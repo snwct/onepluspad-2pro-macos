@@ -276,6 +276,31 @@ int main()
 #endif
     CHECK(NativeAdrenoMeterKindOf(NativeAdrenoMethodSubmitManifestFlex)==Adreno830CallSubmit);
 
+    // 7. Transient admission-control kIOReturnBusy on a non-zero range must NOT increment flex fail counter.
+    {
+        NativeAdrenoUserClient busyClient;
+        CHECK(busyClient.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36)==kIOReturnSuccess);
+        CHECK(busyClient.setScope(8,Base+0x8000,0x8000)==kIOReturnSuccess);
+        NativeAdrenoTransport btr{&busyClient,dispatchAdapter};
+        NativeAdrenoClient buc;
+        CHECK(buc.open(&btr)==kIOReturnSuccess);
+        uint64_t bIbH=0,bIbIova=0;
+        CHECK(buc.allocBo(4096,12,false,&bIbH)==kIOReturnSuccess);
+        CHECK(buc.mapBo(bIbH,Base+0x8000,ArmSmmu4KRead,0,2,&bIbIova)==kIOReturnSuccess);
+        NativeAdrenoAbiSubmitBuffer bib{bIbH,bIbIova,16};
+        uint64_t bf1=0,bf2=0;
+        CHECK(buc.submitManifestFlex(&bib,1,nullptr,0,NativeAdrenoManifestHasManifest|NativeAdrenoManifestComplete,10,0,0,&bf1,0)==kIOReturnSuccess);
+        const uint64_t failBeforeBusy=native_adreno_flex_stats[1];
+        CHECK(buc.submitManifestFlex(&bib,1,nullptr,0,NativeAdrenoManifestHasManifest|NativeAdrenoManifestComplete,11,0,0,&bf2,0)==kIOReturnBusy);
+        CHECK(native_adreno_flex_stats[1]==failBeforeBusy);
+        fencemem[1]=(uint32_t)bf1;
+        CHECK(buc.waitFence(bf1,1000000)==kIOReturnSuccess);
+        CHECK(buc.freeBo(bIbH)==kIOReturnSuccess);
+        CHECK(buc.close()==kIOReturnSuccess);
+        CHECK(busyClient.close()==kIOReturnSuccess);
+        fence5=bf1;
+    }
+
     CHECK(uc.freeBo(impRep1.handle)==kIOReturnSuccess);
     CHECK(uc.freeBo(impRep2.handle)==kIOReturnSuccess);
     CHECK(uc.freeBo(unmappedH)==kIOReturnSuccess);

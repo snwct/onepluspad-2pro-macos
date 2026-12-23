@@ -904,7 +904,8 @@ IOReturn NativeAdrenoUserClient::submitManifestFlex(const void *input,size_t inp
     }
 #endif
     if(status) {
-        if(status!=NativeAdrenoSubmitRetry)__atomic_fetch_add(&native_adreno_flex_stats[1],1ull,__ATOMIC_RELAXED);
+        if(status!=NativeAdrenoSubmitRetry && status!=kIOReturnBusy)
+            __atomic_fetch_add(&native_adreno_flex_stats[1],1ull,__ATOMIC_RELAXED);
         return status;
     }
     __atomic_fetch_add(&native_adreno_flex_stats[0],1ull,__ATOMIC_RELAXED);
