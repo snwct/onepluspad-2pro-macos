@@ -200,6 +200,53 @@ static void testDeadlineBoost()
     dcvs.noteFenceDeadline(60,gEnv.now+1*Ms);
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.khz(dcvs.level())==1100000);
+
+    // 11. Multi-submit interactive/compositing burst (>=2 submits since idle) with wakeBoost (660 MHz):
+    //     escalates immediately on the first threatened frame (660 -> 1100 MHz, bus_max);
+    //     disabling burst deadline boost reverts to floor-only doubling (160 -> 342 < 660 MHz).
+    A830DcvsConfig bc=wc;
+    bc.wakeBoostKhz=660000;bc.wakeBoostMs=80;
+    initBin2(power,recovery,dcvs,bc);
+    for(unsigned i=0;i<10;++i) {
+        gEnv.now+=16*Ms;
+        dcvs.serviceTick(gEnv.now);
+    }
+    CHECK(dcvs.isIdle() && dcvs.level()==1);
+    gOps.lastSubmitted=71;gOps.retired=69;
+    dcvs.noteSubmit();
+    dcvs.noteSubmit();
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.khz(dcvs.level())==660000);
+    const uint64_t b0=gEnv.now;
+    dcvs.noteFenceDeadline(71,b0+10*Ms);
+    const uint64_t bNext=dcvs.serviceTick(b0);
+    CHECK(dcvs.stats().deadlineBoosts==0 && bNext==b0+7*Ms);
+    gEnv.now=b0+7*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.khz(dcvs.level())==1100000 && dcvs.bus()==11);
+
+    // Runtime toggle off (machdep.sm8750_gpu_burst_deadline_boost=0): falls back to floor doubling.
+    adreno830_dcvs_set_burst_deadline_boost(0);
+    CHECK(adreno830_dcvs_burst_deadline_boost_enabled()==0);
+    initBin2(power,recovery,dcvs,bc);
+    for(unsigned i=0;i<10;++i) {
+        gEnv.now+=16*Ms;
+        dcvs.serviceTick(gEnv.now);
+    }
+    gOps.lastSubmitted=81;gOps.retired=79;
+    dcvs.noteSubmit();
+    dcvs.noteSubmit();
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.khz(dcvs.level())==660000);
+    const uint64_t b1=gEnv.now;
+    dcvs.noteFenceDeadline(81,b1+10*Ms);
+    const uint64_t b1Next=dcvs.serviceTick(b1);
+    CHECK(b1Next==b1+7*Ms);
+    gEnv.now=b1+7*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.khz(dcvs.level())==660000);   // floor doubled 160->342 < wake 660
+    adreno830_dcvs_set_burst_deadline_boost(1);
+    CHECK(adreno830_dcvs_burst_deadline_boost_enabled()==1);
 }
 
 static void testIdleExitWindow()

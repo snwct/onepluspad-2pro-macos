@@ -21,6 +21,7 @@ namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 A830Dcvs *gDcvs;
 uint32_t gDeadlineBoostEnabled=1;
+uint32_t gBurstDeadlineBoostEnabled=1;
 #ifdef ADRENO830_MACOS
 uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */
 #endif
@@ -76,7 +77,8 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     underrunStreak_=0;underrunAt_=0;busMax_=floorRaised_=false;
     for(auto &slot:deadlineInbox_)slot={};
     for(auto &entry:deadlines_)entry={};
-    deadlineBoostEnabled_=1;deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
+    deadlineBoostEnabled_=1;burstDeadlineBoostEnabled_=1;burstSubmits_=0;
+    deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano: a ceiling set before S10 holds from the first vote (pagani-gpu-dcvs=0's at start included). */
     {
@@ -121,6 +123,8 @@ IOReturn A830Dcvs::start()
     if(!config_.governor)vote(now,fixedLevel(),busOf(fixedLevel()),0);
     if(!__atomic_load_n(&gDeadlineBoostEnabled,__ATOMIC_ACQUIRE))
         __atomic_store_n(&deadlineBoostEnabled_,0u,__ATOMIC_RELEASE);
+    if(!__atomic_load_n(&gBurstDeadlineBoostEnabled,__ATOMIC_ACQUIRE))
+        __atomic_store_n(&burstDeadlineBoostEnabled_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&gDcvs,this,__ATOMIC_RELEASE);
     started_=true;
     if(!env_.startThread)return kIOReturnSuccess;   /* host tests drive serviceTick() themselves */
@@ -207,6 +211,7 @@ void A830Dcvs::noteSubmit()
 {
     const uint64_t now=env_.nowNs(env_.context);
     __atomic_fetch_add(&submits_,1u,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&burstSubmits_,1u,__ATOMIC_RELAXED);
     const uint64_t previous=__atomic_exchange_n(&lastSubmitNs_,now,__ATOMIC_ACQ_REL);
     /* One inside a burst at the lowest level is a frame demand did not cover (machdep.sm8750_gpu_busy). */
     const bool burst=now-previous>=ms(config_.burstGapMs);
@@ -268,6 +273,12 @@ void A830Dcvs::noteFenceDeadline(uint32_t fence,uint64_t deadlineNs)
 void A830Dcvs::setDeadlineBoostEnabled(bool enabled)
 {
     __atomic_store_n(&deadlineBoostEnabled_,enabled?1u:0u,__ATOMIC_RELEASE);
+    if(initialized_)env_.wake(env_.context);
+}
+
+void A830Dcvs::setBurstDeadlineBoostEnabled(bool enabled)
+{
+    __atomic_store_n(&burstDeadlineBoostEnabled_,enabled?1u:0u,__ATOMIC_RELEASE);
     if(initialized_)env_.wake(env_.context);
 }
 
@@ -438,6 +449,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         for(auto &entry:deadlines_)entry={};
         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
+        __atomic_store_n(&burstSubmits_,0u,__ATOMIC_RELEASE);
         const uint8_t level=wanted(now);
         power_->setTarget(level,busOf(level));
 #ifndef ADRENO830_MACOS
@@ -590,6 +602,7 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     if(!active && now-lastSubmit>=ms(config_.idleMs)) {
         policy=floor_;down_=saturated_=0;raisedLast_=false;
         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
+        __atomic_store_n(&burstSubmits_,0u,__ATOMIC_RELEASE);
     }
     if(policy<floor_)policy=floor_;
     if(policy>ceiling())policy=ceiling();
@@ -663,10 +676,13 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
         }
     }
     if(triggered && config_.governor) {
-        /* Double from wantedLevel(now, includeWake=false) so transient non-input wakeBoost is not ratcheted
-         * by an idle repaint landing inside deadlineLeadMs, while policy, floor, touchBoost, lateLevel,
-         * requestBoost, and prior deadlineBoost all escalate on the first missed deadline. */
-        const uint8_t baseLevel=wantedLevel(now,false);
+        /* Exclude transient wakeBoost on isolated single-submit idle repaints (burstSubmits_ < 2) so
+         * background ticks do not ratchet, while multi-submit interactive/compositing bursts (>= 2
+         * submissions since leaving idle) include active wakeBoost so the first threatened frame
+         * escalates immediately to full clock instead of crawling across 2-3 dropped frames. */
+        const bool multiSubmitBurst=__atomic_load_n(&burstDeadlineBoostEnabled_,__ATOMIC_ACQUIRE)!=0 &&
+                                    __atomic_load_n(&burstSubmits_,__ATOMIC_ACQUIRE)>=2u;
+        const uint8_t baseLevel=wantedLevel(now,multiSubmitBurst);
         const uint64_t doubledKhz=uint64_t(khz(baseLevel))*2u;
         const uint32_t targetKhz=doubledKhz>0xFFFFFFFFull?0xFFFFFFFFu:uint32_t(doubledKhz);
         const uint8_t boost=min8(levelAtLeast(targetKhz),ceiling());
@@ -894,6 +910,19 @@ extern "C" uint32_t adreno830_dcvs_deadline_boost_enabled(void)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))return dcvs->deadlineBoostEnabled()?1u:0u;
     return __atomic_load_n(&gDeadlineBoostEnabled,__ATOMIC_ACQUIRE);
+}
+
+extern "C" void adreno830_dcvs_set_burst_deadline_boost(uint32_t enabled)
+{
+    const uint32_t on=enabled?1u:0u;
+    __atomic_store_n(&gBurstDeadlineBoostEnabled,on,__ATOMIC_RELEASE);
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->setBurstDeadlineBoostEnabled(on!=0);
+}
+
+extern "C" uint32_t adreno830_dcvs_burst_deadline_boost_enabled(void)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))return dcvs->burstDeadlineBoostEnabled()?1u:0u;
+    return __atomic_load_n(&gBurstDeadlineBoostEnabled,__ATOMIC_ACQUIRE);
 }
 
 extern "C" uint32_t adreno830_dcvs_idle(void)

@@ -155,6 +155,8 @@ public:
     void noteFenceDeadline(uint32_t fence,uint64_t deadlineNs);
     void setDeadlineBoostEnabled(bool enabled);
     bool deadlineBoostEnabled() const {return __atomic_load_n(&deadlineBoostEnabled_,__ATOMIC_ACQUIRE)!=0;}
+    void setBurstDeadlineBoostEnabled(bool enabled);
+    bool burstDeadlineBoostEnabled() const {return __atomic_load_n(&burstDeadlineBoostEnabled_,__ATOMIC_ACQUIRE)!=0;}
     bool deadlineBoostActive(uint64_t now) const {return deadlineBoostUntil_ && now<deadlineBoostUntil_;}
     bool isIdle() const {return __atomic_load_n(&idle_,__ATOMIC_ACQUIRE);}
     /* A boost floor of khz (0: the touch boost's level) for holdMs (0: the touch hold), from any thread (sm8750-gpu-boost). Requests
@@ -264,6 +266,8 @@ private:
     DeadlineInboxSlot deadlineInbox_[kDeadlineInboxSize]={};
     DeadlineEntry deadlines_[kDeadlinePendingMax]={};
     uint32_t deadlineBoostEnabled_=1;
+    uint32_t burstDeadlineBoostEnabled_=1;
+    uint32_t burstSubmits_=0;
     uint64_t deadlineBoostUntil_=0;
     uint8_t deadlineBoostLevel_=0;
     bool deadlineBoostActive_=false;
@@ -277,6 +281,8 @@ void adreno830_dcvs_late_frame(uint32_t late_us);
 void adreno830_dcvs_fence_deadline(uint32_t fence,uint64_t deadline_ns);
 void adreno830_dcvs_set_deadline_boost(uint32_t enabled);
 uint32_t adreno830_dcvs_deadline_boost_enabled(void);
+void adreno830_dcvs_set_burst_deadline_boost(uint32_t enabled);
+uint32_t adreno830_dcvs_burst_deadline_boost_enabled(void);
 uint32_t adreno830_dcvs_idle(void);
 /* sm8750-gpu-boost (Sm8750GpuBoost.h): mhzOrLevel 0 = the touch boost's level, 1..16 a GMU level, else MHz; holdMs 0 = the touch
  * hold, at most 5000. -1 before the DCVS runs. */
