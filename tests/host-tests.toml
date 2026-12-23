@@ -964,6 +964,15 @@ paths = ["userland/osk/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/osk/tests/osk_policy.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "audio-persist"
+paths = ["userland/audio-persist/"]
+run = '''
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/audio-persist userland/audio-persist/tests/audio_persist_state.c -lm -o "$OUT/t"
+"$OUT/t"
+python3 -m unittest userland/audio-persist/tests/test_plist.py
+'''
+
+[[test]]
 name = "thermald-notify-map"
 paths = ["userland/thermald/"]
 run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/thermald userland/thermald/tests/thermal_notify_map.c -o $OUT/t && $OUT/t"

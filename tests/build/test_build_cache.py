@@ -809,6 +809,9 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(len(r0), 64)
         self.assertIn('usr/local/libexec/erhai-osk', util['REQUIRED'])
         self.assertIn('Library/LaunchAgents/org.erhai.osk.plist', util['REQUIRED'])
+        self.assertIn('usr/local/libexec/erhai-audio-persist', util['BINARIES'])
+        self.assertIn('usr/local/libexec/erhai-audio-persist', util['REQUIRED_RELEASE'])
+        self.assertIn('Library/LaunchAgents/org.erhai.audio-persist.plist', util['REQUIRED_RELEASE'])
         self.assertIn('usr/local/libexec/erhai-thermald', util['BINARIES'])
         self.assertIn('usr/local/libexec/erhai-thermald', util['REQUIRED'])
         self.assertIn('Library/LaunchDaemons/org.erhai.thermald.plist', util['REQUIRED'])
@@ -831,6 +834,10 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'userland/torch/erhai-torch.c',
             'userland/usb-shell/sm8750-usb-shell.c',
             'userland/osk/erhai-osk.m',
+            'userland/audio-persist/AudioPersistState.h',
+            'userland/audio-persist/erhai-audio-persist.m',
+            'userland/audio-persist/build.py',
+            'userland/audio-persist/org.erhai.audio-persist.plist',
             'userland/thermald/erhai-thermald.m',
             'userland/thermald/build.py',
             'userland/bt-probe/erhai-bt-probe.m',
