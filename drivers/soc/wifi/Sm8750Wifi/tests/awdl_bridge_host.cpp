@@ -1043,6 +1043,491 @@ static void testQueuedFramesWithoutAVdev()
   std::free(mem);
 }
 
+static void testMccQuotaAndAdaptiveOcsGating()
+{
+  // 1. Verify WMI_SERVICE_READY bit 39 (WMI_TLV_SERVICE_ADAPTIVE_OCS) parsing: bit set, clear, and short bitmap.
+  {
+    uint8_t ev[256] = {};
+    WmiWriter w;
+    wmiBegin(w, ev, sizeof ev, kWmiEvtServiceReady);
+    (void)wmiStruct(w, kWmiTagServiceReadyEvent, 20);
+    uint8_t *bm = wmiTlv(w, kWmiTagArrayUint32, 32 * 4);
+    wmiPut(bm, kWmiSvcAdaptiveOcs / 4, 1u << (kWmiSvcAdaptiveOcs % 4));
+    const uint32_t len = wmiEnd(w);
+    WmiServiceReady sr;
+    assert(wmiParseServiceReady(sr, ev + 4, len - 4));
+    assert(sr.adaptiveOcs && !sr.he);
+
+    wmiPut(bm, kWmiSvcAdaptiveOcs / 4, 0u);
+    WmiServiceReady srOff;
+    assert(wmiParseServiceReady(srOff, ev + 4, len - 4));
+    assert(!srOff.adaptiveOcs);
+  }
+  {
+    uint8_t ev[160] = {};
+    WmiWriter w;
+    wmiBegin(w, ev, sizeof ev, kWmiEvtServiceReady);
+    (void)wmiStruct(w, kWmiTagServiceReadyEvent, 20);
+    (void)wmiTlv(w, kWmiTagArrayUint32, 4 * 4);  // Too short to hold word 9 (bit 39)
+    const uint32_t len = wmiEnd(w);
+    WmiServiceReady srShort;
+    assert(wmiParseServiceReady(srShort, ev + 4, len - 4));
+    assert(!srShort.adaptiveOcs);
+  }
+
+  // 2. Verify exact WMI_GRP_RESMGR wire encodings and quota [20, 80]% clamping.
+  {
+    uint8_t buf[64] = {};
+    WmiWriter w;
+    uint32_t n = assocBuildResmgrAdaptiveOcs(w, buf, sizeof buf, false, 0u);
+    assert(n == 16u && wmiGet(buf, 0) == kWmiCmdResmgrAdaptiveOcs);
+    assert((wmiGet(buf, 1) >> 16) == kWmiTagResmgrAdaptiveOcsCmd && (wmiGet(buf, 1) & 0xffffu) == 8u);
+    assert(wmiGet(buf, 2) == 0u && wmiGet(buf, 3) == 0u);
+
+    n = assocBuildResmgrAdaptiveOcs(w, buf, sizeof buf, true, 0u);
+    assert(n == 16u && wmiGet(buf, 2) == 1u);
+
+    n = assocBuildResmgrChanTimeQuota(w, buf, sizeof buf, 5180u, 95u, 5745u);
+    assert(n == 32u && wmiGet(buf, 0) == kWmiCmdResmgrSetChanTimeQuota);
+    assert((wmiGet(buf, 1) >> 16) == kWmiTagResmgrSetChanTimeQuotaCmd && wmiGet(buf, 2) == 2u);
+    assert((wmiGet(buf, 3) >> 16) == kWmiTagArrayByte && (wmiGet(buf, 3) & 0xffffu) == 16u);
+    assert(wmiGet(buf, 4) == 5180u && wmiGet(buf, 5) == 80u && wmiGet(buf, 6) == 5745u && wmiGet(buf, 7) == 20u);
+
+    n = assocBuildResmgrChanTimeQuota(w, buf, sizeof buf, 5180u, 5u, 5745u);
+    assert(n == 32u && wmiGet(buf, 5) == 20u && wmiGet(buf, 7) == 80u);
+    assert(assocBuildResmgrChanTimeQuota(w, buf, sizeof buf, 5180u, 50u, 5180u) == 0u);
+
+    n = assocBuildResmgrChanLatency(w, buf, sizeof buf, 5180u, kWmiMccMinLatencyMs);
+    assert(n == 24u && wmiGet(buf, 0) == kWmiCmdResmgrSetChanLatency);
+    assert((wmiGet(buf, 1) >> 16) == kWmiTagResmgrSetChanLatencyCmd && wmiGet(buf, 2) == 1u);
+    assert((wmiGet(buf, 3) >> 16) == kWmiTagArrayByte && (wmiGet(buf, 3) & 0xffffu) == 8u);
+    assert(wmiGet(buf, 4) == 5180u && wmiGet(buf, 5) == 30u);
+    assert(assocBuildResmgrChanLatency(w, buf, sizeof buf, 0u, 30u) == 0u);
+  }
+
+  // 3. Bridge MCC policy: service bit 39 gating, chanSeq-derived quota, restore on leaving MCC and on AWDL stop.
+  const uint32_t memBytes = 256 * 1024;
+  uint8_t *mem = static_cast<uint8_t *>(std::aligned_alloc(4096, memBytes));
+  std::memset(mem, 0, memBytes);
+  Arena arena;
+  arenaInit(arena, mem, 0x97000000ull, memBytes);
+
+  auto runScenario = [&](bool ocsSupported) {
+    auto *bridge = new WifiAwdlBridge();
+    HttRx htt;
+    MockRadio radio;
+    AwdlBridgeIo io{&radio, MockRadio::sendWmi, MockRadio::onChan,
+                    MockRadio::onPeer, nullptr, nullptr, MockRadio::setRxFilter};
+    arena.used = 0;
+    assert(bridge->initDma(arena));
+    bridge->setRadioReady(true, 2, 0, ocsSupported);
+
+    const uint8_t selfMac[6] = {0x02, 0x81, 0x82, 0x83, 0x84, 0x85};
+    sm8750_wifi_awdl_config cfg{};
+    cfg.enabled = 1;
+    cfg.master_channel = 149;
+    cfg.sync_enabled = 1;
+    cfg.bw_mhz = 80;
+    cfg.chanseq_awdl_slots = 4;
+    cfg.chanseq_total_slots = 16;  // 4/16 AWDL -> 75% STA / 25% AWDL
+    macCopy(cfg.self_mac, selfMac);
+    macCopy(cfg.bssid, kAwdlDefaultBssid);
+    bridge->setDesiredConfig(cfg);
+
+    uint64_t t = 2000;
+    auto tick = [&](uint64_t dt = 1) {
+      t += dt;
+      radio.wmiPerStep = 0;
+      bridge->step(io, t, t * 1000, &htt);
+    };
+    for (int i = 0; i < 20 && bridge->state != AwdlState::WaitingBssMap; ++i) tick();
+    pushHttPeer(htt, false, kAwdlVdevId, 15, 0x105, 0x2, kAwdlDefaultBssid);
+    for (int i = 0; i < 10 && bridge->state != AwdlState::WaitingStartResp; ++i) tick();
+    feedVdevStartResp(*bridge, kAwdlVdevId, 0, t * 1000);
+    for (int i = 0; i < 10 && bridge->state != AwdlState::Running; ++i) tick();
+    assert(bridge->state == AwdlState::Running);
+
+    // DBS (2.4 GHz STA + 5 GHz AWDL) and SCC (same 5 GHz Ch 149) emit no MCC commands.
+    bridge->setStaChannel(2437u);
+    tick();
+    assert(bridge->mcc.cmdsSent == 0u && !bridge->mcc.adaptiveOcsDisabled);
+    bridge->setStaChannel(5745u);
+    tick();
+    assert(bridge->mcc.cmdsSent == 0u && !bridge->mcc.adaptiveOcsDisabled);
+
+    // Enter cross-channel 5 GHz MCC (en0 Ch 36 = 5180 MHz, awdl0 Ch 149 = 5745 MHz).
+    bridge->setStaChannel(5180u);
+    const size_t beforeMcc = radio.wmiCmds.size();
+    tick();
+    if (ocsSupported) {
+      assert(radio.wmiCmds.size() == beforeMcc + 1u);
+      assert(radio.wmiCmds.back() == kWmiCmdResmgrAdaptiveOcs && wmiGet(radio.wmiPayloads.back().data(), 2) == 0u);
+      assert(bridge->mcc.adaptiveOcsDisabled && bridge->mcc.appliedStaQuota == 0u);
+      tick();
+    } else {
+      assert(!bridge->mcc.adaptiveOcsDisabled);
+    }
+    assert(radio.wmiCmds.back() == kWmiCmdResmgrSetChanTimeQuota);
+    assert(wmiGet(radio.wmiPayloads.back().data(), 4) == 5180u && wmiGet(radio.wmiPayloads.back().data(), 5) == 75u);
+    assert(wmiGet(radio.wmiPayloads.back().data(), 6) == 5745u && wmiGet(radio.wmiPayloads.back().data(), 7) == 25u);
+    assert(bridge->mcc.appliedStaQuota == 75u && bridge->mcc.latencyAwdlFreq == 0u);
+    // Idle cross-channel MCC does not program an AWDL latency cap until unicast data is active.
+    const size_t afterQuota = radio.wmiCmds.size();
+    tick();
+    assert(radio.wmiCmds.size() == afterQuota && bridge->mcc.latencyAwdlFreq == 0u);
+
+    // macOS updates chanSeq to 2/16 (87.5% STA -> clamped 80/20), then 12/16 (AirDrop active -> 25/75).
+    cfg.chanseq_awdl_slots = 2;
+    bridge->setDesiredConfig(cfg);
+    tick();
+    assert(bridge->mcc.appliedStaQuota == 80u && wmiGet(radio.wmiPayloads.back().data(), 5) == 80u);
+
+    cfg.chanseq_awdl_slots = 12;
+    bridge->setDesiredConfig(cfg);
+    tick();
+    assert(bridge->mcc.appliedStaQuota == 25u && wmiGet(radio.wmiPayloads.back().data(), 5) == 25u);
+
+    // Leaving cross-channel MCC restores Adaptive OCS (only when bit 39 was supported).
+    const size_t beforeLeave = radio.wmiCmds.size();
+    bridge->setStaChannel(0u);
+    tick();
+    if (ocsSupported) {
+      assert(radio.wmiCmds.size() == beforeLeave + 1u);
+      assert(radio.wmiCmds.back() == kWmiCmdResmgrAdaptiveOcs && wmiGet(radio.wmiPayloads.back().data(), 2) == 1u);
+      assert(!bridge->mcc.adaptiveOcsDisabled && bridge->mcc.appliedStaQuota == 0u);
+    } else {
+      assert(radio.wmiCmds.size() == beforeLeave);
+    }
+
+    // Re-enter cross-channel MCC, then stop AWDL -> TeardownPeers MUST restore Adaptive OCS before VDEV_STOP.
+    bridge->setStaChannel(5180u);
+    tick();
+    if (ocsSupported) tick();
+    assert(bridge->mcc.appliedStaQuota == 25u && bridge->mcc.adaptiveOcsDisabled == ocsSupported);
+
+    const size_t beforeStop = radio.wmiCmds.size();
+    cfg.enabled = 0;
+    bridge->setDesiredConfig(cfg);
+    tick();  // Running -> TeardownPeers
+    assert(bridge->state == AwdlState::TeardownPeers);
+    tick();  // TeardownPeers: restores Adaptive OCS (if disabled) -> TeardownVdevStop
+    assert(bridge->state == AwdlState::TeardownVdevStop && !bridge->mcc.adaptiveOcsDisabled);
+    if (ocsSupported) {
+      assert(radio.wmiCmds.size() == beforeStop + 1u);
+      assert(radio.wmiCmds.back() == kWmiCmdResmgrAdaptiveOcs && wmiGet(radio.wmiPayloads.back().data(), 2) == 1u);
+    } else {
+      for (size_t i = 0; i < radio.wmiCmds.size(); ++i) assert(radio.wmiCmds[i] != kWmiCmdResmgrAdaptiveOcs);
+    }
+    assert(radio.maxWmiPerStep == 1u);
+
+    // If TeardownPeers timed out before WMI accepted Adaptive OCS restore, Off must still retry restore.
+    if (ocsSupported) {
+      bridge->mcc.adaptiveOcsDisabled = true;
+      bridge->state = AwdlState::Off;
+      assert(bridge->needsFastWake());
+      const size_t beforeRetry = radio.wmiCmds.size();
+      tick();
+      assert(radio.wmiCmds.size() == beforeRetry + 1u);
+      assert(radio.wmiCmds.back() == kWmiCmdResmgrAdaptiveOcs && wmiGet(radio.wmiPayloads.back().data(), 2) == 1u);
+      assert(!bridge->mcc.adaptiveOcsDisabled);
+    }
+    delete bridge;
+  };
+
+  runScenario(false);
+  runScenario(true);
+
+  // 4. Verify chanSeq-synchronized MccPaused: pause on non-opCh slots, wake on opCh slot / queued TX / SCC,
+  //    re-apply quota+latency on resume, and restore Adaptive OCS on teardown directly from MccPaused.
+  {
+    auto *bridge = new WifiAwdlBridge();
+    HttRx htt;
+    MockRadio radio;
+    AwdlBridgeIo io{&radio, MockRadio::sendWmi, MockRadio::onChan,
+                    MockRadio::onPeer, nullptr, nullptr, MockRadio::setRxFilter};
+    arena.used = 0;
+    assert(bridge->initDma(arena));
+    bridge->setRadioReady(true, 2, 0, true);
+
+    const uint8_t selfMac[6] = {0x02, 0x91, 0x92, 0x93, 0x94, 0x95};
+    sm8750_wifi_awdl_config cfg{};
+    cfg.enabled = 1;
+    cfg.master_channel = 149;
+    cfg.sync_enabled = 1;
+    cfg.bw_mhz = 80;
+    // Live macOS 26C62 5 GHz idle sequence: 16 slots x 4 AWs, Ch 149 at slots 2 (AW 8..11) and 10 (AW 40..43).
+    cfg.chanseq_awdl_slots = 2;
+    cfg.chanseq_total_slots = 16;
+    cfg.chanseq_slot_aws = 4;
+    cfg.chanseq_op_mask = (1u << 2u) | (1u << 10u);
+    macCopy(cfg.self_mac, selfMac);
+    macCopy(cfg.bssid, kAwdlDefaultBssid);
+    bridge->setDesiredConfig(cfg);
+
+    auto stepAtUs = [&](uint64_t hostUs) {
+      radio.wmiPerStep = 0;
+      bridge->step(io, hostUs / 1000u, hostUs, &htt);
+    };
+    // Bring up at AW 8 (slot 2 = opCh 149): 8 * 16384 us = 131072 us.
+    uint64_t us = 8ull * 16384ull;
+    for (int i = 0; i < 20 && bridge->state != AwdlState::WaitingBssMap; ++i) { us += 1000u; stepAtUs(us); }
+    pushHttPeer(htt, false, kAwdlVdevId, 16, 0x106, 0x2, kAwdlDefaultBssid);
+    for (int i = 0; i < 10 && bridge->state != AwdlState::WaitingStartResp; ++i) { us += 1000u; stepAtUs(us); }
+    feedVdevStartResp(*bridge, kAwdlVdevId, 0, us);
+    for (int i = 0; i < 10 && bridge->state != AwdlState::Running; ++i) { us += 1000u; stepAtUs(us); }
+    assert(bridge->state == AwdlState::Running);
+
+    bridge->setStaChannel(5200u);
+    // Inside an advertised opCh slot (slot 2 = AW 8..11) while MccPaused governs the 14 non-opCh slots,
+    // Running programs STA 20% / AWDL 80% + SET_CHAN_LATENCY(5745, 30 ms) so AWDL is not double-penalized.
+    for (int i = 0; i < 4; ++i) { us += 1000u; stepAtUs(us); }
+    assert(bridge->state == AwdlState::Running && bridge->mcc.appliedStaQuota == 20u &&
+           bridge->mcc.latencyAwdlFreq == 5745u && bridge->mcc.pauses == 0u);
+
+    // Phase-lock AW clock to peer SyncParams TLV 0x04 (broadcast PSF: nextAwSeq=1001, remTu=16 -> AW 1000 = slot 10).
+    // Broadcast Action RX must NOT arm chanSeqDataActive.
+    {
+      uint8_t act[100] = {};
+      act[0] = 0xd0u;
+      const uint8_t bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+      const uint8_t peerSrc[6] = {0xce, 0x1e, 0xbc, 0x9d, 0xf3, 0x35};
+      macCopy(act + 4, bcast);
+      macCopy(act + 10, peerSrc);
+      macCopy(act + 16, kAwdlDefaultBssid);
+      act[24] = kAwdlActionCategoryVendor;
+      act[25] = 0x00u; act[26] = 0x17u; act[27] = 0xf2u; act[28] = kAwdlActionType;
+      act[29] = 0x10u; act[30] = 0x00u;
+      act[40] = 0x04u; act[41] = 55u; act[42] = 0u;  // SyncParams TLV len=55
+      uint8_t *v = act + 43;
+      v[0x05u] = 16u; v[0x06u] = 0u;                 // awPeriod = 16 TU
+      v[0x0fu] = 16u; v[0x10u] = 0u;                 // remTu = 16
+      v[0x1du] = uint8_t(1001u & 0xffu); v[0x1eu] = uint8_t(1001u >> 8);  // nextAwSeq = 1001 (AW 1000, slot 10)
+      uint8_t ev[256] = {};
+      WmiWriter w;
+      wmiBegin(w, ev, sizeof ev, kWmiEvtMgmtRx);
+      uint8_t *h = wmiStruct(w, kWmiTagMgmtRxHeader, 17);
+      wmiPut(h, 0, 149u); wmiPut(h, 4, sizeof act); wmiPut(h, 5, 0u); wmiPut(h, 16, 5745u);
+      uint8_t *buf = wmiTlv(w, kWmiTagArrayByte, sizeof act);
+      std::memcpy(buf, act, sizeof act);
+      const uint32_t elen = wmiEnd(w);
+      assert(bridge->onWmiEvent(kWmiEvtMgmtRx, ev + 4, elen - 4, us, &io, us / 1000u));
+      assert(bridge->peerSyncValid && bridge->peerHeard && !bridge->chanSeqDataActive(us));
+      // Verify stampAwdlActionTiming phase-locks nextAwSeq to peer's AW 1000 (+1 = 1001), not local TSF AW 8.
+      uint8_t tpl[100] = {};
+      std::memcpy(tpl, act, sizeof act);
+      tpl[40 + 0x24] = 15u; tpl[40 + 0x25] = 0u;
+      tpl[40 + 0x2a + 2] = 149u; tpl[40 + 0x2a + 10] = 149u;
+      bridge->setSyncTemplate(tpl, sizeof tpl, 112u);
+      bridge->nextSyncTxMs = 0;
+      const size_t beforeTpl = radio.wmiCmds.size();
+      stepAtUs(us);
+      assert(radio.wmiCmds.size() == beforeTpl + 1u && radio.wmiCmds.back() == kWmiCmdMgmtTxSend);
+      const uint8_t *sent = bridge->mgmtSlots[0].dma.va;
+      const uint16_t stampedSeq = uint16_t(sent[40 + 0x20]) | (uint16_t(sent[40 + 0x21]) << 8);
+      assert(stampedSeq == 1001u);
+      // Idle PSF preserves 2/16 chanSeq (slot 0 == 0, slot 2 == 149).
+      assert(sent[40 + 0x2a + 0] == 0u && sent[40 + 0x2a + 2] == 149u);
+      // Complete action slot 0 so hasPendingTxWork() is false.
+      uint8_t cev[64] = {};
+      WmiWriter cw;
+      wmiBegin(cw, cev, sizeof cev, kWmiEvtMgmtTxCompletion);
+      uint8_t *cp = wmiStruct(cw, kWmiTagMgmtTxComplEvent, 5);
+      wmiPut(cp, 0, bridge->mgmtSlots[0].descId); wmiPut(cp, 1, kWmiMgmtTxStatusOk);
+      const uint32_t clen = wmiEnd(cw);
+      assert(bridge->onWmiEvent(kWmiEvtMgmtTxCompletion, cev + 4, clen - 4, us, &io, us / 1000u));
+      bridge->nextSyncTxMs = UINT64_MAX;
+    }
+
+    // Advance +4 AWs from peer AW 1000 -> AW 1004 (slot 11, non-opCh): must transition to MccPaused,
+    // retaining latencyAwdlFreq=5745 so TeardownPeers from MccPaused clears firmware latency cleanly.
+    us += 4ull * 16384ull;
+    stepAtUs(us);
+    assert(bridge->state == AwdlState::SwitchingDown);
+    us += 1000u; stepAtUs(us);  // VDEV_DOWN
+    us += 1000u; stepAtUs(us);  // VDEV_STOP -> WaitingSwitchStop
+    assert(bridge->state == AwdlState::WaitingSwitchStop);
+    feedVdevStopped(*bridge, kAwdlVdevId, us);
+    us += 1000u; stepAtUs(us);  // WaitingSwitchStop -> MccPaused
+    assert(bridge->state == AwdlState::MccPaused && !bridge->vdevUp && !bridge->vdevStarted &&
+           bridge->mcc.pauses == 1u && bridge->mcc.appliedStaQuota == 0u && bridge->mcc.latencyAwdlFreq == 5745u);
+
+    // Stay paused across slots 12..15..1 (e.g. +16 AWs = AW 1020, slot 15).
+    us += 16ull * 16384ull;
+    stepAtUs(us);
+    assert(bridge->state == AwdlState::MccPaused);
+
+    // Advance into peer slot 2 (AW 1032 = +12 AWs from AW 1020): wakes via VDEV_START -> VDEV_UP -> Running.
+    us += 12ull * 16384ull;
+    stepAtUs(us);
+    assert(bridge->state == AwdlState::WaitingSwitchStart && bridge->vdevStarted);
+    feedVdevStartResp(*bridge, kAwdlVdevId, 0, us);
+    us += 1000u; stepAtUs(us);  // VDEV_UP -> Running
+    assert(bridge->state == AwdlState::Running && bridge->vdevUp);
+    us += 1000u; stepAtUs(us);  // Re-applies active-slot SET_CHAN_TIME_QUOTA (STA 20% / AWDL 80%)
+    assert(bridge->mcc.appliedStaQuota == 20u && bridge->mcc.latencyAwdlFreq == 5745u);
+
+    // Advance to peer slot 3 (AW 1036, non-opCh) -> MccPaused; multicast TX wakes for that frame ONLY
+    // without arming chanSeqDataActive (so it pauses right back on completion).
+    us += 4ull * 16384ull;
+    stepAtUs(us); us += 1000u; stepAtUs(us); us += 1000u; stepAtUs(us);
+    feedVdevStopped(*bridge, kAwdlVdevId, us);
+    us += 1000u; stepAtUs(us);
+    assert(bridge->state == AwdlState::MccPaused && bridge->mcc.pauses == 2u);
+
+    const uint8_t mcastDst[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0xfb};
+    const uint8_t peerMac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee};
+    const uint8_t payload[32] = {0x60};
+    auto completeBusyData = [&]() {
+      for (uint32_t i = kAwdlActionSlotCount; i < kAwdlMgmtBufCount; ++i) {
+        if (bridge->mgmtSlots[i].busy) {
+          uint8_t ev[64] = {};
+          WmiWriter w;
+          wmiBegin(w, ev, sizeof ev, kWmiEvtMgmtTxCompletion);
+          uint8_t *p = wmiStruct(w, kWmiTagMgmtTxComplEvent, 5);
+          wmiPut(p, 0, bridge->mgmtSlots[i].descId);
+          wmiPut(p, 1, kWmiMgmtTxStatusOk);
+          const uint32_t elen = wmiEnd(w);
+          assert(bridge->onWmiEvent(kWmiEvtMgmtTxCompletion, ev + 4, elen - 4, us, &io, us / 1000u));
+          return;
+        }
+      }
+      assert(false && "expected busy data slot");
+    };
+    assert(bridge->enqueueData(mcastDst, 0x86ddu, payload, sizeof payload));
+    us += 1000u; stepAtUs(us);
+    feedVdevStartResp(*bridge, kAwdlVdevId, 0, us);
+    us += 1000u; stepAtUs(us);  // Running
+    us += 1000u; stepAtUs(us);  // quota 20/80
+    us += 1000u; stepAtUs(us);  // drains multicast data
+    assert(bridge->dataWmiInFlight == 1u && !bridge->chanSeqDataActive(us));
+    completeBusyData();
+    us += 1000u; stepAtUs(us);  // Multicast did not arm chanSeqDataActive -> pauses immediately on non-opCh slot!
+    assert(bridge->state == AwdlState::SwitchingDown);
+    us += 1000u; stepAtUs(us); us += 1000u; stepAtUs(us);
+    feedVdevStopped(*bridge, kAwdlVdevId, us);
+    us += 1000u; stepAtUs(us);
+    assert(bridge->state == AwdlState::MccPaused && bridge->mcc.pauses == 3u);
+
+    // Unicast AWDL Action TX (e.g. IOC 149 Unicast MIF) wakes MccPaused and arms chanSeqDataActive for 1 cycle,
+    // holding Running across the gap before peer TCP/QUIC /Discover SYN arrives.
+    {
+      uint8_t umi[48] = {};
+      umi[0] = 0xd0u;
+      macCopy(umi + 4, peerMac);
+      macCopy(umi + 10, selfMac);
+      macCopy(umi + 16, kAwdlDefaultBssid);
+      umi[24] = kAwdlActionCategoryVendor;
+      umi[25] = 0x00u; umi[26] = 0x17u; umi[27] = 0xf2u; umi[28] = kAwdlActionType;
+      umi[29] = 0x10u; umi[30] = 0x03u;
+      assert(bridge->enqueueAction(umi, sizeof umi, 5745u));
+      us += 1000u; stepAtUs(us);
+      feedVdevStartResp(*bridge, kAwdlVdevId, 0, us);
+      us += 1000u; stepAtUs(us);  // Running
+      us += 1000u; stepAtUs(us);  // quota 20/80
+      us += 1000u; stepAtUs(us);  // drains unicast Action -> arms chanSeqDataActive!
+      assert(bridge->state == AwdlState::Running && bridge->chanSeqDataActive(us));
+      // Complete action slot 0 and verify Running stays awake inside the 1-cycle window on a non-opCh slot.
+      uint8_t cev[64] = {}; WmiWriter cw;
+      wmiBegin(cw, cev, sizeof cev, kWmiEvtMgmtTxCompletion);
+      uint8_t *cp = wmiStruct(cw, kWmiTagMgmtTxComplEvent, 5);
+      wmiPut(cp, 0, bridge->mgmtSlots[0].descId); wmiPut(cp, 1, kWmiMgmtTxStatusOk);
+      const uint32_t clen = wmiEnd(cw);
+      assert(bridge->onWmiEvent(kWmiEvtMgmtTxCompletion, cev + 4, clen - 4, us, &io, us / 1000u));
+      us += 100000u; stepAtUs(us);
+      assert(bridge->state == AwdlState::Running && bridge->chanSeqDataActive(us));
+      // Unicast incoming Action RX refreshes chanSeqDataActive as well.
+      const uint64_t prevDataUs = bridge->mcc.lastDataHostUs;
+      uint8_t uRx[48] = {};
+      uRx[0] = 0xd0u; macCopy(uRx + 4, selfMac); macCopy(uRx + 10, peerMac); macCopy(uRx + 16, kAwdlDefaultBssid);
+      uRx[24] = kAwdlActionCategoryVendor; uRx[25] = 0x00u; uRx[26] = 0x17u; uRx[27] = 0xf2u;
+      uRx[28] = kAwdlActionType; uRx[29] = 0x10u; uRx[30] = 0x03u;
+      uint8_t ev[160] = {}; WmiWriter rw;
+      wmiBegin(rw, ev, sizeof ev, kWmiEvtMgmtRx);
+      uint8_t *rh = wmiStruct(rw, kWmiTagMgmtRxHeader, 17);
+      wmiPut(rh, 0, 149u); wmiPut(rh, 4, sizeof uRx); wmiPut(rh, 5, 0u); wmiPut(rh, 16, 5745u);
+      std::memcpy(wmiTlv(rw, kWmiTagArrayByte, sizeof uRx), uRx, sizeof uRx);
+      const uint32_t rlen = wmiEnd(rw);
+      us += 50000u;
+      assert(bridge->onWmiEvent(kWmiEvtMgmtRx, ev + 4, rlen - 4, us, &io, us / 1000u));
+      stepAtUs(us);
+      assert(bridge->mcc.lastDataHostUs == us && bridge->mcc.lastDataHostUs > prevDataUs);
+      // After 1 cycle expires -> pauses cleanly back to MccPaused.
+      us += 16ull * 4ull * 16384ull + 1000u;
+      stepAtUs(us);
+      assert(bridge->state == AwdlState::SwitchingDown);
+      us += 1000u; stepAtUs(us); us += 1000u; stepAtUs(us);
+      feedVdevStopped(*bridge, kAwdlVdevId, us);
+      us += 1000u; stepAtUs(us);
+      assert(bridge->state == AwdlState::MccPaused && bridge->mcc.pauses == 4u);
+    }
+
+    // Unicast AWDL data wakes MccPaused and arms chanSeqDataActive for 1 chanSeq cycle (1024 TU = 1048576 us):
+    // keeps STA 20% / AWDL 80% + SET_CHAN_LATENCY(5745, 30 ms) and fills all 16 PSF slots = 149.
+    assert(bridge->enqueueData(peerMac, 0x86ddu, payload, sizeof payload));
+    us += 1000u; stepAtUs(us);
+    feedVdevStartResp(*bridge, kAwdlVdevId, 0, us);
+    us += 1000u; stepAtUs(us);  // Running
+    us += 1000u; stepAtUs(us);  // quota 20/80
+    us += 1000u; stepAtUs(us);  // drains unicast data -> arms chanSeqDataActive!
+    const uint64_t dataStartUs = us;
+    assert(bridge->chanSeqDataActive(us) && bridge->dataWmiInFlight == 1u);
+    completeBusyData();
+    assert(bridge->state == AwdlState::Running && bridge->mcc.appliedStaQuota == 20u &&
+           bridge->mcc.latencyAwdlFreq == 5745u);
+    // PSF transmitted while chanSeqDataActive fills all 16 slots with activeChannel (149).
+    bridge->nextSyncTxMs = 0;
+    us += 1000u; stepAtUs(us);
+    assert(radio.wmiCmds.back() == kWmiCmdMgmtTxSend);
+    for (uint32_t i = 0; i < 16u; ++i) assert(bridge->mgmtSlots[0].dma.va[40 + 0x2a + i] == 149u);
+    {
+      uint8_t cev[64] = {}; WmiWriter cw;
+      wmiBegin(cw, cev, sizeof cev, kWmiEvtMgmtTxCompletion);
+      uint8_t *cp = wmiStruct(cw, kWmiTagMgmtTxComplEvent, 5);
+      wmiPut(cp, 0, bridge->mgmtSlots[0].descId); wmiPut(cp, 1, kWmiMgmtTxStatusOk);
+      const uint32_t clen = wmiEnd(cw);
+      assert(bridge->onWmiEvent(kWmiEvtMgmtTxCompletion, cev + 4, clen - 4, us, &io, us / 1000u));
+      bridge->nextSyncTxMs = UINT64_MAX;
+    }
+    // Still inside 4 chanSeq cycles (kAwdlDataMaxRetries + 1 = 4 -> 4194304 us, surviving 1s/2s QUIC PTOs)
+    // on a non-opCh slot -> must stay Running even after 2 cycles (2.1 s), and a unicast Action RX must not shorten it.
+    us = dataStartUs + 2ull * 16ull * 4ull * 16384ull;
+    stepAtUs(us);
+    assert(bridge->state == AwdlState::Running && bridge->chanSeqDataActive(us) && bridge->mcc.dataHoldCycles == 4u);
+
+    // After 4 chanSeq cycles (4194304 us) expire on a non-opCh slot -> pauses back to MccPaused.
+    us = dataStartUs + 4ull * 16ull * 4ull * 16384ull + 1000u;
+    assert(!bridge->chanSeqDataActive(us));
+    stepAtUs(us);  // Now non-opCh idle -> SwitchingDown
+    assert(bridge->state == AwdlState::SwitchingDown);
+    us += 1000u; stepAtUs(us); us += 1000u; stepAtUs(us);
+    feedVdevStopped(*bridge, kAwdlVdevId, us);
+    us += 1000u; stepAtUs(us);
+    assert(bridge->state == AwdlState::MccPaused && bridge->mcc.pauses == 5u &&
+           bridge->mcc.latencyAwdlFreq == 5745u);
+
+    // Stopping AWDL directly from MccPaused clears SET_CHAN_LATENCY(5745, 0), restores Adaptive OCS,
+    // and skips VDEV_STOP (already stopped).
+    const size_t beforeDown = radio.wmiCmds.size();
+    cfg.enabled = 0;
+    bridge->setDesiredConfig(cfg);
+    us += 1000u; stepAtUs(us);  // MccPaused -> TeardownPeers
+    assert(bridge->state == AwdlState::TeardownPeers);
+    us += 1000u; stepAtUs(us);  // Clears SET_CHAN_LATENCY(5745, 0)
+    assert(bridge->state == AwdlState::TeardownPeers && bridge->mcc.latencyAwdlFreq == 0u &&
+           radio.wmiCmds.size() == beforeDown + 1u && radio.wmiCmds.back() == kWmiCmdResmgrSetChanLatency &&
+           wmiGet(radio.wmiPayloads.back().data(), 4) == 5745u && wmiGet(radio.wmiPayloads.back().data(), 5) == 0u);
+    us += 1000u; stepAtUs(us);  // Restores Adaptive OCS -> TeardownVdevStop
+    assert(bridge->state == AwdlState::TeardownVdevStop && !bridge->mcc.adaptiveOcsDisabled &&
+           radio.wmiCmds.size() == beforeDown + 2u && radio.wmiCmds.back() == kWmiCmdResmgrAdaptiveOcs &&
+           wmiGet(radio.wmiPayloads.back().data(), 2) == 1u);
+    us += 1000u; stepAtUs(us);  // vdevUp=false && vdevStarted=false -> jumps straight to TeardownBssPeer
+    assert(bridge->state == AwdlState::TeardownBssPeer);
+    delete bridge;
+  }
+
+  std::free(mem);
+}
+
 int main()
 {
   testFullLifecycleAndData();
@@ -1052,6 +1537,7 @@ int main()
   testMifTemplateSchedule();
   testUnicastNoAckRetryAndAmsduRx();
   testQueuedFramesWithoutAVdev();
-  std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, A-MSDU RX, RX filter retry, timeouts, audit guards, and teardown PASS");
+  testMccQuotaAndAdaptiveOcsGating();
+  std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, A-MSDU RX, RX filter retry, timeouts, audit guards, MCC quota/OCS gating, and teardown PASS");
   return 0;
 }

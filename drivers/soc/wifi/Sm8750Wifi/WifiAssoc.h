@@ -959,4 +959,40 @@ inline bool assocParseMgmtTxComplete(MgmtTxComplete &out, const uint8_t *payload
   return true;
 }
 
+// WMI_RESMGR_ADAPTIVE_OCS_ENABLE_DISABLE_CMDID (qca-wifi-host-cmn wmi_unified_concurrency_tlv.c:39-75).
+inline uint32_t assocBuildResmgrAdaptiveOcs(WmiWriter &w, uint8_t *buffer, uint32_t capacity, bool enable,
+                                            uint32_t pdevId = kWmiPdevIdSoc)
+{
+  wmiBegin(w, buffer, capacity, kWmiCmdResmgrAdaptiveOcs);
+  if (uint8_t *cmd = wmiStruct(w, kWmiTagResmgrAdaptiveOcsCmd, 2)) { wmiPut(cmd, 0, enable ? 1u : 0u); wmiPut(cmd, 1, pdevId); }
+  return wmiEnd(w);
+}
+
+// WMI_RESMGR_SET_CHAN_TIME_QUOTA_CMDID (qca-wifi-host-cmn wmi_unified_concurrency_tlv.c:161-230, [20, 80]%).
+inline uint32_t assocBuildResmgrChanTimeQuota(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t freq1Mhz,
+                                              uint32_t quota1Pct, uint32_t freq2Mhz)
+{
+  if (!freq1Mhz || !freq2Mhz || freq1Mhz == freq2Mhz) return 0;
+  const uint32_t q1 = quota1Pct < kWmiMccMinQuota ? kWmiMccMinQuota
+                                                  : (quota1Pct > kWmiMccMaxQuota ? kWmiMccMaxQuota : quota1Pct);
+  wmiBegin(w, buffer, capacity, kWmiCmdResmgrSetChanTimeQuota);
+  if (uint8_t *cmd = wmiStruct(w, kWmiTagResmgrSetChanTimeQuotaCmd, 1)) wmiPut(cmd, 0, 2u);
+  if (uint8_t *arr = wmiTlv(w, kWmiTagArrayByte, 16u)) {
+    wmiPut(arr, 0, freq1Mhz); wmiPut(arr, 1, q1);
+    wmiPut(arr, 2, freq2Mhz); wmiPut(arr, 3, 100u - q1);
+  }
+  return wmiEnd(w);
+}
+
+// WMI_RESMGR_SET_CHAN_LATENCY_CMDID (qca-wifi-host-cmn wmi_unified_concurrency_tlv.c:232-304).
+inline uint32_t assocBuildResmgrChanLatency(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t freqMhz,
+                                            uint32_t latencyMs)
+{
+  if (!freqMhz) return 0;
+  wmiBegin(w, buffer, capacity, kWmiCmdResmgrSetChanLatency);
+  if (uint8_t *cmd = wmiStruct(w, kWmiTagResmgrSetChanLatencyCmd, 1)) wmiPut(cmd, 0, 1u);
+  if (uint8_t *arr = wmiTlv(w, kWmiTagArrayByte, 8u)) { wmiPut(arr, 0, freqMhz); wmiPut(arr, 1, latencyMs); }
+  return wmiEnd(w);
+}
+
 }  // namespace sm8750wifi
