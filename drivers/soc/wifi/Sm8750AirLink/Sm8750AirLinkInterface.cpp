@@ -717,11 +717,18 @@ IOReturn Sm8750AirLinkInterface::setAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(
     apple80211_awdl_sync_channel_sequence *arg)
 {
   const uint32_t prevCh = sm8750_airlink::selectOperatingChannel(state_);
+  uint8_t prevAwdlSlots = 0u, prevTotalSlots = 0u, prevSlotAws = 0u;
+  uint32_t prevOpMask = 0u;
+  sm8750_airlink::analyzeChanSeq(state_, prevCh, prevAwdlSlots, prevTotalSlots, &prevSlotAws, &prevOpMask);
   if (!sm8750_airlink::handleSetChanSeq(state_, arg)) return kIOReturnBadArgument;
   const uint32_t nextCh = sm8750_airlink::selectOperatingChannel(state_);
+  uint8_t nextAwdlSlots = 0u, nextTotalSlots = 0u, nextSlotAws = 0u;
+  uint32_t nextOpMask = 0u;
+  sm8750_airlink::analyzeChanSeq(state_, nextCh, nextAwdlSlots, nextTotalSlots, &nextSlotAws, &nextOpMask);
   pushSyncFrame();
   pushMifFrame();
-  if (nextCh != prevCh) {
+  if (nextCh != prevCh || nextAwdlSlots != prevAwdlSlots || nextTotalSlots != prevTotalSlots ||
+      nextSlotAws != prevSlotAws || nextOpMask != prevOpMask) {
     pushRadioConfig(true);
   }
   return kIOReturnSuccess;
