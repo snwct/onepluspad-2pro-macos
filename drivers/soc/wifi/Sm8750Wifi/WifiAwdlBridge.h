@@ -100,6 +100,7 @@ enum class AwdlState : uint8_t {
   SwitchingDown,
   WaitingSwitchStop,
   WaitingSwitchStart,
+  MccPaused,
   TeardownPeers,
   TeardownVdevStop,
   WaitingTeardownStop,
@@ -145,6 +146,16 @@ struct AwdlPeerCmd {
   uint32_t flags = 0;
 };
 
+struct AwdlMccState {
+  uint32_t staFreq = 0, quotaStaFreq = 0, quotaAwdlFreq = 0, latencyAwdlFreq = 0, cmdsSent = 0, pauses = 0;
+  uint32_t unicastDataPkts = 0, lastDataPkts = 0;
+  uint64_t lastDataHostUs = 0;
+  uint8_t appliedStaQuota = 0, dataHoldCycles = 0, pendingDataCycles = 0;
+  bool adaptiveOcsSupported = false, adaptiveOcsDisabled = false, pausingForChanSeq = false, hasDataAw = false;
+  void clearQuotaApplied() { appliedStaQuota = 0; quotaStaFreq = quotaAwdlFreq = 0; }
+  void clearApplied() { clearQuotaApplied(); latencyAwdlFreq = 0; }
+};
+
 struct AwdlBridgeIo {
   void *ctx = nullptr;
   int (*sendWmi)(void *ctx, const uint8_t *buf, uint32_t len) = nullptr;
@@ -164,6 +175,8 @@ struct WifiAwdlBridge {
   uint32_t desiredFreq = 5745;
   uint8_t desiredChannel = 149;
   uint8_t desiredBwMhz = 80;
+  uint8_t desiredChanSeqAwdlSlots = 0, desiredChanSeqTotalSlots = 0, desiredChanSeqSlotAws = 0;
+  uint32_t desiredChanSeqOpMask = 0;
   uint32_t desiredSyncEnabled = 0;
   uint32_t desiredPresenceMode = 0;
   uint8_t desiredSelfMac[6] = {};
@@ -223,11 +236,14 @@ struct WifiAwdlBridge {
   uint32_t shutdownStepTimeoutMs = kAwdlStepTimeoutMs;
   uint32_t rxAmsduSubframes = 0;
   uint32_t txDataRetries = 0;
+  AwdlMccState mcc;
 
   // HW TSF calibration anchor (updated from WmiMgmtRx words 13-14 when non-zero).
   bool hwTsfValid = false;
   uint64_t anchorHwTsf = 0;
   uint64_t anchorHostUs = 0;
+  bool peerSyncValid = false;
+  uint64_t peerSyncAwUs = 0, peerSyncHostUs = 0;
 
   // DMA resources allocated out of gArena per radio pass.
   AwdlMgmtSlot mgmtSlots[kAwdlMgmtBufCount];
@@ -290,12 +306,18 @@ struct WifiAwdlBridge {
     hwTsfValid = false;
     anchorHwTsf = 0;
     anchorHostUs = 0;
+    peerSyncValid = false;
+    peerSyncAwUs = 0;
+    peerSyncHostUs = 0;
     dmaReady = false;
     reoqDma = {};
     reoqSlotIdx = 0;
     for (uint32_t i = 0; i < kAwdlMgmtBufCount; ++i) mgmtSlots[i] = AwdlMgmtSlot{};
     dropQueued();
     peers.reset();
+    const uint32_t savedStaFreq = mcc.staFreq;
+    mcc = {};
+    mcc.staFreq = savedStaFreq;
     stats.vdev_up = 0;
     stats.freq_mhz = 0;
     stats.peers_active = 0;
@@ -318,7 +340,7 @@ struct WifiAwdlBridge {
     return true;
   }
 
-  void setRadioReady(bool ready, uint32_t radioChains, uint32_t radioPdevId)
+  void setRadioReady(bool ready, uint32_t radioChains, uint32_t radioPdevId, bool adaptiveOcsSupported = false)
   {
     if (!ready) {
       resetRadioPass();
@@ -328,7 +350,25 @@ struct WifiAwdlBridge {
     shuttingDown = false;
     chains = radioChains ? radioChains : 1u;
     pdevId = radioPdevId;
+    mcc.adaptiveOcsSupported = adaptiveOcsSupported;
     if (desiredEnabled) configDirty = true;
+  }
+
+  void setStaChannel(uint32_t freqMhz) { mcc.staFreq = freqMhz; }
+
+  bool isCrossChannelMcc() const
+  {
+    if (!mcc.staFreq || !activeFreq || mcc.staFreq == activeFreq) return false;
+    return (mcc.staFreq >= 4900u) == (activeFreq >= 4900u);
+  }
+
+  uint8_t desiredStaQuotaPct() const
+  {
+    if (!desiredChanSeqTotalSlots) return 0u;
+    const uint32_t total = desiredChanSeqTotalSlots;
+    const uint32_t awdl = desiredChanSeqAwdlSlots <= total ? desiredChanSeqAwdlSlots : total;
+    const uint32_t pct = (100u * (total - awdl) + total / 2u) / total;
+    return uint8_t(pct < kWmiMccMinQuota ? kWmiMccMinQuota : (pct > kWmiMccMaxQuota ? kWmiMccMaxQuota : pct));
   }
 
   // ---- Producer side (called under gAwdlTxLock) ----
@@ -351,6 +391,11 @@ struct WifiAwdlBridge {
     desiredBwMhz = (cfg.bw_mhz == 80 || cfg.bw_mhz == 40 || cfg.bw_mhz == 20)
                        ? cfg.bw_mhz
                        : uint8_t(desiredFreq >= 4900 && awdlCenter80OfChannel(desiredChannel) ? 80 : 20);
+    desiredChanSeqTotalSlots = cfg.chanseq_total_slots <= 32u ? cfg.chanseq_total_slots : 0u;
+    desiredChanSeqAwdlSlots =
+        cfg.chanseq_awdl_slots <= desiredChanSeqTotalSlots ? cfg.chanseq_awdl_slots : desiredChanSeqTotalSlots;
+    desiredChanSeqSlotAws = desiredChanSeqTotalSlots ? cfg.chanseq_slot_aws : 0u;
+    desiredChanSeqOpMask = desiredChanSeqTotalSlots ? cfg.chanseq_op_mask : 0u;
     uint8_t macOr = 0;
     for (unsigned i = 0; i < 6; ++i) macOr |= cfg.self_mac[i];
     if (macOr) macCopy(desiredSelfMac, cfg.self_mac);
@@ -438,7 +483,8 @@ struct WifiAwdlBridge {
   // The queues say nothing here: only a running vdev empties them, and step() drops them when none is coming.
   bool needsFastWake() const
   {
-    return state != AwdlState::Off || bringupDue() || rxFilterMask != 0u || mgmtInFlight > 0 || dataWmiInFlight > 0;
+    return state != AwdlState::Off || bringupDue() || rxFilterMask != 0u || mcc.adaptiveOcsDisabled ||
+           mgmtInFlight > 0 || dataWmiInFlight > 0;
   }
 
   AwdlRxFilter rxFilter() const
@@ -454,6 +500,40 @@ struct WifiAwdlBridge {
   {
     if (!hwTsfValid) return hostUs;
     return anchorHwTsf + (hostUs >= anchorHostUs ? (hostUs - anchorHostUs) : 0ull);
+  }
+
+  uint64_t currentAwUs(uint64_t hostUs) const
+  {
+    if (!peerSyncValid) return currentTsfUs(hostUs);
+    return peerSyncAwUs + (hostUs >= peerSyncHostUs ? (hostUs - peerSyncHostUs) : 0ull);
+  }
+
+  bool chanSeqDataActive(uint64_t hostUs) const
+  {
+    if (!mcc.hasDataAw || !desiredChanSeqTotalSlots || !desiredChanSeqSlotAws) return false;
+    const uint64_t cycleUs = uint64_t(desiredChanSeqTotalSlots) * uint64_t(desiredChanSeqSlotAws) * 16384ull;
+    const uint64_t holdUs = cycleUs * uint64_t(mcc.dataHoldCycles ? mcc.dataHoldCycles : 1u);
+    return hostUs >= mcc.lastDataHostUs && (hostUs - mcc.lastDataHostUs) < holdUs;
+  }
+
+  void observePeerSyncTlv(const uint8_t *tlvs, uint32_t tlvLen, uint64_t hostUs)
+  {
+    for (uint32_t off = 0u; off + 3u <= tlvLen;) {
+      const uint16_t len = uint16_t(tlvs[off + 1u]) | (uint16_t(tlvs[off + 2u]) << 8);
+      if (off + 3u + uint32_t(len) > tlvLen) break;
+      if (tlvs[off] == 0x04u && len >= 39u) {
+        const uint8_t *v = tlvs + off + 3u;
+        if ((uint16_t(v[0x05u]) | (uint16_t(v[0x06u]) << 8)) == 16u) {
+          const uint16_t rem = uint16_t(v[0x0fu]) | (uint16_t(v[0x10u]) << 8);
+          const uint16_t nextSeq = uint16_t(v[0x1du]) | (uint16_t(v[0x1eu]) << 8);
+          peerSyncAwUs = (uint64_t(uint16_t(nextSeq - 1u)) << 14) + uint64_t(16u - (rem <= 16u ? rem : 16u)) * 1024u;
+          peerSyncHostUs = hostUs;
+          peerSyncValid = true;
+        }
+        break;
+      }
+      off += 3u + uint32_t(len);
+    }
   }
 
   void observeHwTsf(uint64_t rxTsf, uint64_t hostUs)
@@ -622,6 +702,8 @@ struct WifiAwdlBridge {
           if (macEquals(av.srcMac, activeSelfMac)) return true;
           ++stats.rx_action;
           peerHeard = true;
+          if (!macIsMulticast(rx.frame + 4)) noteUnicastActivity(1u);
+          if (rx.bytes > 40u) observePeerSyncTlv(rx.frame + 40u, rx.bytes - 40u, hostUs);
           if (io && io->onRxAction) {
             sm8750_wifi_awdl_rx_action meta{};
             meta.freq_mhz = rx.freq;
@@ -650,6 +732,7 @@ struct WifiAwdlBridge {
     return awdlForEachRxData(meta, frame, length, rxFilter(), [&](const AwdlRxData &view) {
       if (macEquals(view.srcMac, activeSelfMac)) return;
       ++stats.rx_data;
+      if (!macIsMulticast(view.dstMac)) noteUnicastActivity(uint8_t(kAwdlDataMaxRetries + 1u));
       if (view.strippedRfc1042) ++stats.rx_rfc1042_stripped;
       if (view.fromAmsdu) ++rxAmsduSubframes;
       if (io.onRxData) {
@@ -717,8 +800,9 @@ struct WifiAwdlBridge {
     // 3. Drive VDEV & peer lifecycle state machine.
     switch (state) {
     case AwdlState::Off: {
-      // Retry restoring FP-only HTT RX filters per radio if teardown could not send both commands.
+      // Retry restoring FP-only HTT RX filters and firmware Adaptive OCS if teardown hit WMI backpressure.
       if (rxFilterMask != 0u) syncRxFilter(io, false);
+      if (mcc.adaptiveOcsDisabled) { (void)sendAdaptiveOcs(io, true); return; }
       if (!bringupDue() || nowMs < bringupBackoffUntilMs) return;
       uint8_t macOr = 0;
       for (unsigned i = 0; i < 6; ++i) macOr |= desiredSelfMac[i];
@@ -881,12 +965,20 @@ struct WifiAwdlBridge {
           return;
         }
       }
+      touchUnicastData(hostUs);
       // At most one WMI command per ladder turn so we never exhaust the 2-credit HTC endpoint.
-      bool wmiUsed = processPeerCommands(io);
+      bool wmiUsed = stepMccPolicy(io, hostUs);
+      if (!wmiUsed) wmiUsed = processPeerCommands(io);
       if (!wmiUsed) wmiUsed = drainActions(io, nowMs, hostUs);
       if (!wmiUsed) wmiUsed = maybeSendMifTemplate(io, nowMs, hostUs);
       if (!wmiUsed) wmiUsed = maybeSendSyncTemplate(io, nowMs, hostUs);
       drainData(io, nowMs, wmiUsed);
+      touchUnicastData(hostUs);
+      if (!wmiUsed && isCrossChannelMcc() && !chanSeqSlotActive(hostUs) && !chanSeqDataActive(hostUs) &&
+          !hasPendingTxWork()) {
+        mcc.pausingForChanSeq = true;
+        enterState(AwdlState::SwitchingDown, nowMs);
+      }
       break;
     }
 
@@ -920,6 +1012,11 @@ struct WifiAwdlBridge {
         enterState(AwdlState::TeardownPeers, nowMs);
         return;
       }
+      if (mcc.pausingForChanSeq) {
+        mcc.pausingForChanSeq = false; vdevStarted = false; mcc.clearQuotaApplied(); ++mcc.pauses;
+        enterState(AwdlState::MccPaused, nowMs);
+        break;
+      }
       startRespSeen = false;
       startRespStatus = 0;
       if (!sendVdevStart(io, activeFreq, activeChannel, activeBwMhz, false)) {
@@ -929,6 +1026,26 @@ struct WifiAwdlBridge {
       vdevStopConfirmed = false;
       ++stats.vdev_restarts;
       enterState(AwdlState::WaitingSwitchStart, nowMs);
+      break;
+    }
+
+    case AwdlState::MccPaused: {
+      if (!desiredEnabled || shuttingDown) { enterState(AwdlState::TeardownPeers, nowMs); return; }
+      if (configDirty) {
+        configDirty = false;
+        if (!macEquals(activeSelfMac, desiredSelfMac) || !macEquals(activeBssid, desiredBssid)) {
+          enterState(AwdlState::TeardownPeers, nowMs);
+          return;
+        }
+        activeFreq = desiredFreq; activeChannel = desiredChannel; activeBwMhz = desiredBwMhz;
+      }
+      if (processPeerCommands(io)) return;
+      if (!isCrossChannelMcc() || chanSeqSlotActive(hostUs) || actionCount > 0 || dataCount > 0) {
+        startRespSeen = false; startRespStatus = 0;
+        if (!sendVdevStart(io, activeFreq, activeChannel, activeBwMhz, false)) return;
+        vdevStarted = true; vdevStopConfirmed = false; ++stats.vdev_restarts;
+        enterState(AwdlState::WaitingSwitchStart, nowMs);
+      }
       break;
     }
 
@@ -959,6 +1076,10 @@ struct WifiAwdlBridge {
     }
 
     case AwdlState::TeardownPeers: {
+      if (mcc.latencyAwdlFreq && (sendChanLatency(io, mcc.latencyAwdlFreq, 0u) || !stepTimedOut(nowMs))) return;
+      if (mcc.adaptiveOcsDisabled && !sendAdaptiveOcs(io, true) && !stepTimedOut(nowMs)) return;
+      mcc.pausingForChanSeq = false;
+      mcc.clearApplied();
       enterState(AwdlState::TeardownVdevStop, nowMs);
       break;
     }
@@ -1148,6 +1269,11 @@ struct WifiAwdlBridge {
     activeChannel = 0;
     vdevUp = false;
     peerHeard = false;
+    peerSyncValid = false;
+    mcc.pausingForChanSeq = false;
+    mcc.hasDataAw = false;
+    mcc.dataHoldCycles = mcc.pendingDataCycles = 0;
+    mcc.clearApplied();
     stats.vdev_up = 0;
     stats.freq_mhz = 0;
     stats.peers_active = 0;
@@ -1482,8 +1608,9 @@ struct WifiAwdlBridge {
     if (len >= 40u + 0x2au && frame[40] == 0x04u) {
       const uint16_t tlvLen = uint16_t(frame[41]) | (uint16_t(frame[42]) << 8);
       if (tlvLen >= 39u && 40u + 3u + uint32_t(tlvLen) <= len) {
-        const uint32_t awNum = tsf32 >> 14;  // 16 TU = 16384 us per AW
-        const uint16_t remTu = uint16_t((16384u - (tsf32 & 0x3fffu)) >> 10);
+        const uint32_t awUs32 = uint32_t(currentAwUs(hostUs) & 0xffffffffu);
+        const uint32_t awNum = awUs32 >> 14;  // 16 TU = 16384 us per AW
+        const uint16_t remTu = uint16_t((16384u - (awUs32 & 0x3fffu)) >> 10);
         const uint16_t nextAwSeq = uint16_t((awNum + 1u) & 0xffffu);
         frame[40 + 0x04] = uint8_t(remTu & 0xffu);
         frame[40 + 0x05] = uint8_t((remTu >> 8) & 0xffu);
@@ -1491,8 +1618,94 @@ struct WifiAwdlBridge {
         frame[40 + 0x13] = uint8_t((remTu >> 8) & 0xffu);
         frame[40 + 0x20] = uint8_t(nextAwSeq & 0xffu);
         frame[40 + 0x21] = uint8_t((nextAwSeq >> 8) & 0xffu);
+        if (chanSeqDataActive(hostUs) && activeChannel != 0u && frame[40 + 0x25] == 0u) {
+          const uint32_t count = uint32_t(frame[40 + 0x24]) + 1u;
+          if (count <= 32u && 40u + 0x2au + count <= len) {
+            for (uint32_t i = 0u; i < count; ++i) frame[40 + 0x2au + i] = activeChannel;
+          }
+        }
       }
     }
+  }
+
+  void noteUnicastActivity(uint8_t cycles)
+  {
+    ++mcc.unicastDataPkts;
+    if (cycles > mcc.pendingDataCycles) mcc.pendingDataCycles = cycles;
+  }
+
+  void touchUnicastData(uint64_t hostUs)
+  {
+    if (mcc.unicastDataPkts == mcc.lastDataPkts) return;
+    mcc.lastDataPkts = mcc.unicastDataPkts;
+    const uint8_t req = mcc.pendingDataCycles ? mcc.pendingDataCycles : 1u;
+    if (!chanSeqDataActive(hostUs) || req >= mcc.dataHoldCycles) mcc.dataHoldCycles = req;
+    mcc.pendingDataCycles = 0;
+    mcc.lastDataHostUs = hostUs;
+    mcc.hasDataAw = true;
+  }
+
+  bool sendAdaptiveOcs(const AwdlBridgeIo &io, bool enable)
+  {
+    WmiWriter w;
+    const uint32_t n = assocBuildResmgrAdaptiveOcs(w, wmiScratch, sizeof wmiScratch, enable, pdevId);
+    if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
+    mcc.adaptiveOcsDisabled = !enable; ++mcc.cmdsSent; return true;
+  }
+
+  bool sendChanLatency(const AwdlBridgeIo &io, uint32_t freqMhz, uint32_t ms)
+  {
+    WmiWriter w;
+    const uint32_t n = assocBuildResmgrChanLatency(w, wmiScratch, sizeof wmiScratch, freqMhz, ms);
+    if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
+    mcc.latencyAwdlFreq = ms ? freqMhz : 0u; ++mcc.cmdsSent; return true;
+  }
+
+  bool chanSeqSlotActive(uint64_t hostUs) const
+  {
+    if (!desiredChanSeqTotalSlots || !desiredChanSeqSlotAws || !desiredChanSeqOpMask) return true;
+    const uint32_t awNum = uint32_t((currentAwUs(hostUs) >> 14) & 0xffffffffu);
+    return ((desiredChanSeqOpMask >> ((awNum / desiredChanSeqSlotAws) % desiredChanSeqTotalSlots)) & 1u) != 0u;
+  }
+
+  bool hasPendingTxWork() const
+  {
+    if (actionCount || dataCount || mgmtInFlight || dataWmiInFlight) return true;
+    for (uint32_t i = kAwdlActionSlotCount; i < kAwdlMgmtBufCount; ++i)
+      if (mgmtSlots[i].busy && mgmtSlots[i].retryWait) return true;
+    return false;
+  }
+
+  bool chanSeqSchedulePaused() const
+  {
+    return desiredChanSeqTotalSlots != 0u && desiredChanSeqSlotAws != 0u && desiredChanSeqOpMask != 0u &&
+           desiredChanSeqAwdlSlots < desiredChanSeqTotalSlots;
+  }
+
+  bool stepMccPolicy(const AwdlBridgeIo &io, uint64_t hostUs)
+  {
+    if (!isCrossChannelMcc()) {
+      if (mcc.latencyAwdlFreq) return sendChanLatency(io, mcc.latencyAwdlFreq, 0u);
+      mcc.clearApplied();
+      return mcc.adaptiveOcsDisabled ? sendAdaptiveOcs(io, true) : false;
+    }
+    const bool activeSlot = chanSeqDataActive(hostUs) || chanSeqSchedulePaused();
+    const uint8_t wantQuota = activeSlot ? uint8_t(kWmiMccMinQuota) : desiredStaQuotaPct();
+    if (!wantQuota) return false;
+    if (mcc.adaptiveOcsSupported && !mcc.adaptiveOcsDisabled) return sendAdaptiveOcs(io, false);
+    if (mcc.appliedStaQuota != wantQuota || mcc.quotaStaFreq != mcc.staFreq || mcc.quotaAwdlFreq != activeFreq) {
+      WmiWriter w;
+      const uint32_t n = assocBuildResmgrChanTimeQuota(w, wmiScratch, sizeof wmiScratch, mcc.staFreq, wantQuota, activeFreq);
+      if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
+      mcc.appliedStaQuota = wantQuota; mcc.quotaStaFreq = mcc.staFreq; mcc.quotaAwdlFreq = activeFreq;
+      ++mcc.cmdsSent; return true;
+    }
+    const uint32_t wantLatFreq = activeSlot ? activeFreq : 0u;
+    if (mcc.latencyAwdlFreq != wantLatFreq) {
+      return mcc.latencyAwdlFreq ? sendChanLatency(io, mcc.latencyAwdlFreq, 0u)
+                                 : sendChanLatency(io, wantLatFreq, kWmiMccMinLatencyMs);
+    }
+    return false;
   }
 
   bool drainActions(const AwdlBridgeIo &io, uint64_t nowMs, uint64_t hostUs)
@@ -1502,6 +1715,7 @@ struct WifiAwdlBridge {
     const uint16_t nextSeq = uint16_t(mgmtSeq + 1u);
     stampAwdlActionTiming(it.frame, it.length, nextSeq, hostUs);
     if (!submitMgmtFrame(io, it.frame, it.length, it.freqMhz, nowMs)) return false;
+    if (!macIsMulticast(it.frame + 4)) noteUnicastActivity(1u);
     mgmtSeq = nextSeq;
     actionHead = (actionHead + 1) % kAwdlActionQueueCap;
     --actionCount;
@@ -1566,6 +1780,7 @@ struct WifiAwdlBridge {
       if (!submitDataMgmtFrame(io, txScratch, flen, nowMs)) break;
       dataSeq = nextSeq;
       ++stats.tx_data_ok;
+      if (!macIsMulticast(it.dstMac)) noteUnicastActivity(uint8_t(kAwdlDataMaxRetries + 1u));
       dataHead = (dataHead + 1) % kAwdlDataQueueCap;
       --dataCount;
       break;

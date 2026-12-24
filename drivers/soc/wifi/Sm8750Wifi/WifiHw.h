@@ -635,7 +635,9 @@ enum WmiTag : uint32_t {
   kWmiTagPdevBandToMac = 0x24b, kWmiTagHeRateSet = 0x285,
   kWmiTagServiceReadyExt2Event = 0x334, kWmiTagMacPhyCapabilitiesExt = 0x36f,
 };
-// WMI_TLV_SERVICE_11AX in wmi_service_ready_event bitmap (4 bits/word, ath12k/wmi.h:2142, wmi.c:679).
+// WMI_TLV_SERVICE_ADAPTIVE_OCS (39) and WMI_TLV_SERVICE_11AX (98) in wmi_service_ready_event bitmap
+// (4 bits/word, ath12k/wmi.h:2094,2153, wmi.c:679).
+constexpr uint32_t kWmiSvcAdaptiveOcs = 39;
 constexpr uint32_t kWmiSvc11ax = 98;
 // WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT (ath12k/wmi.h): the firmware's SNR words are already dBm. Services from 128 on come
 // in WMI_SERVICE_AVAILABLE, 32 bits per word after the segment offset (ath12k_wmi_tlv_services_parser).
@@ -1002,6 +1004,14 @@ constexpr uint32_t kWmiStaPsParamRxWakePolicy = 0, kWmiStaPsParamTxWakeThreshold
 // level 8's power save (boot 10q): the time without traffic after which the station dozes (milliseconds)
 constexpr uint32_t kWmiStaPsParamInactivityTime = 3;
 constexpr uint32_t kWmiStaPsRxWakePolicyWake = 0, kWmiStaPsTxWakeThresholdAlways = 1, kWmiStaPsPspollCountNoMax = 0;
+// WMI Resource Manager (WMI_GRP_RESMGR = 0x21) commands/tags/bounds (ath12k/wmi.h:276,622-624,1437-1439;
+// qca-wifi-host-cmn wmi_unified_concurrency_tlv.c:39-75,161-304, wmi_unified_priv.h:70-71, wmi_unified_param.h):
+constexpr uint32_t kWmiCmdResmgrAdaptiveOcs = 0x21001, kWmiCmdResmgrSetChanTimeQuota = 0x21002,
+                   kWmiCmdResmgrSetChanLatency = 0x21003;
+constexpr uint32_t kWmiTagResmgrAdaptiveOcsCmd = 0x0cf, kWmiTagResmgrSetChanTimeQuotaCmd = 0x0d0,
+                   kWmiTagResmgrSetChanLatencyCmd = 0x0d1;
+// WMI_MCC_MIN/MAX_CHANNEL_QUOTA ([20, 80]%) and WMI_MCC_MIN_NON_ZERO_CHANNEL_LATENCY (30 ms, wmi_unified_param.h).
+constexpr uint32_t kWmiMccMinQuota = 20, kWmiMccMaxQuota = 80, kWmiMccMinLatencyMs = 30;
 // The radio's transmit power limits (WMI_PDEV_SET_PARAM 3 and 4, 2.4 and 5 GHz), which this chip's host sends right after a
 // virtual device: the value in half-dB (7:0) and a reason (15:8). For WCN7860 that host sends its platform limit, 30 (15 dBm),
 // with the SAR reason 1 (the value the vendor host sends at every start).
