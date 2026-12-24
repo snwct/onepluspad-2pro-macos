@@ -1317,75 +1317,124 @@ def graphics_image(tag, *, required=False):
     return image
 
 
-def graphics_compile(output, inputs, script, image):
-    """Run SCRIPT in IMAGE. TOOLCHAIN names what its ninja trees were built with: ninja sees only times and commands, and the files of
-    another image or SDK are older than the objects."""
+def nativemetal_pin():
+    return tomllib.loads((REPO / 'pins/nativemetal.lock.toml').read_text())
+
+
+def nativemetal_repo_override():
+    raw = os.environ.get('ERHAI_NATIVEMETAL_REPO', '').strip()
+    if not raw:
+        return None
+    path = Path(raw).resolve()
+    if not (path / 'Cargo.toml').is_file() or not (path / 'tools/build_arm64e_bundle.py').is_file():
+        sys.exit(f'ERHAI_NATIVEMETAL_REPO does not look like a NativeMetal_SM8750 checkout: {path}')
+    return path
+
+
+def _hash_external_repo(state, root):
+    if (root / '.git').exists():
+        listing = subprocess.run(['git', '-C', root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+                                 check=True, stdout=subprocess.PIPE).stdout
+        items = sorted({os.fsdecode(name) for name in listing.split(b'\0') if name}, key=lambda name: name.split('/'))
+        for rel in items:
+            p = root / rel
+            if p.is_file():
+                state.update(rel.encode() + b'\0' + p.read_bytes() + b'\0')
+        return
+    for p in sorted(root.rglob('*')):
+        if not p.is_file() or '.git' in p.parts or 'target' in p.parts:
+            continue
+        rel = p.relative_to(root).as_posix()
+        state.update(rel.encode() + b'\0' + p.read_bytes() + b'\0')
+
+
+def _checkout_exact(name, pin, inputs, destination):
+    """Ensure destination is checked out at pin['commit'], replacing stale checkouts when a pin advances."""
+    if (destination / '.git').exists():
+        head = subprocess.check_output(['git', '-C', destination, 'rev-parse', 'HEAD'], text=True).strip()
+        if head == pin['commit']:
+            return
+        shutil.rmtree(destination)
+    checkout(name, pin, inputs, destination)
+
+
+def ensure_nativemetal_rust(inputs, image):
+    """Ensure the pinned Rust nightly toolchain + rust-src exist under inputs/nativemetal-rust."""
+    toolchain = nativemetal_pin()['rust']['toolchain']
+    raw = os.environ.get('ERHAI_NATIVEMETAL_RUST_CACHE', '').strip()
+    rust_root = Path(raw).resolve() if raw else (Path(inputs).resolve() / 'nativemetal-rust')
+    cargo_bin = rust_root / 'cargo/bin/cargo'
+    rust_src = rust_root / 'rustup/toolchains' / toolchain / 'lib/rustlib/src/rust/library/Cargo.toml'
+    if cargo_bin.is_file() and rust_src.is_file():
+        return rust_root
+    (rust_root / 'cargo').mkdir(parents=True, exist_ok=True)
+    (rust_root / 'rustup').mkdir(parents=True, exist_ok=True)
+    install_cmd = (
+        f'set -eu; '
+        f'if [ -x /rust-cache/cargo/bin/rustup ]; then '
+        f'  /rust-cache/cargo/bin/rustup toolchain install {shlex.quote(toolchain)} --profile minimal --component rust-src; '
+        f'else '
+        f'  /usr/local/bin/rustup-init -y --no-modify-path --profile minimal '
+        f'    --default-toolchain {shlex.quote(toolchain)} --component rust-src; '
+        f'fi'
+    )
+    run('docker', 'run', '--rm', '--platform', 'linux/amd64',
+        '--memory', '4g', '--cpus', build_jobs(), '--user', f'{os.getuid()}:{os.getgid()}',
+        '-v', f'{rust_root}:/rust-cache', '-w', '/rust-cache',
+        '-e', 'HOME=/rust-cache', '-e', 'CARGO_HOME=/rust-cache/cargo', '-e', 'RUSTUP_HOME=/rust-cache/rustup',
+        image, 'bash', '-c', install_cmd)
+    if not cargo_bin.is_file() or not rust_src.is_file():
+        sys.exit(f'Rust toolchain {toolchain} with rust-src was not installed under {rust_root}')
+    return rust_root
+
+
+def nativemetal_sources(output, inputs):
+    """Stage the pinned Mesa 6faf5977 and NativeMetal_SM8750 repositories for offline container compilation."""
+    pin = nativemetal_pin()
+    directory = output / 'nativemetal'
+    directory.mkdir(parents=True, exist_ok=True)
+    _checkout_exact('mesa', pin['mesa'], inputs, directory / 'mesa')
+    override = nativemetal_repo_override()
+    if override is None:
+        _checkout_exact('nativemetal', pin['source'], inputs, directory / 'repo')
+    return override
+
+
+def graphics_compile(output, inputs, script, image, *, extra_docker_args=()):
+    """Run SCRIPT in IMAGE. TOOLCHAIN names what its incremental build trees were built with: meson/ninja/cargo see only
+    times and commands, and the files of another image or SDK are older than existing objects."""
     sdk = ensure_mac_sdk(output, inputs)
     (output / 'graphics-tmp').mkdir(exist_ok=True)
     jobs = build_jobs()
     run('docker', 'run', '--rm', '--network', 'none', '--platform', 'linux/amd64',
         '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
         '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', '-v', f'{sdk}:/macos-sdk:ro',
-        *compile_cache_args(inputs), '-w', '/build', '-e', 'HOME=/build', '-e', 'TMPDIR=/build/graphics-tmp',
+        *extra_docker_args, *compile_cache_args(inputs), '-w', '/build', '-e', 'HOME=/build', '-e', 'TMPDIR=/build/graphics-tmp',
         '-e', 'MACOS_SDK=/macos-sdk', '-e', f'TOOLCHAIN={image} {PIN["mac_sdk"]["settings_sha256"]}',
         '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'PYTHONHASHSEED=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
         image, 'python3', str(Path('/project/tools/build-support') / script))
 
 
 def graphics_versions(*, image=''):
-    """What each stage of the Metal driver is built from. One whose stamp differs is rebuilt; a file that exists is not thereby current."""
-    def key(*paths, after=()):
-        state = hashlib.sha256(json.dumps([PIN['mac_sdk'], PIN['container']['image'], image, *after], sort_keys=True).encode())
-        return product_cache_tools()['hash_paths'](state, REPO, paths).hexdigest()
-
-    metal, support = REPO / 'userland/metal', REPO / 'tools/build-support'
-    mesa = [REPO / 'pins/mesa.lock.toml', support / 'metal_backend.py', metal / 'mesa', metal / 'shader_abi.h']
-    backend = key(*mesa, metal / 'backend', REPO / 'drivers/soc/gpu/Sm8750Gpu/gpu_abi.h')
-    compiler = key(*mesa, REPO / 'pins/metal-compiler.lock.toml', support / 'metal_compiler.py', metal / 'compiler')
-    graphics = key(support / 'graphics.py', support / 'metal_driver.py', metal / 'driver', metal / 'shader_abi.h',
-                   REPO / 'drivers/common/include/SurfacePixels.h',
-                   REPO / 'userland/firmware-loader', REPO / 'userland/metal-probe', after=[backend, compiler])
-    return {'metal-backend': backend, 'metal-compiler': compiler, 'graphics': graphics}
-
-
-def metal_backend(output, inputs, image):
-    """The static libraries of the Metal driver that come from Mesa, and the source tree their headers are in. They stay in OUTPUT:
-    ninja and the compile cache redo what a change touches."""
-    directory = output / 'metal-backend'
-    stamp = directory / 'inputs.sha256'
-    version = graphics_versions(image=image)['metal-backend']
-    if stamp.is_file() and stamp.read_text() == version:
-        return
-    stamp.unlink(missing_ok=True)
-    directory.mkdir(parents=True, exist_ok=True)
-    backend = runpy.run_path(str(REPO / 'tools/build-support/metal_backend.py'))
-    checkout('mesa', backend['PIN'], inputs, directory / 'store', objects_only=True)
-    backend['prepare'](directory / 'store', directory / 'mesa')
-    graphics_compile(output, inputs, 'metal_backend.py', image)
-    stamp.write_text(version)
-
-
-def metal_compiler(output, inputs, image):
-    """The Metal driver's shader compiler, from the libraries of metal_backend and LLVM."""
-    directory = output / 'metal-compiler'
-    product = directory / 'libMetalCompiler.dylib'
-
-    def build(image):
-        llvm = tomllib.loads((REPO / 'pins/metal-compiler.lock.toml').read_text())['llvm']
-        directory.mkdir(parents=True, exist_ok=True)
-        for name, sha256 in llvm['sha256'].items():
-            url, tree = llvm['url'].format(name=name), directory / 'llvm' / name
-            archive = directory / url.rsplit('/', 1)[1]
-            stage_file({'filename': archive.name, 'url': url, 'sha256': sha256}, inputs, archive)
-            stamp = directory / 'llvm' / (name + '.sha256')
-            if not stamp.is_file() or stamp.read_text() != sha256:
-                shutil.rmtree(tree, ignore_errors=True)
-                tree.mkdir(parents=True)
-                run('tar', '-xJf', archive, '-C', tree, '--strip-components=1')
-                stamp.write_text(sha256)
-        graphics_compile(output, inputs, 'metal_compiler.py', image)
-
-    graphics_product(output, inputs, 'metal-compiler', [(product.name, product)], image, build)
+    """What the NativeAdrenoMetal graphics bundle, firmware loader, and probe are built from."""
+    support = REPO / 'tools/build-support'
+    override = nativemetal_repo_override()
+    meta = [PIN['mac_sdk'], PIN['container']['image'], image]
+    if override is not None:
+        meta.append('nativemetal-override')
+    state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+    paths = [
+        REPO / 'pins/nativemetal.lock.toml',
+        support / 'graphics.py',
+        support / 'nativemetal.py',
+        REPO / 'drivers/soc/gpu/Sm8750Gpu/gpu_abi.h',
+        REPO / 'userland/firmware-loader',
+        REPO / 'userland/metal-probe',
+    ]
+    product_cache_tools()['hash_paths'](state, REPO, paths)
+    if override is not None:
+        _hash_external_repo(state, override)
+    return {'graphics': state.hexdigest()}
 
 
 def graphics_product(output, inputs, name, items, image, build):
@@ -1449,13 +1498,16 @@ def graphics(output, inputs):
     directory = output / 'graphics'
 
     def build(image):
-        metal_backend(output, inputs, image)
-        metal_compiler(output, inputs, image)
+        override = nativemetal_sources(output, inputs)
+        rust_root = ensure_nativemetal_rust(inputs, image)
         shutil.rmtree(directory, ignore_errors=True)
         directory.mkdir()
-        graphics_compile(output, inputs, 'graphics.py', image)
+        extra = ['-v', f'{rust_root}:/rust-cache:ro']
+        if override is not None:
+            extra += ['-v', f'{override}:/nativemetal-repo:ro', '-e', 'NATIVEMETAL_REPO=/nativemetal-repo']
+        graphics_compile(output, inputs, 'graphics.py', image, extra_docker_args=extra)
 
-    items = [(name, directory / name) for name in ('TurnipMetal.bundle', 'adreno-firmware', 'erhai-metal-probe')]
+    items = [(name, directory / name) for name in ('NativeAdrenoMetal.bundle', 'adreno-firmware', 'erhai-metal-probe')]
     graphics_product(output, inputs, 'graphics', items, None, build)
 
 

@@ -378,7 +378,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         initial = build['graphics_versions'](image=image)
         with patch.dict(build['PIN']['container'], image='erhai-macos-build:' + 'a' * 16):
             upgraded = build['graphics_versions'](image=image)
-        for name in ('metal-compiler', 'graphics'):
+        for name in ('graphics',):
             self.assertNotEqual(initial[name], upgraded[name])
             stamp = out / f'{name}.inputs.sha256'
             inputs = self.root / f'inputs-{name}'
@@ -485,54 +485,64 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         for k in ('graphics', 'torch', 'dp', 'camera', 'thermal', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.hidpi] edit')
 
-    def test_each_part_of_the_metal_driver_rebuilds_only_what_holds_it(self):
+    def test_nativemetal_graphics_inputs_invalidate_graphics(self):
         repo = cloned_repo(self.root, ['drivers', 'pins', 'tools', 'userland'])
         versions = runpy.run_path(str(repo / 'tools/build'))['graphics_versions']
-        backend, compiler, everything = {'metal-backend', 'graphics'}, {'metal-compiler', 'graphics'}, {'metal-backend', 'metal-compiler', 'graphics'}
-        for name, rebuilt in (('userland/metal/driver/Device.mm', {'graphics'}),
-                              ('userland/metal-probe/main.m', {'graphics'}),
-                              ('userland/metal/compiler/air.cpp', compiler),
-                              ('pins/metal-compiler.lock.toml', compiler),
-                              ('userland/metal/backend/queue.cc', backend),
-                              ('drivers/soc/gpu/Sm8750Gpu/gpu_abi.h', backend),
-                              ('userland/metal/mesa/series', everything),
-                              ('pins/mesa.lock.toml', everything),
-                              ('userland/metal/shader_abi.h', everything)):
-            with self.subTest(name):
-                before = versions()
-                file = repo / name
-                file.write_bytes(file.read_bytes() + b'\n')
-                after = versions()
-                self.assertEqual({stage for stage in after if after[stage] != before[stage]}, rebuilt)
+        with patch.dict(os.environ, {'ERHAI_NATIVEMETAL_REPO': ''}):
+            for name, should_rebuild in (('pins/nativemetal.lock.toml', True),
+                                         ('tools/build-support/nativemetal.py', True),
+                                         ('tools/build-support/graphics.py', True),
+                                         ('drivers/soc/gpu/Sm8750Gpu/gpu_abi.h', True),
+                                         ('userland/firmware-loader/main.c', True),
+                                         ('userland/metal-probe/main.m', True),
+                                         ('userland/metal/driver/Device.mm', False)):
+                with self.subTest(name):
+                    before = versions()['graphics']
+                    file = repo / name
+                    file.write_bytes(file.read_bytes() + b'\n')
+                    after = versions()['graphics']
+                    if should_rebuild:
+                        self.assertNotEqual(after, before)
+                    else:
+                        self.assertEqual(after, before)
 
-    def test_ninja_trees_of_the_metal_driver_start_over_with_another_toolchain_or_llvm(self):
-        def ninja_tree(script, tree, make):
-            """Whether MAKE, a build in TREE, kept what an earlier one left there."""
-            def run(*command, **_):
-                tree.mkdir(parents=True, exist_ok=True)
-                (tree / 'compile_commands.json').write_text('[]')
+    def test_nativemetal_toolchain_change_resets_work_dir(self):
+        mod = runpy.run_path(str(REPO / 'tools/build-support/nativemetal.py'))
+        work = self.root / 'nm-work'
 
-            def kept(toolchain):
-                with patch.dict(script['main'].__globals__, run=run, ROOT=self.root), patch.dict(os.environ, TOOLCHAIN=toolchain):
-                    make(script)
-                left = (tree / 'object.o').is_file()
-                (tree / 'object.o').write_bytes(b'')
-                return left
-            return kept
+        def kept(toolchain):
+            mod['prepare_work_dir'](work, toolchain)
+            left = (work / 'object.o').is_file()
+            (work / 'object.o').write_bytes(b'')
+            return left
 
-        support = REPO / 'tools/build-support'
-        archive = self.root / 'llvm/llvm.sha256'
-        archive.parent.mkdir()
-        archive.write_text('1' * 64)
-        compiler = ninja_tree(runpy.run_path(str(support / 'metal_compiler.py')), self.root / 'llvm-build',
-                              lambda script: script['build_llvm']('/macos-sdk', [], '1'))
-        backend = ninja_tree(runpy.run_path(str(support / 'metal_backend.py')), self.root / 'driver',
-                             lambda script: script['Build'](self.root / 'mesa', self.root / 'driver', []))
-        for kept in (compiler, backend):
-            self.assertEqual([kept('image-a sdk'), kept('image-a sdk'), kept('image-b sdk'), kept('image-b sdk')],
-                             [False, True, False, True])
-        archive.write_text('2' * 64)
-        self.assertEqual([compiler('image-b sdk'), compiler('image-b sdk')], [False, True])
+        self.assertEqual([kept('image-a sdk\nnightly-1'), kept('image-a sdk\nnightly-1'),
+                          kept('image-b sdk\nnightly-1'), kept('image-b sdk\nnightly-1'),
+                          kept('image-b sdk\nnightly-2'), kept('image-b sdk\nnightly-2')],
+                         [False, True, False, True, False, True])
+
+        rust_cache = self.root / 'rust-cache'
+        (rust_cache / 'cargo/bin').mkdir(parents=True)
+        cargo_home = self.root / 'cargo-home'
+        mod['prepare_cargo_home'](cargo_home, rust_cache)
+        self.assertTrue((cargo_home / 'bin').is_symlink())
+        self.assertEqual(os.readlink(cargo_home / 'bin'), str(rust_cache / 'cargo/bin'))
+
+    def test_nativemetal_repo_override_invalidates_graphics_key(self):
+        repo = cloned_repo(self.root, ['drivers', 'pins', 'tools', 'userland'])
+        versions = runpy.run_path(str(repo / 'tools/build'))['graphics_versions']
+        override = self.root / 'nm-override'
+        (override / 'tools').mkdir(parents=True)
+        (override / 'Cargo.toml').write_text('[workspace]\n')
+        (override / 'tools/build_arm64e_bundle.py').write_text('# stub\n')
+        with patch.dict(os.environ, {'ERHAI_NATIVEMETAL_REPO': ''}):
+            base = versions()['graphics']
+        with patch.dict(os.environ, {'ERHAI_NATIVEMETAL_REPO': str(override)}):
+            over0 = versions()['graphics']
+            self.assertNotEqual(over0, base)
+            (override / 'tools/build_arm64e_bundle.py').write_text('# changed\n')
+            over1 = versions()['graphics']
+            self.assertNotEqual(over1, over0)
 
     def test_disk_cache_key_hashes_whole_build_volumes_without_changing_root_identity(self):
         repo = cloned_repo(self.root, ['image', 'tools', 'pins', 'boards'])
@@ -1090,13 +1100,13 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         # LaunchAgent plist is staged into the Project volume and invalidates project_cache_key.
         fake_out = self.root / 'desk-out'
-        for sub in ('wifi/install', 'rotate/install', 'utilities/install', 'graphics/TurnipMetal.bundle'):
+        for sub in ('wifi/install', 'rotate/install', 'utilities/install', 'graphics/NativeAdrenoMetal.bundle'):
             (fake_out / sub).mkdir(parents=True)
         for mod_name, sub in (('wifi.py', 'wifi/install'), ('rotate.py', 'rotate/install')):
             for entry_path, _ in runpy.run_path(str(repo / 'tools/build-support' / mod_name))['install_entries'](fake_out / sub):
                 entry_path.parent.mkdir(parents=True, exist_ok=True)
                 entry_path.write_bytes(b'stub')
-        (fake_out / 'graphics/TurnipMetal.bundle/Info.plist').write_bytes(b'plist')
+        (fake_out / 'graphics/NativeAdrenoMetal.bundle/Info.plist').write_bytes(b'plist')
         for helper in ('adreno-firmware', 'erhai-metal-probe'):
             (fake_out / 'graphics' / helper).write_bytes(b'bin')
         tools_lock = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())

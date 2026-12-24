@@ -55,10 +55,10 @@ def _populate_synthetic_output(output, build):
 
     # Graphics artifacts
     for rel, content, mode in (
-        ('graphics/TurnipMetal.bundle/Contents/Info.plist', b'<plist/>', 0o644),
-        ('graphics/TurnipMetal.bundle/Contents/MacOS/TurnipMetal', b'METAL', 0o755),
-        ('graphics/TurnipMetal.bundle/Contents/Resources/libAdrenoCompiler.dylib', b'COMPILER', 0o755),
-        ('graphics/TurnipMetal.bundle/Contents/Resources/compiler.identity', b'IDENTITY', 0o644),
+        ('graphics/NativeAdrenoMetal.bundle/Contents/Info.plist', b'<plist/>', 0o644),
+        ('graphics/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal', b'METAL', 0o755),
+        ('graphics/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json', b'{"metal_backend":"native-v2"}\n', 0o644),
+        ('graphics/NativeAdrenoMetal.bundle/Contents/_CodeSignature/CodeResources', b'<plist/>', 0o644),
         ('graphics/adreno-firmware', b'FWLOADER', 0o755),
         ('graphics/erhai-metal-probe', b'PROBE', 0o755),
     ):

@@ -35,8 +35,7 @@ def frameworks(*names):
 
 
 def main():
-    run(sys.executable, SUPPORT / 'metal_driver.py', '--vulkan', BASE / 'metal-backend/mesa/include', '--output', GFX,
-        '--backend', BASE / 'metal-backend/driver/libadreno.a', '--compiler', BASE / 'metal-compiler/libMetalCompiler.dylib')
+    run(sys.executable, SUPPORT / 'nativemetal.py', '--output', GFX / 'NativeAdrenoMetal.bundle')
     program('adreno-firmware', 'org.unixnu.adreno-firmware', [USERLAND / 'firmware-loader/main.c'],
             frameworks('CoreFoundation', 'IOKit'))
     program('erhai-metal-probe', 'org.erhai.metal-probe', [USERLAND / 'metal-probe/main.m', USERLAND / 'metal-probe/registry.m'],

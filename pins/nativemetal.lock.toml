@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# NativeMetal_SM8750 driver, pure-compiler Mesa 6faf5977, and Rust nightly toolchain
+# used by tools/build-support/nativemetal.py to build NativeAdrenoMetal.bundle.
+
+[source]
+url = "https://github.com/snwct/NativeMetal_SM8750.git"
+branch = "sm8750"
+commit = "0f340737a0935972f252cb058839ffd3fef89c18"
+
+[mesa]
+url = "https://gitlab.freedesktop.org/mesa/mesa.git"
+commit = "6faf5977d56fb4d7b859a6047590e30b2573f811"
+
+[rust]
+toolchain = "nightly-2026-09-05-x86_64-unknown-linux-gnu"

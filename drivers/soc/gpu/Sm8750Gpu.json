@@ -28,8 +28,8 @@
       "IOClass": "AGXAccelerator",
       "IOProviderClass": "NativeAdrenoGpuPublished",
       "IOMatchCategory": "IOAccelerator",
-      "MetalPluginName": "TurnipMetal",
-      "MetalPluginClassName": "TurnipMetalDevice"
+      "MetalPluginName": "NativeAdrenoMetal",
+      "MetalPluginClassName": "NativeAdrenoMetalDevice"
     }
   },
   "vtable": {

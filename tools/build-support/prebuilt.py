@@ -382,7 +382,7 @@ def pack(output, inputs, dist, build, *, build_missing=True):
     wifi_mod = runpy.run_path(str(REPO / 'tools/build-support/wifi.py'))
     rotate_mod = runpy.run_path(str(REPO / 'tools/build-support/rotate.py'))
     userland_items = []
-    userland_items += _collect_dir_items(output / 'graphics/TurnipMetal.bundle', 'graphics/TurnipMetal.bundle')
+    userland_items += _collect_dir_items(output / 'graphics/NativeAdrenoMetal.bundle', 'graphics/NativeAdrenoMetal.bundle')
     userland_items += [
         ('graphics/adreno-firmware', output / 'graphics/adreno-firmware', 0o755),
         ('graphics/erhai-metal-probe', output / 'graphics/erhai-metal-probe', 0o755),
@@ -620,9 +620,10 @@ def verify_clean_prebuilt(dist):
                     wifi_labels = ['org.erhai.wcn7860-firmware',
                                    *('org.erhai.' + name for name in (*wifi_mod['BIN'][1:], 'sm8750-airportd-kick'))]
                     required = {
-                        'graphics/TurnipMetal.bundle/Contents/MacOS/TurnipMetal',
-                        'graphics/TurnipMetal.bundle/Contents/Resources/libAdrenoCompiler.dylib',
-                        'graphics/TurnipMetal.bundle/Contents/Resources/compiler.identity',
+                        'graphics/NativeAdrenoMetal.bundle/Contents/Info.plist',
+                        'graphics/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal',
+                        'graphics/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json',
+                        'graphics/NativeAdrenoMetal.bundle/Contents/_CodeSignature/CodeResources',
                         'graphics/adreno-firmware',
                         'graphics/erhai-metal-probe',
                         *(f'utilities/install/{rel}' for rel in utilities_mod['REQUIRED_RELEASE']),

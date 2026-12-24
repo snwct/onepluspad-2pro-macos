@@ -102,7 +102,7 @@ static void checkDiscovery(io_service_t target, const char *domain)
     IONotificationPortDestroy(port);
     // The same read-only path resolver used by this Metal build. A refusal is reported verbatim.
     NSString *name = property(target, CFSTR("MetalPluginName"));
-    if (![name isEqualToString:@"TurnipMetal"]) return;
+    if (![name isEqualToString:@"NativeAdrenoMetal"]) return;
     typedef int (*FindBundle)(const char *, char *, size_t);
     FindBundle resolve = (FindBundle)dlsym(RTLD_DEFAULT, "gpu_bundle_find_trusted");
     if (!resolve) { fprintf(stderr, "METAL-MATCH domain=%s resolver unavailable: %s\n", domain, dlerror()); return; }
@@ -198,18 +198,15 @@ static void validateInstalledCode(NSString *kind, NSString *path)
     if (code) CFRelease(code);
 }
 
-static NSString *shaderCompiler(NSBundle *bundle) { return [bundle pathForResource:@"libAdrenoCompiler" ofType:@"dylib"]; }
-
 static void validateInstalledBundle(void)
 {
-    NSString *path = @"/System/Library/Extensions/TurnipMetal.bundle";
+    NSString *path = @"/System/Library/Extensions/NativeAdrenoMetal.bundle";
     fprintf(stderr, "METAL-PACKAGE begin domain=system\n");
     validateInstalledCode(@"bundle", path);
     NSBundle *bundle = [NSBundle bundleWithPath:path];
-    if (bundle.executablePath && shaderCompiler(bundle)) {
+    if (bundle.executablePath) {
         validateInstalledCode(@"executable", bundle.executablePath);
-        validateInstalledCode(@"compiler", shaderCompiler(bundle));
-    } else fprintf(stderr, "METAL-PACKAGE executable or shader compiler missing from bundle\n");
+    } else fprintf(stderr, "METAL-PACKAGE executable missing from bundle\n");
 }
 
 static void load(NSString *path)
@@ -232,7 +229,7 @@ static void inspect(io_service_t service)
     IORegistryEntryGetPath(service, kIOServicePlane, ioPath);
     fprintf(stderr, "METAL-PROBE accelerator path=%s registry=%#llx IOAccelerator=%d MetalPluginName=%s MetalPluginClassName=%s\n",
             ioPath, (unsigned long long)registry, IOObjectConformsTo(service, "IOAccelerator"), text(name), text(driver));
-    if (![name isEqualToString:@"TurnipMetal"]) {
+    if (![name isEqualToString:@"NativeAdrenoMetal"]) {
         fprintf(stderr, "METAL-PROBE unexpected plugin name, skipping manual load\n");
         return;
     }
@@ -249,7 +246,7 @@ static void inspect(io_service_t service)
         NSDictionary *info = bundle.infoDictionary;
         fprintf(stderr, "METAL-PROBE Info id=%s type=%s executable=%s principal=%s\n", text(bundle.bundleIdentifier),
                 text(info[@"CFBundlePackageType"]), text(bundle.executablePath), text(info[@"NSPrincipalClass"]));
-        if (!bundle.executablePath || !shaderCompiler(bundle)) continue;
+        if (!bundle.executablePath) continue;
         load(bundle.executablePath);
         NSError *error = nil;
         BOOL loaded = [bundle loadAndReturnError:&error];
@@ -262,9 +259,7 @@ static void inspect(io_service_t service)
                 cls ? class_getName(cls) : "(absent)", cls && base && [cls isSubclassOfClass:base],
                 cls && [cls instancesRespondToSelector:NSSelectorFromString(@"initWithAcceleratorPort:")],
                 cls ? class_getImageName(cls) : "(absent)");
-        load(shaderCompiler(bundle));
         signing(bundle.executablePath);
-        signing(shaderCompiler(bundle));
     }
 }
 
@@ -288,7 +283,7 @@ static void traceFramework(pid_t pid)
     size_t size = 0;
     unsigned matches = 0;
     while (getline(&line, &size, trace) >= 0) {
-        if (strstr(line, "/GPUBundles") || strstr(line, "TurnipMetal") ||
+        if (strstr(line, "/GPUBundles") || strstr(line, "NativeAdrenoMetal") ||
             strstr(line, "/Library/Extensions/")) {
             if (++matches <= 32) fprintf(stderr, "METAL-PROBE lookup %s", line);
         }
