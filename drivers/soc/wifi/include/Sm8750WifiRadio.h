@@ -32,7 +32,10 @@ struct sm8750_wifi_awdl_config {
   uint8_t self_mac[6];         // Randomized local AWDL MAC (setMacAddress / VIRTUAL_IF_CREATE)
   uint8_t bssid[6];            // AWDL BSSID (default 00:25:00:ff:94:73)
   uint8_t bw_mhz;              // 20, 40, or 80
-  uint8_t _pad[3];
+  uint8_t chanseq_awdl_slots;  // Slots in IOC 128 chanSeq on AWDL operating channel (0 = unset)
+  uint8_t chanseq_total_slots; // Total slots in IOC 128 chanSeq (1..32, 0 = unset)
+  uint8_t chanseq_slot_aws;    // AWs per chanSeq slot: (step_count+1)*(duplicate_count+1) (0 = unset)
+  uint32_t chanseq_op_mask;    // Bit i = 1 iff chanSeq slot i is on AWDL operating channel
 };
 
 struct sm8750_wifi_awdl_rx_action {

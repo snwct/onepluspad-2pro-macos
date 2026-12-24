@@ -928,9 +928,41 @@ inline bool handleGetEncryptionType(State &s, void *arg)
   return true;
 }
 
+// IOC 128 header (26C62 setAwdlChannelSequence): +0x05 len, +0x06 enc, +0x07 step, +0x08 dup, +0x09 fill, +0x0c slots.
+inline bool chanSeqValid(const State &s)
+{
+  return s.chanSeqSet && s.chanSeq[0x05u] >= 1u && s.chanSeq[0x05u] <= 32u &&
+         (s.chanSeq[0x06u] == 0u || s.chanSeq[0x06u] == 1u || s.chanSeq[0x06u] == 3u);
+}
+inline uint32_t syncParamsTlvBytes(const State &s)
+{ return chanSeqValid(s) ? (3u + 39u + static_cast<uint32_t>(s.chanSeq[0x05u])) : kAwdlSyncParamsTlvBytes; }
+inline uint32_t actionCoreBytes(const State &s)
+{ return kMinAwdlActionBytes + syncParamsTlvBytes(s) + kAwdlElectionV1TlvBytes; }
+
+// Extract IOC 128 chanSeq slot count, length, slot duration in AWs, and opCh bitmask.
+inline void analyzeChanSeq(const State &s, uint32_t opCh, uint8_t &awdlSlotsOut, uint8_t &totalSlotsOut,
+                           uint8_t *slotAwsOut = nullptr, uint32_t *opMaskOut = nullptr)
+{
+  awdlSlotsOut = totalSlotsOut = 0u;
+  if (slotAwsOut) *slotAwsOut = 0u;
+  if (opMaskOut) *opMaskOut = 0u;
+  if (!chanSeqValid(s)) return;
+  const uint8_t len = s.chanSeq[0x05u];
+  const uint32_t aws = (static_cast<uint32_t>(s.chanSeq[0x07u]) + 1u) * (static_cast<uint32_t>(s.chanSeq[0x08u]) + 1u);
+  uint32_t opMask = 0u;
+  for (uint8_t i = 0u; i < len; ++i) {
+    uint32_t raw = 0u;
+    loadU32(s.chanSeq, 0x0cu + static_cast<size_t>(i) * 12u + 4u, raw);
+    if ((raw & 0xffu) == opCh && opCh != 0u) { ++awdlSlotsOut; opMask |= (1u << i); }
+  }
+  totalSlotsOut = len;
+  if (slotAwsOut) *slotAwsOut = static_cast<uint8_t>(aws > 255u ? 255u : aws);
+  if (opMaskOut) *opMaskOut = opMask;
+}
+
 // IOC 151: apple80211_awdl_sync_frame_template (+0x00 version, +0x04 length, +0x08 const uint8_t *payload).
 // Validates payload pointer and bounded length: full 802.11 AWDL Action frames up to kMaxSyncTemplateBytes,
-// or raw TLV tails up to kMaxSyncTemplateBytes - kAwdlActionCoreBytes so buildAwdlActionFrame() never drops them.
+// or raw TLV tails up to kMaxSyncTemplateBytes - actionCoreBytes(s) so buildAwdlActionFrame() never drops them.
 inline bool handleSetSyncFrameTemplate(State &s, const void *arg)
 {
   if (!arg) { ++s.nullArgs; return false; }
@@ -951,7 +983,7 @@ inline bool handleSetSyncFrameTemplate(State &s, const void *arg)
   const bool isFullFrame =
       len >= kMinAwdlActionBytes && (ptr[0] & 0xfcu) == 0xd0u && ptr[24] == 0x7fu &&
       ptr[25] == 0x00u && ptr[26] == 0x17u && ptr[27] == 0xf2u && ptr[28] == 0x08u;
-  const uint32_t maxLen = isFullFrame ? kMaxSyncTemplateBytes : (kMaxSyncTemplateBytes - kAwdlActionCoreBytes);
+  const uint32_t maxLen = isFullFrame ? kMaxSyncTemplateBytes : (kMaxSyncTemplateBytes - actionCoreBytes(s));
   if (len > maxLen) {
     ++s.tplInvalid;
     return false;
@@ -1042,7 +1074,7 @@ inline bool handleSetOobRequest(State &s, const void *arg, uint8_t dstMacOut[6],
   const bool isFullFrame = len >= kMinAwdlActionBytes && (ptr[0] & 0xfcu) == 0xd0u && ptr[24] == 0x7fu &&
                            ptr[25] == 0x00u && ptr[26] == 0x17u && ptr[27] == 0xf2u && ptr[28] == 0x08u;
   const uint32_t maxLen = isFullFrame ? SM8750_WIFI_AWDL_MAX_ACTION
-                                      : (SM8750_WIFI_AWDL_MAX_ACTION - kAwdlActionCoreBytes);
+                                      : (SM8750_WIFI_AWDL_MAX_ACTION - actionCoreBytes(s));
   if (len > maxLen) return false;
   payloadOut = ptr;
   payloadLenOut = len;
@@ -1128,10 +1160,12 @@ inline uint32_t buildAwdlActionFrame(const State &s, const uint8_t selfMac[6], c
     return tlvTailLen;
   }
 
-  const uint32_t total = kAwdlActionCoreBytes + tlvTailLen;
+  const uint32_t syncTlvBytes = syncParamsTlvBytes(s);
+  const uint32_t coreBytes = kMinAwdlActionBytes + syncTlvBytes + kAwdlElectionV1TlvBytes;
+  const uint32_t total = coreBytes + tlvTailLen;
   if (total > outCap) return 0u;
 
-  memset(out, 0, kAwdlActionCoreBytes);
+  memset(out, 0, coreBytes);
   const uint8_t *bssid = s.bssidNz ? s.awdlBssid : kDefaultAwdlBssid;
 
   // 1. 24-byte 802.11 Management Action header (FC=0x00d0, Addr1=dst, Addr2=self, Addr3=AWDL BSSID).
@@ -1152,14 +1186,14 @@ inline uint32_t buildAwdlActionFrame(const State &s, const uint8_t selfMac[6], c
   ah[6] = subtype;
   ah[7] = 0x00u;
 
-  // 3. 58-byte TLV 0x04 (Synchronization Parameters + 16-slot simple channel sequence).
+  // 3. TLV 0x04 (Synchronization Parameters + IOC 128 channel sequence verbatim when valid).
   const uint8_t ch = static_cast<uint8_t>(selectOperatingChannel(s));
   const uint8_t *masterAddr = isNonZeroMac(s.syncStateBssid)
                                   ? s.syncStateBssid
                                   : (isNonZeroMac(s.electionTopMaster) ? s.electionTopMaster : selfMac);
   uint8_t *sp = out + kMinAwdlActionBytes;
   sp[0x00u] = 0x04u;
-  storeU16(sp, 0x01u, static_cast<uint16_t>(kAwdlSyncParamsTlvBytes - 3u));
+  storeU16(sp, 0x01u, static_cast<uint16_t>(syncTlvBytes - 3u));
   sp[0x03u] = ch;                                // nextAwChannel
   sp[0x06u] = ch;                                // masterChannel
   sp[0x07u] = 0u;                                // guardTime
@@ -1175,15 +1209,26 @@ inline uint32_t buildAwdlActionFrame(const State &s, const uint8_t selfMac[6], c
   memcpy(sp + 0x18u, masterAddr, 6u);            // masterAddress
   const uint8_t pm = static_cast<uint8_t>(s.presenceMode & 0xffu);
   sp[0x1eu] = pm ? pm : 4u;                      // presenceMode (wire byte must be non-zero; 4 = default)
-  sp[0x24u] = 15u;                               // chanSeq.count (N - 1 = 16 slots)
+  // Emit IOC 128 chanSeq verbatim in simple enc=0 (1 B/slot) when valid, else 16 slots of ch.
+  const bool hasSeq = chanSeqValid(s);
+  const uint8_t seqLen = hasSeq ? s.chanSeq[0x05u] : 16u;
+  const uint8_t fill = hasSeq ? s.chanSeq[0x09u] : 0xffu;
+  sp[0x24u] = static_cast<uint8_t>(seqLen - 1u);
   sp[0x25u] = 0u;                                // chanSeq.encoding = 0 (1-byte simple channel)
-  sp[0x26u] = 0u;                                // chanSeq.duplicateCount
-  sp[0x27u] = 3u;                                // chanSeq.stepCount (4 EAWs)
-  storeU16(sp, 0x28u, 0xffffu);                  // chanSeq.fillChannel
-  for (unsigned i = 0u; i < 16u; ++i) sp[0x2au + i] = ch;
+  sp[0x26u] = hasSeq ? s.chanSeq[0x08u] : 0u;    // duplicateCount
+  sp[0x27u] = hasSeq ? s.chanSeq[0x07u] : 3u;    // stepCount
+  storeU16(sp, 0x28u, fill == 0xffu ? 0xffffu : static_cast<uint16_t>(fill));
+  for (uint8_t i = 0u; i < seqLen; ++i) {
+    uint32_t raw = ch;
+    if (hasSeq) loadU32(s.chanSeq, 0x0cu + static_cast<size_t>(i) * 12u + 4u, raw);
+    const uint8_t slotCh = static_cast<uint8_t>(raw & 0xffu);
+    // WCN7860 runs a single AWDL channel (ch): mark unreachable off-channel slots unavailable (0)
+    // except slot 0, which Apple's updateAwdlChanSeq rejects when 0 (dropping the entire action frame).
+    sp[0x2au + i] = (i == 0u || slotCh == ch) ? slotCh : 0u;
+  }
 
   // 4. 24-byte TLV 0x05 (Election Parameters v1).
-  uint8_t *ep = sp + kAwdlSyncParamsTlvBytes;
+  uint8_t *ep = sp + syncTlvBytes;
   const uint8_t *topMaster = isNonZeroMac(s.electionTopMaster) ? s.electionTopMaster : selfMac;
   const uint32_t selfMet = s.electionParamsSet ? s.electionSelfMetric : (s.electionMetric ? s.electionMetric : 60u);
   const uint32_t topMet = s.electionParamsSet ? s.electionTopMetric : selfMet;
@@ -1197,7 +1242,7 @@ inline uint32_t buildAwdlActionFrame(const State &s, const uint8_t selfMac[6], c
   storeU32(ep, 0x12u, selfMet);
 
   // 5. Append host TLV tail (ServiceParams, ElectionV2, DataPathState, HT/VHT, Version, SyncTree...).
-  if (tlvTailLen > 0u) memcpy(out + kAwdlActionCoreBytes, tlvTail, tlvTailLen);
+  if (tlvTailLen > 0u) memcpy(out + coreBytes, tlvTail, tlvTailLen);
   return total;
 }
 
@@ -1237,7 +1282,7 @@ inline bool handleSetOobAutoRequest(State &s, const void *arg)
   const bool isFullFrame = len >= kMinAwdlActionBytes && (ptr[0] & 0xfcu) == 0xd0u && ptr[24] == 0x7fu &&
                            ptr[25] == 0x00u && ptr[26] == 0x17u && ptr[27] == 0xf2u && ptr[28] == 0x08u;
   const uint32_t maxLen = isFullFrame ? SM8750_WIFI_AWDL_MAX_ACTION
-                                      : (SM8750_WIFI_AWDL_MAX_ACTION - kAwdlActionCoreBytes);
+                                      : (SM8750_WIFI_AWDL_MAX_ACTION - actionCoreBytes(s));
   if (len > maxLen) {
     ++s.oobAutoInvalid;
     return false;
@@ -1271,6 +1316,8 @@ inline void buildRadioConfig(const State &s, const uint8_t selfMac[6], bool acti
     memcpy(cfg.bssid, kDefaultAwdlBssid, 6u);
   }
   cfg.bw_mhz = supportsWide5GHz(opCh) ? 80u : 20u;
+  analyzeChanSeq(s, opCh, cfg.chanseq_awdl_slots, cfg.chanseq_total_slots,
+                 &cfg.chanseq_slot_aws, &cfg.chanseq_op_mask);
 }
 
 // Parse Skywalk TX Ethernet II frame [dstMac:6][srcMac:6][etherType_be16][payload].

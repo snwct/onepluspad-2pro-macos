@@ -653,6 +653,78 @@ void testEthernetAndActionRxHelpers()
   assert(selectOperatingChannel(cs) == 6u);
   buildRadioConfig(cs, selfMac, true, rcfg);
   assert(rcfg.master_channel == 6u && rcfg.bw_mhz == 20u);
+  assert(rcfg.chanseq_awdl_slots == 16u && rcfg.chanseq_total_slots == 16u);
+}
+
+void testChanSeqVerbatimAndQuota()
+{
+  const uint8_t selfMac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+  const uint8_t tlvTail[8] = {0x06u, 0x05u, 0x00u, 1, 2, 3, 4, 5};
+  uint8_t frame[SM8750_WIFI_AWDL_MAX_TEMPLATE]{};
+
+  // 1. Live macOS 26C62 IOC 128 pattern on 5 GHz: enc=1 in IOC struct, plain apple80211_channel numbers
+  //    (6 0 149 0 0 0 0 0 6 0 149 0 0 0 0 0) with APPLE80211_C_FLAG_* in +8 -> wire emits simple enc=0,
+  //    keeping slot 0 non-zero (Apple updateAwdlChanSeq rejects 0 in slot 0) and zeroing unreachable off-channel
+  //    slots (slot 8 = Ch 6 -> 0) so peers only transmit on operating channel 149 (slots 2 & 10).
+  State s{};
+  s.syncEnabled = 1u;
+  s.masterChannel = 6u;
+  s.secondaryMasterChannel = 149u;
+  uint8_t seq0[kChanSeqBytes]{};
+  storeU32(seq0, 0x00u, 1u);
+  seq0[0x05u] = 16u;    // length
+  seq0[0x06u] = 1u;     // macOS IOC encoding tag
+  seq0[0x07u] = 3u;     // step_count = 3 (4 EAWs)
+  seq0[0x08u] = 0u;     // duplicate_count = 0
+  seq0[0x09u] = 0xffu;  // fill_channel = repeat current (0xffff on wire)
+  const uint8_t pattern0[16] = {6, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0};
+  const uint8_t expected0[16] = {6, 0, 149, 0, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0};
+  const uint32_t flags0[16] = {0xa, 0, 0x10, 0, 0, 0, 0, 0, 0x8, 0, 0x10, 0, 0, 0, 0, 0};
+  for (unsigned i = 0u; i < 16u; ++i) {
+    storeU32(seq0, 0x0cu + i * 12u + 0u, 1u);
+    storeU32(seq0, 0x0cu + i * 12u + 4u, pattern0[i]);
+    storeU32(seq0, 0x0cu + i * 12u + 8u, flags0[i]);
+  }
+  assert(handleSetChanSeq(s, seq0));
+  assert(chanSeqValid(s));
+  assert(selectOperatingChannel(s) == 149u);
+  sm8750_wifi_awdl_config cfg{};
+  buildRadioConfig(s, selfMac, true, cfg);
+  assert(cfg.master_channel == 149u && cfg.chanseq_awdl_slots == 2u && cfg.chanseq_total_slots == 16u);
+  assert(cfg.chanseq_slot_aws == 4u && cfg.chanseq_op_mask == ((1u << 2u) | (1u << 10u)));
+  const uint32_t len0 = buildAwdlActionFrame(s, selfMac, kBroadcastMac, kAwdlSubtypePsf,
+                                             tlvTail, sizeof(tlvTail), frame, sizeof(frame));
+  assert(len0 == kAwdlActionCoreBytes + sizeof(tlvTail));
+  assert(frame[40] == 0x04u && frame[41] == 55u && frame[42] == 0u);
+  assert(frame[40 + 0x24u] == 15u && frame[40 + 0x25u] == 0u && frame[40 + 0x26u] == 0u && frame[40 + 0x27u] == 3u);
+  assert(frame[40 + 0x28u] == 0xffu && frame[40 + 0x29u] == 0xffu);
+  for (unsigned i = 0u; i < 16u; ++i) assert(frame[40 + 0x2au + i] == expected0[i]);
+  assert(frame[40 + 58u] == 0x05u);
+  assert(memcmp(frame + kAwdlActionCoreBytes, tlvTail, sizeof(tlvTail)) == 0);
+
+  // 2. Non-16 slot length (len=8), non-zero duplicate_count, and fill_channel=0 preserved verbatim.
+  uint8_t seq1[kChanSeqBytes]{};
+  storeU32(seq1, 0x00u, 1u);
+  seq1[0x05u] = 8u;
+  seq1[0x06u] = 0u;
+  seq1[0x07u] = 3u;
+  seq1[0x08u] = 1u;   // duplicate_count = 1
+  seq1[0x09u] = 0u;   // fill_channel = 0
+  const uint8_t pattern1[8] = {149, 149, 0, 149, 149, 0, 149, 0};
+  for (unsigned i = 0u; i < 8u; ++i) storeU32(seq1, 0x0cu + i * 12u + 4u, pattern1[i]);
+  assert(handleSetChanSeq(s, seq1));
+  buildRadioConfig(s, selfMac, true, cfg);
+  assert(cfg.master_channel == 149u && cfg.chanseq_awdl_slots == 5u && cfg.chanseq_total_slots == 8u);
+  assert(cfg.chanseq_slot_aws == 8u && cfg.chanseq_op_mask == 0x5bu);
+  const uint32_t len1 = buildAwdlActionFrame(s, selfMac, kBroadcastMac, kAwdlSubtypeMif,
+                                             tlvTail, sizeof(tlvTail), frame, sizeof(frame));
+  assert(len1 == kMinAwdlActionBytes + (3u + 39u + 8u) + kAwdlElectionV1TlvBytes + sizeof(tlvTail));
+  assert(frame[40] == 0x04u && frame[41] == 47u && frame[42] == 0u);
+  assert(frame[40 + 0x24u] == 7u && frame[40 + 0x25u] == 0u && frame[40 + 0x26u] == 1u && frame[40 + 0x27u] == 3u);
+  assert(frame[40 + 0x28u] == 0u && frame[40 + 0x29u] == 0u);
+  for (unsigned i = 0u; i < 8u; ++i) assert(frame[40 + 0x2au + i] == pattern1[i]);
+  assert(frame[40 + 50u] == 0x05u);
+  assert(memcmp(frame + 40u + 50u + kAwdlElectionV1TlvBytes, tlvTail, sizeof(tlvTail)) == 0);
 }
 
 void testDatapathEventTransitions()
@@ -718,6 +790,7 @@ int main()
   testAwdlControlIoctlsAndSyncTemplate();
   testPeerCacheCap();
   testEthernetAndActionRxHelpers();
+  testChanSeqVerbatimAndQuota();
   testDatapathEventTransitions();
   printf("airlink_state_host: PASS\n");
   return 0;
