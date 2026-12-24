@@ -3,7 +3,7 @@
 
 # 一加平板 2 Pro 运行原生 macOS
 
-项目作为 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 下将 TurnipMetal 更改为 NativeMetal，暂时作为 NativeMetal 测试仓库
+项目基于 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 将 TurnipMetal 更改为 NativeMetal，暂时作为 NativeMetal 测试仓库
 
 </div>
 
