@@ -30,7 +30,7 @@ def prepare_work_dir(work_dir, toolchain):
     return work_dir
 
 
-def prepare_cargo_home(cargo_home, rust_cache):
+def prepare_cargo_home(cargo_home, rust_cache, rust_toolchain=None):
     """Provide a writable CARGO_HOME for Cargo's offline lockfile while keeping /rust-cache mounted read-only."""
     cargo_home.mkdir(parents=True, exist_ok=True)
     bin_link = cargo_home / 'bin'
@@ -44,6 +44,15 @@ def prepare_cargo_home(cargo_home, rust_cache):
         bin_link.symlink_to(target)
     else:
         bin_link.symlink_to(target)
+    if rust_toolchain:
+        vendor = rust_cache / 'rustup/toolchains' / rust_toolchain / 'lib/rustlib/src/rust/library/vendor'
+        if vendor.is_dir():
+            (cargo_home / 'config.toml').write_text(
+                '[source.crates-io]\n'
+                'replace-with = "vendored-sources"\n\n'
+                '[source.vendored-sources]\n'
+                f'directory = "{vendor}"\n'
+            )
     return cargo_home
 
 
@@ -67,7 +76,7 @@ def main():
         sys.exit(f'NativeMetal Mesa source not found: {mesa_src}')
 
     work_dir = prepare_work_dir(WORK_ROOT / 'work', f'{toolchain}\n{rust_toolchain}')
-    cargo_home = prepare_cargo_home(WORK_ROOT / 'cargo-home', RUST_CACHE)
+    cargo_home = prepare_cargo_home(WORK_ROOT / 'cargo-home', RUST_CACHE, rust_toolchain)
 
     run(
         sys.executable,
