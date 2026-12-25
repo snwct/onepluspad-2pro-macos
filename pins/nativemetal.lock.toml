@@ -5,7 +5,7 @@
 [source]
 url = "https://github.com/snwct/NativeMetal_SM8750.git"
 branch = "sm8750"
-commit = "a1833e90138c1c4d624bec593111dc7cb1c2117e"
+commit = "b45bfb08ba38bca6ddc593a3e82fac84ac150962"
 
 [mesa]
 url = "https://gitlab.freedesktop.org/mesa/mesa.git"
