@@ -3672,10 +3672,14 @@ bool NativeGopDisplay::createDisplayAttributes()
         // ProductAttributes.ProductID only when (val & 0xff) == 'A' followed by little-endian ASCII decimal digits;
         // numeric 0x8750 falls back ("Using Gestalt Model ID") to panel ID 0xa049 and skips DisplayProductID-8750.
         // External displays keep their numeric EDID product ID.
+        // Revision 1 (Display P3 primaries): advance both SerialNumber (external mode) and IOMFBUUID (built-in mode,
+        // where SkyLight fixes CGDisplaySerialNumber=0xfd626d62 and ColorSync caches Color LCD-<IOMFBUUID>.icc by UUID)
+        // so systems upgraded from earlier sRGB builds regenerate their Display P3 ColorSync profile automatically.
+        constexpr uint32_t kColorProfileRevision = 1u;
         const uint64_t productID = fBuiltin ? sm8750dpu::kBuiltinProductId : sm8750dpu::kProductId;
         if (!(appendString(product, "ManufacturerID", "OPL") && appendNumber(product, "LegacyManufacturerID", 0x3e0c) &&
               appendNumber(product, "ProductID", productID, fBuiltin ? 64 : 32) &&
-              appendNumber(product, "SerialNumber", width << 16 | height) &&
+              appendNumber(product, "SerialNumber", ((width << 16) | height) + kColorProfileRevision) &&
               appendString(product, "ProductName", "OnePlus Pad 2 Pro") &&
               appendNumber(product, "WeekOfManufacture", 1) && appendNumber(product, "YearOfManufacture", 2025)))
             break;
@@ -3739,7 +3743,9 @@ bool NativeGopDisplay::createDisplayAttributes()
         // QuartzCore (AppleDisplay::update_display_limits) defaults IOMFBSupportsICC to true when absent;
         // neither NativeGopDisplay nor Sm8750Dpu implements IOMFB per-layer ICC LUT/matrix hooks yet.
         setProperty("IOMFBSupportsICC", kOSBooleanFalse);
-        setProperty("IOMFBUUID", "4E474F50-4449-5350-0000-000000008750");
+        // Group-3 segment encodes kColorProfileRevision (0000 = legacy sRGB, 0001 = Display P3) to invalidate stale
+        // /Library/ColorSync/Profiles/Displays/Color LCD-<IOMFBUUID>.icc caches on upgraded installations.
+        setProperty("IOMFBUUID", "4E474F50-4449-5350-0001-000000008750");
         // External, display index 0: the attributes macOS 27's WindowServer accepted on the VM-era display (UPSTREAM).
         // native-gop-display-builtin=1: the panel built-in instead (fBuiltin).
         setProperty("external", !fBuiltin);
