@@ -3672,10 +3672,11 @@ bool NativeGopDisplay::createDisplayAttributes()
         // ProductAttributes.ProductID only when (val & 0xff) == 'A' followed by little-endian ASCII decimal digits;
         // numeric 0x8750 falls back ("Using Gestalt Model ID") to panel ID 0xa049 and skips DisplayProductID-8750.
         // External displays keep their numeric EDID product ID.
-        // Revision 1 (Display P3 primaries): advance both SerialNumber (external mode) and IOMFBUUID (built-in mode,
-        // where SkyLight fixes CGDisplaySerialNumber=0xfd626d62 and ColorSync caches Color LCD-<IOMFBUUID>.icc by UUID)
-        // so systems upgraded from earlier sRGB builds regenerate their Display P3 ColorSync profile automatically.
-        constexpr uint32_t kColorProfileRevision = 1u;
+        // Revision 2 (Display P3 override chromaticity): advance both SerialNumber (external mode) and IOMFBUUID
+        // (built-in mode, where SkyLight fixes CGDisplaySerialNumber=0xfd626d62 and ColorSync caches
+        // Color LCD-<IOMFBUUID>.icc by UUID) so upgraded systems regenerate their factory Color LCD ICC profile
+        // using DisplayProductID-8750's Display P3 chromaticity keys automatically.
+        constexpr uint32_t kColorProfileRevision = 2u;
         const uint64_t productID = fBuiltin ? sm8750dpu::kBuiltinProductId : sm8750dpu::kProductId;
         if (!(appendString(product, "ManufacturerID", "OPL") && appendNumber(product, "LegacyManufacturerID", 0x3e0c) &&
               appendNumber(product, "ProductID", productID, fBuiltin ? 64 : 32) &&
@@ -3743,9 +3744,9 @@ bool NativeGopDisplay::createDisplayAttributes()
         // QuartzCore (AppleDisplay::update_display_limits) defaults IOMFBSupportsICC to true when absent;
         // neither NativeGopDisplay nor Sm8750Dpu implements IOMFB per-layer ICC LUT/matrix hooks yet.
         setProperty("IOMFBSupportsICC", kOSBooleanFalse);
-        // Group-3 segment encodes kColorProfileRevision (0000 = legacy sRGB, 0001 = Display P3) to invalidate stale
-        // /Library/ColorSync/Profiles/Displays/Color LCD-<IOMFBUUID>.icc caches on upgraded installations.
-        setProperty("IOMFBUUID", "4E474F50-4449-5350-0001-000000008750");
+        // Group-3 segment encodes kColorProfileRevision (0000 = legacy sRGB, 0001 = IORegistry P3 only,
+        // 0002 = DisplayProductID-8750 P3 chromaticity keys) to invalidate stale Color LCD-<IOMFBUUID>.icc caches.
+        setProperty("IOMFBUUID", "4E474F50-4449-5350-0002-000000008750");
         // External, display index 0: the attributes macOS 27's WindowServer accepted on the VM-era display (UPSTREAM).
         // native-gop-display-builtin=1: the panel built-in instead (fBuiltin).
         setProperty("external", !fBuiltin);
