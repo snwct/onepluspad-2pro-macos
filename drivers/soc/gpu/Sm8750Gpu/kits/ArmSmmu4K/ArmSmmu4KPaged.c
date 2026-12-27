@@ -318,6 +318,64 @@ ArmSmmu4KStatus ArmSmmu4KPagedMap(Space *s,Reservation *r,uint64_t iova,uint64_t
     plan->kind=ArmSmmu4KPagedTlbNone;plan->leaves=x.leaves;plan->iova=iova;plan->pages=bytes/PAGE;
     return ArmSmmu4KSuccess;
 }
+static ArmSmmu4KStatus remap_walk(Commit *x,volatile uint64_t *table,unsigned level,uint64_t lo,uint64_t hi)
+{
+    Space *s=x->s;
+    ArmSmmu4KStatus status=ArmSmmu4KSuccess;
+    int wrote=0;
+    if(level==3) {
+        const unsigned first=index_of(s,3,lo),last=index_of(s,3,hi-1);
+        for(unsigned i=first;i<=last;++i) {
+            uint64_t physical;
+            if(next_physical(x,&physical)) {x->fail=lo+(uint64_t)(i-first)*PAGE;status=ArmSmmu4KBadRange;break;}
+            table[i]=physical|x->leaf_bits;++s->counters.descriptor_writes;++x->leaves;wrote=1;
+        }
+    } else {
+        const uint64_t span=UINT64_C(1)<<shift_of(level);
+        for(uint64_t va=lo;va<hi;) {
+            const uint64_t next=(va|(span-1))+1,end=next<hi?next:hi;
+            const uint64_t entry=table[index_of(s,level,va)];++s->counters.descriptor_reads;
+            volatile uint64_t *child=entry?table_at(s,entry):0;
+            if(!child) {x->fail=va;status=ArmSmmu4KStateMismatch;break;}
+            status=remap_walk(x,child,level+1,va,end);
+            if(status)break;
+            va=end;
+        }
+    }
+    if(s->poisoned)return ArmSmmu4KIoError;
+    if(wrote && publish(s,table))return ArmSmmu4KIoError;
+    return status;
+}
+static ArmSmmu4KStatus check_walk(Space *s,const volatile uint64_t *table,unsigned level,uint64_t lo,uint64_t hi,
+    const ArmSmmu4KPagedAttrs *expect,uint64_t bits);
+ArmSmmu4KStatus ArmSmmu4KPagedRemap(Space *s,uint64_t iova,uint64_t bytes,
+    const ArmSmmu4KPagedRuns *runs,const ArmSmmu4KPagedAttrs *attrs,ArmSmmu4KPagedPlan *plan)
+{
+    if(!plan)return ArmSmmu4KArgument;
+    *plan=(ArmSmmu4KPagedPlan){0};
+    if(!s || !s->prepared || s->poisoned || !runs || !runs->run)return ArmSmmu4KArgument;
+    if(!valid_attrs(attrs)) {++s->counters.refusals;return ArmSmmu4KBadRange;}
+    ArmSmmu4KStatus status=check_range(s,iova,bytes);
+    if(status) {++s->counters.refusals;return status;}
+    status=check_walk(s,s->root,s->start_level,iova,iova+bytes,0,0);
+    if(status) {++s->counters.refusals;return status;}
+    Commit x={s,0,runs,ArmSmmu4KPagedLeaf(attrs,0),0,0,0,bytes,UINT64_C(1)<<s->config.output_bits,iova,0};
+    status=remap_walk(&x,s->root,s->start_level,iova,iova+bytes);
+    ++s->generation;
+    if(status) {
+        s->poisoned=1;
+        plan->kind=ArmSmmu4KPagedTlbAsid;++s->counters.plans_asid;
+        return status;
+    }
+    ++s->counters.maps;
+    plan->leaves=x.leaves;plan->iova=iova;plan->pages=bytes/PAGE;
+    if(x.leaves<=ArmSmmu4KPagedTlbPageLimit) {
+        plan->kind=ArmSmmu4KPagedTlbPages;++s->counters.plans_pages;
+    } else {
+        plan->kind=ArmSmmu4KPagedTlbAsid;++s->counters.plans_asid;
+    }
+    return ArmSmmu4KSuccess;
+}
 static ArmSmmu4KStatus check_walk(Space *s,const volatile uint64_t *table,unsigned level,uint64_t lo,uint64_t hi,
     const ArmSmmu4KPagedAttrs *expect,uint64_t bits)
 {

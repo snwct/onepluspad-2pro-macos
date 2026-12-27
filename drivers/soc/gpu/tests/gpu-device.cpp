@@ -801,12 +801,93 @@ static void clocks()
     CHECK(a830PairClocks(rig.ring,slot,iova,1000,now,&pair)==kIOReturnTimeout);   /* a CP that stands still */
 }
 
+static void sparse()
+{
+    Rig rig(UINT64_C(8)<<20);
+    Client a(rig);
+    GpuInfo info{};
+    rig.device.info(a.c,&info);
+    CHECK((info.flags&(GpuInfoSparse|GpuInfoSparsePrr))==(GpuInfoSparse|GpuInfoSparsePrr));
+
+    /* Sparse BO takes 0 budget, requires GpuBoNoCpu, and initially maps every page to the PRR page. */
+    GpuBoCreated bad{};
+    CHECK(a.create(&bad,{0,4*Page,GpuBoNew,GpuBoSparse})==kIOReturnBadArgument);
+    CHECK(a.create(&bad,{0,4*Page,GpuBoNew,GpuBoSparse|GpuBoNoCpu|GpuBoUnbacked})==kIOReturnBadArgument);
+    const GpuBoCreated sp=a.bo(16*Page,GpuBoSparse|GpuBoNoCpu);
+    CHECK(!sp.cpu && sp.bytes==16*Page && rig.device.wiredBytes()==0);
+    for(uint64_t p=0;p<16*Page;p+=Page)CHECK(rig.reach(sp.iova+p)==rig.prrPhysical());
+
+    /* Backing heap BO: write distinct tags to 4 physical pages, bind non-contiguous + aliased + remap + unmap. */
+    const GpuBoCreated heap=a.bo(4*Page,GpuBoCached);
+    auto *hp=reinterpret_cast<uint8_t *>(heap.cpu);
+    for(uint32_t i=0;i<4;++i)hp[i*Page]=uint8_t(0x10+i);
+    CHECK(!a.bindSparse(sp.handle,{
+        {2*Page,2*Page,heap.handle,1*Page},            /* sp[2..4) -> heap[1..3) */
+        {8*Page,Page,heap.handle,0},                   /* sp[8] -> heap[0] */
+        {9*Page,Page,heap.handle,0},                   /* sp[9] aliases heap[0] */
+    }));
+    CHECK(rig.reach(sp.iova+0)==rig.prrPhysical());
+    CHECK(rig.cpu(sp.iova+2*Page) && *rig.cpu(sp.iova+2*Page)==0x11);
+    CHECK(rig.cpu(sp.iova+3*Page) && *rig.cpu(sp.iova+3*Page)==0x12);
+    CHECK(rig.cpu(sp.iova+8*Page) && *rig.cpu(sp.iova+8*Page)==0x10);
+    CHECK(rig.cpu(sp.iova+9*Page) && *rig.cpu(sp.iova+9*Page)==0x10);
+    CHECK(rig.reach(sp.iova+8*Page)==rig.reach(sp.iova+9*Page));
+
+    /* Remap sp[2] -> heap[3] and unmap sp[3] -> PRR: TLB must refresh immediately. */
+    CHECK(!a.bindSparse(sp.handle,{
+        {2*Page,Page,heap.handle,3*Page},
+        {3*Page,Page,0,0},
+    }));
+    CHECK(*rig.cpu(sp.iova+2*Page)==0x13 && rig.reach(sp.iova+3*Page)==rig.prrPhysical());
+
+    /* Asleep bind defers TLB flush until settle() on wake. */
+    rig.asleep=true;
+    CHECK(!a.bindSparse(sp.handle,{{8*Page,Page,heap.handle,2*Page}}));
+    rig.asleep=false;
+    rig.space.settle();
+    CHECK(*rig.cpu(sp.iova+8*Page)==0x12);
+
+    /* Validation refusals. */
+    uint32_t before=0;
+    CHECK(rig.device.setBoState(a.c,{sp.handle,GpuBoEmpty,0},&before)==kIOReturnBadArgument);
+    CHECK(rig.device.setBoState(a.c,{heap.handle,GpuBoVolatile,0},&before)==kIOReturnBusy);
+    CHECK(rig.device.setBoState(a.c,{heap.handle,GpuBoEmpty,0},&before)==kIOReturnBusy);
+    CHECK(a.bindSparse(heap.handle,{{0,Page,0,0}})==kIOReturnBadArgument);
+    CHECK(a.bindSparse(sp.handle,{})==kIOReturnBadArgument);
+    CHECK(a.bindSparse(sp.handle,{{0,Page,0,0}},1)==kIOReturnBadArgument);
+    CHECK(a.bindSparse(sp.handle,{{0,Page,0,Page}})==kIOReturnBadArgument);
+    CHECK(a.bindSparse(sp.handle,{{0,Page,sp.handle,0}})==kIOReturnBadArgument);
+    CHECK(a.bindSparse(sp.handle,{{16*Page,Page,heap.handle,0}})==kIOReturnBadArgument);
+    CHECK(a.bindSparse(sp.handle,{{0,Page,heap.handle,4*Page}})==kIOReturnBadArgument);
+
+    /* Backing heap closed BEFORE sparse BO: stays pinned until sparse BO is destroyed, then both reclaim cleanly. */
+    const uint64_t heap_phys=rig.reach(sp.iova+2*Page);
+    CHECK(!rig.device.closeHandle(a.c,heap.handle));
+    rig.settle();
+    CHECK(rig.device.wiredBytes()==4*Page && rig.reach(sp.iova+2*Page)==heap_phys && ram.at(heap_phys));
+    CHECK(!rig.device.closeHandle(a.c,sp.handle));
+    rig.settle();
+    CHECK(rig.device.wiredBytes()==0 && !rig.reach(sp.iova+2*Page) && !ram.at(heap_phys));
+
+    /* Client quitting with live sparse BO + backing heap + in-flight job tears down cleanly. */
+    Client dying(rig,"sparse-dying");
+    const GpuBoCreated h2=dying.bo(2*Page,GpuBoCached);
+    const GpuBoCreated s2=dying.bo(4*Page,GpuBoSparse|GpuBoNoCpu);
+    CHECK(!dying.bindSparse(s2.handle,{{0,2*Page,h2.handle,0}}));
+    const uint64_t h2_phys=rig.reach(s2.iova);
+    dying.submit(dying.queue().handle,{{dying.ib(77)}});
+    dying.quit();
+    CHECK(rig.reach(s2.iova)==h2_phys);
+    rig.run();
+    CHECK(rig.device.wiredBytes()==0 && !rig.reach(s2.iova) && !ram.at(h2_phys) && rig.faults.empty());
+}
+
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
     memory();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();
     order();surfaceOrder();promises();governor();limits();fairness();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
-    recovery();lostWriters();asleep();recovering();refusals();clocks();
+    recovery();lostWriters();asleep();recovering();refusals();clocks();sparse();
     a830HostShutdown();
     if(!failures)std::puts("gpu device: ok");
     return failures!=0;

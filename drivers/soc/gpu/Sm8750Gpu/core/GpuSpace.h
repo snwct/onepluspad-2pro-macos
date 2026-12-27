@@ -11,7 +11,7 @@ struct GpuRange {
     uint64_t iova=0,bytes=0;
     uint32_t owner=0;                                  /* the connection whose jobs may run it and whom a fault in it names */
     ArmSmmu4KPagedAttrs attrs{};
-    bool mapped=false;
+    bool mapped=false,sparse=false;
 };
 struct GpuAccess {unsigned permissions;bool cached;};  /* ArmSmmu4KRead...; cached: write-back, snooping the CPU's caches */
 
@@ -45,6 +45,10 @@ public:
     IOReturn map(GpuRange *,const GpuMemory &,GpuAccess);
     /* The one page of the object, all over the range. */
     IOReturn fill(GpuRange *,const GpuMemory &page,GpuAccess);
+    /* Replace a page-aligned subrange of a mapped sparse range in place. When defer_flush is true, caller calls flushSubrange(). */
+    IOReturn remap(GpuRange *,uint64_t dst_offset,uint64_t bytes,const GpuMemory &,uint64_t src_offset,GpuAccess,bool defer_flush=false);
+    IOReturn remapZero(GpuRange *,uint64_t dst_offset,uint64_t bytes,const GpuMemory &page,GpuAccess,bool defer_flush=false);
+    void flushSubrange(uint64_t iova,uint64_t bytes);
     /* When this returns the GPU no longer reaches the pages. It may wait for a recovery. */
     void unmap(GpuRange *);
     void release(GpuRange *);
@@ -83,6 +87,7 @@ private:
     IOReturn grow(size_t pages);
     IOReturn addChunk(size_t bytes);
     IOReturn mapRuns(GpuRange *,const ArmSmmu4KPagedRuns &,GpuAccess);
+    IOReturn remapRuns(GpuRange *,uint64_t dst_offset,uint64_t bytes,const ArmSmmu4KPagedRuns &,GpuAccess,bool defer_flush);
     void invalidate(const GpuRange *);
     bool flush(const GpuRange *);
     void fail();

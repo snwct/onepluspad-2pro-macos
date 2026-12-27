@@ -176,6 +176,9 @@ private:
     uint32_t sacr_after_=0,sgfsr_after_=0,global_faults_=0,storms_=0;
     uint64_t sgfar_=0;uint32_t sgfsynr_[3]{};
     int64_t aperture_x0_=0;uint32_t aperture_state_=0;   /* 0 not run, 1 granted, 2 refused (record only) */
+    uint64_t prr_phys_=0,prr_readback_=0;
+    uint32_t prr_actlr_read_=0;
+    bool prr_active_=false;
     bool initialized_=false,surveyed_=false;
     int read32(uint32_t offset,uint32_t *value) const;
     int write32(uint32_t offset,uint32_t value) const;
@@ -241,6 +244,11 @@ public:
     IOReturn attachLpac(uint8_t slot,uint16_t sid,unsigned cb);
     /* 4.5.6: CP_SMMU_APERTURE for the bank through the platform's SCM call; the result is recorded, never a failure. */
     IOReturn grantAperture(unsigned cb);
+    /* Configure Qualcomm GFX PRR (Partially Resident Region) physical page and CB0 ACTLR.PRR bit; never fails bring-up. */
+    bool configurePrr(uint64_t phys);
+    bool prrActive() const {return prr_active_;}
+    uint64_t prrReadback() const {return prr_readback_;}
+    uint32_t prrActlrRead() const {return prr_actlr_read_;}
     /* Read-only (the VM's attach, and the diagnostic patrol >= 1 s): every route claimed for cb is translate-to-cb with its exact
      * SMR, SCTLR.M is set and TTBR0 is what programContext wrote (TCR.EPD1 may have been cleared). */
     IOReturn verifyRoutes(unsigned cb);

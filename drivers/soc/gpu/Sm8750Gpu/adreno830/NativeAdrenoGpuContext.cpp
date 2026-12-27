@@ -26,6 +26,7 @@ IOReturn NativeAdrenoGpuContext::allocateBuffers()
 {
     /* A zeroed table page translates nothing: zero descriptors are invalid at every level. */
     IOReturn status=zeros_.allocate(GpuPageSize,output_bits_,true);
+    if(!status)status=prr_.allocate(GpuPageSize,output_bits_,true);
     for(unsigned i=0;!status && i<GpuBufferCount;++i) {
         status=buffers_[i].allocate(kBytes[i],output_bits_,true);
         if(!status)status=buffers_[i].makeWriteCombined();

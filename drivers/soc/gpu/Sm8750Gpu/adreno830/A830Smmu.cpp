@@ -522,6 +522,24 @@ IOReturn A830Smmu::grantAperture(unsigned cb)
     return kIOReturnSuccess;
 }
 
+bool A830Smmu::configurePrr(uint64_t phys)
+{
+    prr_phys_=phys;prr_readback_=0;prr_actlr_read_=0;prr_active_=false;
+    if(!surveyed_ || !phys || (phys&0xFFFull))return false;
+    Bank *b=bank(config_.cb_gpu);
+    if(!b || !b->programmed)return false;
+    uint32_t lo=0,hi=0,actlr=0;
+    if(write32(A830_SMMU_GFX_PRR_CFG_LADDR,lo32(phys)) || write32(A830_SMMU_GFX_PRR_CFG_UADDR,hi32(phys)) || barrier() ||
+        read32(A830_SMMU_GFX_PRR_CFG_LADDR,&lo) || read32(A830_SMMU_GFX_PRR_CFG_UADDR,&hi))return false;
+    prr_readback_=uint64_t(hi)<<32|lo;
+    const uint32_t off=cbOffset(config_.cb_gpu);
+    const uint32_t want_actlr=b->actlr|A830_SMMU_ACTLR_PRR;
+    if(write32(off+A830_SMMU_CB_ACTLR,want_actlr) || barrier() || read32(off+A830_SMMU_CB_ACTLR,&actlr))return false;
+    b->actlr=want_actlr;b->actlr_read=actlr;prr_actlr_read_=actlr;
+    prr_active_=(prr_readback_==phys) && ((actlr&A830_SMMU_ACTLR_PRR)!=0);
+    return prr_active_;
+}
+
 IOReturn A830Smmu::verifyRoutes(unsigned cb)
 {
     const Bank *b=bank(cb);
@@ -834,6 +852,7 @@ IOReturn A830Smmu::restore()
             if(streams_[i].cb==cb && routed[i] && !(streams_[i].slot==lpac.slot && streams_[i].sid==lpac.sid && cb==lpac.cb))
                 status=routeStream(streams_[i]);
         if(status==kIOReturnSuccess && cb==config_.cb_gpu) {
+            if(prr_phys_)(void)configurePrr(prr_phys_);
             const int index=streamIndex(lpac);
             if(index>=0 && routed[index])status=attachLpac(lpac.slot,lpac.sid,lpac.cb);
             if(status==kIOReturnSuccess && aperture_state_)status=grantAperture(cb);

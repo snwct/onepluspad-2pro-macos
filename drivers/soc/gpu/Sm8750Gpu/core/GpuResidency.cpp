@@ -2,6 +2,7 @@
 /* GpuDevice's memory: what programs make and share, and when its pages are the GPU's. */
 #include "GpuDevice.h"
 #include <IOKit/IOLib.h>
+#include <string.h>
 
 namespace {
 enum : uint32_t {IdleTicks=2};                         /* a surface unused for a whole tick */
@@ -54,14 +55,44 @@ void GpuDevice::unback(GpuBuffer *b)
 void GpuDevice::destroy(GpuBuffer *b)
 {
     if(b->cpu)config_.services.unmap(b->cpu);
-    if(b->range.mapped)unback(b);
+    if(b->range.mapped) {
+        if(b->sparse)config_.space->unmap(&b->range);
+        else unback(b);
+    }
     config_.space->release(&b->range);
     b->memory.release();
+    bool kick_sweeper=false;
     {
         GpuHeld held(lock_);
+        for(size_t i=0;i<b->backing_count;++i) {
+            GpuBuffer *src=b->backing[i];
+            if(--src->sparse_pins==0 && (src->closed || src->wanted!=GpuPurge::Keep)) {
+                whenIdleLocked(src);
+                kick_sweeper=true;
+            }
+        }
         dropLocked(b->owner);
     }
+    if(b->backing)IODelete(b->backing,GpuBuffer *,b->backing_capacity);
+    if(kick_sweeper)a830CallEnter(sweeper_);
     delete b;
+}
+IOReturn GpuDevice::pinBackingLocked(GpuBuffer *sparse_bo,GpuBuffer *backing_bo,bool *added)
+{
+    *added=false;
+    for(size_t i=0;i<sparse_bo->backing_count;++i)if(sparse_bo->backing[i]==backing_bo)return kIOReturnSuccess;
+    if(sparse_bo->backing_count==sparse_bo->backing_capacity) {
+        const size_t cap=sparse_bo->backing_capacity?2*sparse_bo->backing_capacity:4;
+        GpuBuffer **wider=IONew(GpuBuffer *,cap);
+        if(!wider)return kIOReturnNoMemory;
+        if(sparse_bo->backing_count)memcpy(wider,sparse_bo->backing,sparse_bo->backing_count*sizeof *wider);
+        if(sparse_bo->backing)IODelete(sparse_bo->backing,GpuBuffer *,sparse_bo->backing_capacity);
+        sparse_bo->backing=wider;sparse_bo->backing_capacity=cap;
+    }
+    sparse_bo->backing[sparse_bo->backing_count++]=backing_bo;
+    ++backing_bo->sparse_pins;
+    *added=true;
+    return kIOReturnSuccess;
 }
 IOReturn GpuDevice::createBo(GpuConnection *c,void *task,const GpuBoCreate &request,GpuBoCreated *out)
 {
@@ -70,27 +101,32 @@ IOReturn GpuDevice::createBo(GpuConnection *c,void *task,const GpuBoCreate &requ
         return request.bytes || request.flags || request.object>UINT32_MAX?kIOReturnBadArgument:
             importSurface(c,task,uint32_t(request.object),out);
     const bool made=request.source==GpuBoNew;
-    const unsigned allowed=made?GpuBoCached|GpuBoNoCpu|GpuBoGpuReadOnly|GpuBoUnbacked:unsigned(GpuBoGpuReadOnly);
+    const unsigned allowed=made?GpuBoCached|GpuBoNoCpu|GpuBoGpuReadOnly|GpuBoUnbacked|GpuBoSparse:unsigned(GpuBoGpuReadOnly);
     if(request.source>GpuBoPages || request.flags&~allowed || !request.bytes || request.bytes>GpuMemoryMaxBytes ||
         (made?request.object!=0:request.object%GpuPageSize || request.bytes%GpuPageSize))return kIOReturnBadArgument;
+    const bool sparse=(request.flags&GpuBoSparse)!=0;
+    if(sparse && (!(request.flags&GpuBoNoCpu) || (request.flags&GpuBoUnbacked) || !config_.prr_page || !config_.prr_page->wired() ||
+        config_.prr_page->bytes()!=GpuPageSize))return kIOReturnBadArgument;
     if(lost())return kIOReturnNotResponding;
     const uint64_t bytes=pageUp(request.bytes);
-    const bool backed=!(request.flags&GpuBoUnbacked),cached=!made || request.flags&GpuBoCached;
+    const bool backed=!sparse && !(request.flags&GpuBoUnbacked),cached=!made || request.flags&GpuBoCached;
     IOReturn status=backed?charge(bytes,c->render_server):kIOReturnSuccess;
     if(status)return status;
     GpuBuffer *b=newBuffer(c);
     if(!b)status=kIOReturnNoMemory;
     else {
-        b->made=made;
+        b->made=made;b->sparse=sparse;b->range.sparse=sparse;
         b->access={ArmSmmu4KRead|(request.flags&GpuBoGpuReadOnly?0u:unsigned(ArmSmmu4KWrite)),cached};
-        status=made?b->memory.create(bytes,config_.output_bits,cached):b->memory.importTask(task,request.object,bytes,config_.output_bits);
+        if(!sparse)
+            status=made?b->memory.create(bytes,config_.output_bits,cached):b->memory.importTask(task,request.object,bytes,config_.output_bits);
         if(!status)status=config_.space->reserve(&b->range,bytes,c->render_server?0:RenderAddresses);
     }
     if(status) {
         if(backed)refund(bytes);
-    } else if(!backed)b->wanted=b->applied=GpuPurge::Empty;
+    } else if(sparse)status=config_.space->fill(&b->range,*config_.prr_page,prrAccess());
+    else if(!backed)b->wanted=b->applied=GpuPurge::Empty;
     else status=back(b);
-    if(!status && made && !(request.flags&GpuBoNoCpu) &&
+    if(!status && made && !sparse && !(request.flags&GpuBoNoCpu) &&
         !(b->cpu=config_.services.map(b->memory.descriptor(),task,cached,&out->cpu)))status=kIOReturnNoMemory;
     if(!status) {
         GpuHeld held(lock_);
@@ -120,7 +156,7 @@ IOReturn GpuDevice::setBoState(GpuConnection *c,const GpuBoState &request,uint32
     const auto state=GpuPurge(request.state);
     const auto buffer=[&] {
         GpuHandleEntry *e=entryLocked(c,request.handle,1u<<GpuHandleEntry::Buffer);
-        return e && e->buffer->made?e->buffer:nullptr;
+        return e && e->buffer->made && !e->buffer->sparse?e->buffer:nullptr;
     };
     uint64_t missing=0,charged=0;                      /* charge() may need pages_ itself */
     IOReturn status;
@@ -133,6 +169,7 @@ IOReturn GpuDevice::setBoState(GpuConnection *c,const GpuBoState &request,uint32
             GpuHeld held(lock_);
             b=buffer();
             if(!b)status=kIOReturnBadArgument;
+            else if(state!=GpuPurge::Keep && b->sparse_pins)status=kIOReturnBusy;
             else if(state==GpuPurge::Keep && b->applied!=GpuPurge::Keep && !charged)missing=b->memory.bytes();
             else {
                 *before=uint32_t(b->wanted);
@@ -140,7 +177,7 @@ IOReturn GpuDevice::setBoState(GpuConnection *c,const GpuBoState &request,uint32
                 if(state!=GpuPurge::Keep && b->applied==GpuPurge::Keep)whenIdleLocked(b);
             }
         }
-        if(missing || !b || b->applied==GpuPurge::Keep)continue;
+        if(missing || !b || status || b->applied==GpuPurge::Keep)continue;
         if(b->memory.purge(state)==GpuPurge::Empty)*before=GpuBoEmpty;
         if(state!=GpuPurge::Keep)b->applied=state;
         else {
@@ -152,6 +189,79 @@ IOReturn GpuDevice::setBoState(GpuConnection *c,const GpuBoState &request,uint32
     } while(missing);
     if(charged)refund(charged);
     a830CallEnter(sweeper_);
+    return status;
+}
+
+IOReturn GpuDevice::bindSparse(GpuConnection *c,const void *input,size_t bytes)
+{
+    if(!config_.prr_page || !config_.prr_page->wired() || config_.prr_page->bytes()!=GpuPageSize)return kIOReturnUnsupported;
+    if(lost())return kIOReturnNotResponding;
+    if(bytes<sizeof(GpuBoSparseBind) || bytes>GpuMaxInput)return kIOReturnBadArgument;
+    GpuBoSparseBind hdr{};
+    memcpy(&hdr,input,sizeof hdr);
+    enum : uint32_t {MaxOps=(GpuMaxInput-sizeof(GpuBoSparseBind))/sizeof(GpuSparseBindOp)};
+    if(!hdr.count || hdr.count>MaxOps || hdr.flags || bytes!=sizeof hdr+size_t(hdr.count)*sizeof(GpuSparseBindOp))
+        return kIOReturnBadArgument;
+    struct Resolved {uint64_t dst_offset,bytes,src_offset;GpuBuffer *src;};
+    Resolved ops[MaxOps];
+    GpuBuffer *newly_pinned[MaxOps];
+    size_t newly_pinned_count=0;
+    GpuHeld pages(pages_);                             /* keeps dst and every src wired and alive through remap + TLBSYNC */
+    GpuBuffer *dst=nullptr;
+    {
+        GpuHeld held(lock_);
+        if(c->closed)return kIOReturnAborted;
+        GpuHandleEntry *de=entryLocked(c,hdr.bo,1u<<GpuHandleEntry::Buffer);
+        if(!de || !de->buffer->sparse || de->buffer->closed || !de->buffer->range.mapped)return kIOReturnBadArgument;
+        dst=de->buffer;
+        const auto *raw=static_cast<const uint8_t *>(input)+sizeof hdr;
+        IOReturn status=kIOReturnSuccess;
+        for(uint32_t i=0;i<hdr.count;++i) {
+            GpuSparseBindOp op{};
+            memcpy(&op,raw+size_t(i)*sizeof op,sizeof op);
+            if(!op.bytes || (op.dst_offset|op.bytes)%GpuPageSize || op.dst_offset>dst->range.bytes ||
+                op.bytes>dst->range.bytes-op.dst_offset) {status=kIOReturnBadArgument;break;}
+            GpuBuffer *src=nullptr;
+            if(op.src_bo) {
+                GpuHandleEntry *se=entryLocked(c,op.src_bo,1u<<GpuHandleEntry::Buffer);
+                if(!se || !se->buffer->made || se->buffer->sparse || se->buffer->closed ||
+                    se->buffer->applied!=GpuPurge::Keep || !se->buffer->memory.wired()) {status=kIOReturnBadArgument;break;}
+                src=se->buffer;
+                if(op.src_offset%GpuPageSize || op.src_offset>src->memory.bytes() ||
+                    op.bytes>src->memory.bytes()-op.src_offset) {status=kIOReturnBadArgument;break;}
+                bool added=false;
+                status=pinBackingLocked(dst,src,&added);
+                if(status)break;
+                if(added)newly_pinned[newly_pinned_count++]=src;
+            } else if(op.src_offset) {
+                status=kIOReturnBadArgument;break;
+            }
+            ops[i]={op.dst_offset,op.bytes,op.src_offset,src};
+        }
+        if(status) {
+            for(size_t i=0;i<newly_pinned_count;++i) {
+                --newly_pinned[i]->sparse_pins;
+                --dst->backing_count;
+            }
+            return status;
+        }
+    }
+    uint64_t min_iova=UINT64_MAX,max_end=0;
+    IOReturn status=kIOReturnSuccess;
+    for(uint32_t i=0;i<hdr.count;++i) {
+        const Resolved &r=ops[i];
+        if(r.src) {
+            const GpuAccess acc={dst->access.permissions&r.src->access.permissions,r.src->access.cached};
+            status=config_.space->remap(&dst->range,r.dst_offset,r.bytes,r.src->memory,r.src_offset,acc,true);
+        } else {
+            status=config_.space->remapZero(&dst->range,r.dst_offset,r.bytes,*config_.prr_page,prrAccess(),true);
+        }
+        if(status)break;
+        const uint64_t lo=dst->range.iova+r.dst_offset,hi=lo+r.bytes;
+        if(lo<min_iova)min_iova=lo;
+        if(hi>max_end)max_end=hi;
+    }
+    if(min_iova<max_end)config_.space->flushSubrange(min_iova,max_end-min_iova);
     return status;
 }
 
@@ -296,11 +406,17 @@ bool GpuDevice::giveBack()
     GpuSurface *gone=nullptr,*cold=nullptr;
     {
         GpuHeld held(lock_);
-        for(GpuConnection *c=connections_;c && !b;c=c->next)if(c->idle && c->idle->after<=doneUpTo(c)) {
-            b=c->idle;
-            c->idle=b->next;
-            if(!c->idle)c->idle_last=&c->idle;
-            b->queued=false;
+        for(GpuConnection *c=connections_;c && !b;c=c->next) {
+            for(GpuBuffer **at=&c->idle;*at;) {
+                GpuBuffer *cand=*at;
+                if(cand->after>doneUpTo(c))break;
+                if(cand->sparse_pins) {at=&cand->next;continue;}
+                b=cand;
+                *at=b->next;
+                if(!*at)c->idle_last=at;
+                b->queued=false;
+                break;
+            }
         }
         if(!b)for(GpuSurface **at=&surfaces_;*at;at=&(*at)->next) {
             GpuSurface *s=*at;

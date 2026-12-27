@@ -37,7 +37,7 @@ struct NativeAdrenoGpuContextConfig {
     uint16_t sid,lpac_sid;          /* 0, 1 */
 };
 class NativeAdrenoGpuContext final {
-    GpuMemory zeros_,buffers_[GpuBufferCount];         /* zeros_: TTBR1's table and what null reads */
+    GpuMemory zeros_,prr_,buffers_[GpuBufferCount];    /* zeros_: TTBR1's table and null; prr_: sparse PRR/zero page */
     GpuRange ranges_[GpuBufferCount],null_,gmem_;
     NativeAdrenoSmmuContext smmu_;
     GpuSpace space_;
@@ -52,6 +52,8 @@ public:
     /* physical, bytes, iova and the CPU (write-combined) view of every kernel buffer, only after Ready. */
     IOReturn buffers(NativeAdrenoGpuBuffer out[GpuBufferCount]) const;
     GpuSpace &space() {return space_;}
+    const GpuMemory &prrPage() const {return prr_;}
+    uint64_t prrPhysical() const {return prr_.wired() && prr_.spanCount()?prr_.spans()[0].physical:0;}
     unsigned outputBits() const {return output_bits_;}
 };
 #endif

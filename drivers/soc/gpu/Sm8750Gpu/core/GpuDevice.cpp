@@ -545,6 +545,9 @@ size_t GpuDevice::describe(char *out,size_t size)
         static_cast<unsigned long long>(wired_>>20),static_cast<unsigned long long>(config_.info.budget_bytes>>20),surfaces,wired,
         static_cast<unsigned long long>(surface_bytes_>>20),static_cast<unsigned long long>(config_.space->tableBytes()>>10),faults_,
         lost_?", LOST":"");
+    if(config_.prr_page)
+        line("sparse prr active=%u rb=%#llx actlr=%#x\n",config_.prr_active?1u:0u,
+            static_cast<unsigned long long>(config_.prr_readback),config_.prr_actlr);
     const auto times=[&](const char *what,GpuTimes &t) {
         const uint32_t *n=t.counts;
         line("%s: %u under 50 us, %u under 200, %u under 1000, %u under 5000, %u longer; longest since the last look %u us\n",what,n[0],n[1],n[2],

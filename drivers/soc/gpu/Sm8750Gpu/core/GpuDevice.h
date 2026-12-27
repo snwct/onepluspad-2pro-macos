@@ -37,6 +37,10 @@ struct GpuDeviceConfig {
     GpuInfo info;                                      /* page is the connection's */
     unsigned output_bits;
     uint64_t render_reserve;                           /* what of the budget only the render server may take */
+    const GpuMemory *prr_page=nullptr;                 /* one wired zeroed 4 KiB page for sparse unmapped tiles */
+    bool prr_active=false;                             /* hardware SMMU PRR registers + ACTLR.PRR latched */
+    uint64_t prr_readback=0;                           /* diagnostic: PRR_CFG_{L,U}ADDR readback */
+    uint32_t prr_actlr=0;                              /* diagnostic: CB0 ACTLR readback */
 };
 
 struct GpuBuffer {
@@ -46,8 +50,12 @@ struct GpuBuffer {
     GpuAccess access{};
     IOMemoryMap *cpu=nullptr;
     bool made=false;                                   /* the driver's pages, not a task's */
+    bool sparse=false;                                 /* virtual sparse range backed via GpuMethodBoSparseBind */
     GpuPurge wanted=GpuPurge::Keep,applied=GpuPurge::Keep;
     bool closed=false,queued=false;                    /* queued: on its connection's idle list */
+    uint32_t sparse_pins=0;                            /* non-sparse: live sparse BOs referencing this backing BO */
+    GpuBuffer **backing=nullptr;                       /* sparse: unique backing BOs pinned until destroy() */
+    size_t backing_count=0,backing_capacity=0;
     uint64_t after=0;                                  /* idle once the jobs up to this one are done */
     GpuBuffer *next=nullptr;
 };
@@ -131,6 +139,7 @@ public:
     void info(const GpuConnection *c,GpuInfo *out) const {*out=config_.info;out->budget_bytes-=keptFrom(c->render_server);}
     IOReturn createBo(GpuConnection *,void *task,const GpuBoCreate &,GpuBoCreated *);
     IOReturn setBoState(GpuConnection *,const GpuBoState &,uint32_t *before);
+    IOReturn bindSparse(GpuConnection *,const void *input,size_t bytes);
     IOReturn createQueue(GpuConnection *,GpuQueueCreated *);
     IOReturn createEvent(GpuConnection *,GpuTimeline *shared,uint64_t initial,GpuEventCreated *);
     GpuTimeline *copyEvent(GpuConnection *,uint64_t handle);                  /* retained; null unless it is an Event */
@@ -201,6 +210,8 @@ private:
     void whenIdleLocked(GpuBuffer *);
     uint64_t doneUpTo(const GpuConnection *c) const {return c->first?c->first->serial-1:c->submitted;}
     GpuBuffer *newBuffer(GpuConnection *);
+    GpuAccess prrAccess() const {return {ArmSmmu4KRead|(config_.prr_active?unsigned(ArmSmmu4KWrite):0u),false};}
+    IOReturn pinBackingLocked(GpuBuffer *sparse_bo,GpuBuffer *backing_bo,bool *added);
     IOReturn back(GpuBuffer *);                        /* wires and maps; the bytes are charged */
     void unback(GpuBuffer *);
     void destroy(GpuBuffer *);

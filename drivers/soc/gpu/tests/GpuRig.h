@@ -20,7 +20,7 @@ IOReturn GpuCacheSetWriteCombined(const GpuSpan *,size_t,bool) {return kIOReturn
 class Rig {
     enum : uint64_t {Cb=0x20000,RingIova=0x200000,MemptrsIova=0x300000,Asid=1};
     NativeAdrenoSmmuContext smmu_;
-    GpuMemory ring_memory_,memptrs_memory_;
+    GpuMemory ring_memory_,memptrs_memory_,prr_memory_;
     GpuRange ring_range_,memptrs_range_;
     std::map<uint64_t,uint64_t> tlb_;                  /* page -> physical */
     uint64_t root_=0;
@@ -101,7 +101,7 @@ public:
         CHECK(!space.prepare({39,36,UINT64_C(1)<<39,GpuPoolStart,UINT64_C(1)<<39},&root));
         CHECK(!smmu_.prepare(root,0,Asid,36,39) && !smmu_.program(&programmer_,&stream,1) && !smmu_.attach());
         CHECK(!space.attach(smmu_.binding()));
-        CHECK(!ring_memory_.allocate(0x8000,36,true) && !memptrs_memory_.allocate(Page,36,true));
+        CHECK(!ring_memory_.allocate(0x8000,36,true) && !memptrs_memory_.allocate(Page,36,true) && !prr_memory_.allocate(Page,36,true));
         CHECK(!space.reserveAt(&ring_range_,RingIova,0x8000) && !space.map(&ring_range_,ring_memory_,{ArmSmmu4KRead|ArmSmmu4KPrivileged,false}));
         CHECK(!space.reserveAt(&memptrs_range_,MemptrsIova,Page) &&
             !space.map(&memptrs_range_,memptrs_memory_,{ArmSmmu4KRead|ArmSmmu4KWrite|ArmSmmu4KPrivileged,false}));
@@ -115,6 +115,8 @@ public:
             }});
         GpuDeviceConfig config{};
         config.ring=&ring;config.space=&space;config.output_bits=36;config.render_reserve=reserve;
+        config.prr_page=&prr_memory_;config.prr_active=true;
+        config.info.flags=GpuInfoCached|GpuInfoSparse|GpuInfoSparsePrr;
         config.info.budget_bytes=budget;config.info.max_bo_bytes=GpuMemoryMaxBytes;config.info.chip_id=0x44050001;
         config.services={this,acquire,releasePower,[](void *c) {return !self(c)->asleep;},[](void *c) {++self(c)->placed;},
             [](void *c) {return self(c)->polled;},[](void *c) {++self(c)->ring_failures;},
@@ -127,6 +129,7 @@ public:
 
     /* ---- the machine */
 
+    uint64_t prrPhysical() const {return prr_memory_.spans()[0].physical;}
     /* The physical address the GPU reaches at iova: from the TLB, else the walk; 0 for a fault. */
     uint64_t reach(uint64_t iova,bool write=false)
     {
@@ -282,6 +285,14 @@ struct Client {
         std::memcpy(bytes.data(),&head,sizeof head);
         if(!points.empty())std::memcpy(bytes.data()+sizeof head,points.data(),points.size()*sizeof(GpuPoint));
         return rig.device.wait(c,bytes.data(),bytes.size());
+    }
+    IOReturn bindSparse(uint64_t bo,std::vector<GpuSparseBindOp> ops,uint32_t flags=0)
+    {
+        const GpuBoSparseBind head={bo,uint32_t(ops.size()),flags};
+        std::vector<uint8_t> bytes(sizeof head+ops.size()*sizeof(GpuSparseBindOp));
+        std::memcpy(bytes.data(),&head,sizeof head);
+        if(!ops.empty())std::memcpy(bytes.data()+sizeof head,ops.data(),ops.size()*sizeof(GpuSparseBindOp));
+        return rig.device.bindSparse(c,bytes.data(),bytes.size());
     }
     uint64_t slot(uint32_t n) const {return page->slots[n];}
 };

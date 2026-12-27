@@ -1320,6 +1320,7 @@ IOReturn stageSmmu(Adreno830Device *d,Adreno830Failure *f)
     }
     if((r=d->gpu_context.buffers(d->buffers))!=kIOReturnSuccess)
         return refuse(f,A830S3StepContext+A830S3Cb0,A830ReasonNoMemory,NativeAdrenoGpuContext::Ready,r,0,r);
+    (void)d->smmu.configurePrr(d->gpu_context.prrPhysical());
     /* 4.5.6: CP_SMMU_APERTURE for CB0, recorded only: on the S3 page (" AP<state>"), in one note per boot ("gpu aperture <state>
      * x0=<x0>"). */
     adreno830_status_step(A830S3StepAperture);
@@ -1826,7 +1827,7 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
     const Adreno830Board *b=d->board;
     adreno830_status_step(A830S9StepPublish);
     GpuInfo info{};
-    info.chip_id=b->chip_id;info.flags=GpuInfoCached;
+    info.chip_id=b->chip_id;info.flags=GpuInfoCached|GpuInfoSparse|(d->smmu.prrActive()?GpuInfoSparsePrr:0u);
     info.gmem_base=A830_GMEM_BASE;info.gmem_bytes=A830_GMEM_BYTES;info.uche_trap_base=A830_UCHE_TRAP_ADDR;
     info.highest_bank_bit=b->highest_bank_bit;info.ubwc_swizzle=A830_UBWC_SWIZZLE;info.ubwc_version=b->ubwc_mode;
     info.macrotile_mode=A830_UBWC_MACROTILE_MODE;
@@ -1835,6 +1836,8 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
     GpuDeviceConfig config{};
     config.ring=&d->ring;config.space=&d->gpu_context.space();config.info=info;config.output_bits=d->gpu_context.outputBits();
     config.render_reserve=uint64_t(b->render_reserve_mib)<<20;
+    config.prr_page=&d->gpu_context.prrPage();config.prr_active=d->smmu.prrActive();
+    config.prr_readback=d->smmu.prrReadback();config.prr_actlr=d->smmu.prrActlrRead();
     config.services={nullptr,gpuAcquire,gpuRelease,gpuReady,gpuPlaced,gpuPolled,gpuRingFailed,boot_progress_gpu_event,
                      nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr};
     A830ClockPair clocks{};

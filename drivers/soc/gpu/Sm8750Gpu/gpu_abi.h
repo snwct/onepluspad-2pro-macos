@@ -19,6 +19,7 @@ enum GpuMethod {               /* input -> output */
     GpuMethodWait,             /* GpuWait and its points -> none; Success, Timeout (also early, when a signal interrupts the thread), or
                                 * Aborted when the connection closes or the GPU is lost */
     GpuMethodClose,            /* GpuHandle -> none */
+    GpuMethodBoSparseBind,     /* GpuBoSparseBind and GpuSparseBindOp[count] -> none */
     GpuMethodCount
 };
 enum { GpuMaxInput = 4096 };   /* what IOKit copies inline */
@@ -46,7 +47,11 @@ struct GpuInfo {
     uint32_t ubwc_swizzle, ubwc_version, macrotile_mode, zero;
     uint64_t max_bo_bytes, budget_bytes;             /* budget: recommendedMaxWorkingSetSize */
 };
-enum { GpuInfoCached = 1 };                          /* GpuBoCached is available: always, on this GPU */
+enum {
+    GpuInfoCached = 1,                               /* GpuBoCached is available: always, on this GPU */
+    GpuInfoSparse = 2,                               /* GpuBoSparse and GpuMethodBoSparseBind are available */
+    GpuInfoSparsePrr = 4                             /* hardware SMMU PRR zero-read/write-drop is active */
+};
 
 enum GpuBoSource {
     GpuBoNew,                                        /* zeroed pages; object is zero */
@@ -60,8 +65,10 @@ enum {
     GpuBoCached = 1,                                 /* New: CPU write-back and the GPU snoops. Otherwise CPU write-combined */
     GpuBoNoCpu = 2,                                  /* New: no CPU mapping */
     GpuBoGpuReadOnly = 4,                            /* New, Pages */
-    GpuBoUnbacked = 8                                /* New: an address only, in state Empty (memoryless, purgeable). Its CPU mapping,
+    GpuBoUnbacked = 8,                               /* New: an address only, in state Empty (memoryless, purgeable). Its CPU mapping,
                                                       * unless NoCpu, may be used once it is backed */
+    GpuBoSparse = 16                                 /* New + NoCpu: sparse VA range initially bound to the shared PRR/zero page;
+                                                      * subranges are bound/unbound via GpuMethodBoSparseBind */
 };
 struct GpuBoCreate { uint64_t object, bytes; uint32_t source, flags; };
 /* cpu is zero for NoCpu, Surface and Pages. iova is 64 KiB aligned, except that a surface keeps its offset within a page, and no object
@@ -92,10 +99,16 @@ struct GpuSubmitted { uint64_t value; };             /* the queue's value once t
 enum { GpuWaitAny = 1 };
 struct GpuWait { uint64_t deadline; uint32_t count, flags; };        /* mach_absolute_time, UINT64_MAX for none; then GpuPoint[count] */
 
+/* Followed by GpuSparseBindOp[count]. Each op maps [dst_offset, dst_offset + bytes) of sparse `bo` to [src_offset, src_offset + bytes)
+ * of wired backing `src_bo` (when src_bo != 0), or unmaps it back to the shared PRR/zero page (when src_bo == 0 && src_offset == 0). */
+struct GpuBoSparseBind { uint64_t bo; uint32_t count, flags; };
+struct GpuSparseBindOp { uint64_t dst_offset, bytes, src_bo, src_offset; };
+
 #ifdef __cplusplus
 static_assert(sizeof(GpuPage) == GpuPageBytes);
 static_assert(sizeof(GpuInfo) == 72 && sizeof(GpuBoCreate) == 24 && sizeof(GpuBoCreated) == 32 && sizeof(GpuBoState) == 16);
 static_assert(sizeof(GpuQueueCreated) == 16 && sizeof(GpuEventCreate) == 16 && sizeof(GpuEventCreated) == 16);
 static_assert(sizeof(GpuSubmit) == 16 && sizeof(GpuIb) == 16 && sizeof(GpuSurfaceUse) == 16 && sizeof(GpuWait) == 16);
+static_assert(sizeof(GpuBoSparseBind) == 16 && sizeof(GpuSparseBindOp) == 32);
 #endif
 #endif

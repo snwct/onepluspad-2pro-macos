@@ -141,7 +141,7 @@ IOReturn AGXDeviceUserClient::call(uint32_t method,const void *in,uint32_t in_by
     static const struct {uint16_t in,out;} sizes[GpuMethodCount]={
         {0,sizeof(GpuInfo)},{sizeof(GpuBoCreate),sizeof(GpuBoCreated)},{sizeof(GpuBoState),sizeof(GpuBoState)},{0,sizeof(GpuQueueCreated)},
         {sizeof(GpuEventCreate),sizeof(GpuEventCreated)},{sizeof(GpuHandle),sizeof(GpuPort)},{sizeof(GpuPoint),0},
-        {Arrays,sizeof(GpuSubmitted)},{Arrays,0},{sizeof(GpuHandle),0}};
+        {Arrays,sizeof(GpuSubmitted)},{Arrays,0},{sizeof(GpuHandle),0},{Arrays,0}};
     if(method>=GpuMethodCount)return kIOReturnUnsupported;
     if((sizes[method].in!=Arrays && in_bytes!=sizes[method].in) || out_bytes!=sizes[method].out)return kIOReturnBadArgument;
     const auto request=[in]<class T>(T *v) {memcpy(v,in,sizeof *v);};
@@ -207,11 +207,13 @@ IOReturn AGXDeviceUserClient::call(uint32_t method,const void *in,uint32_t in_by
         return status?status:reply(submitted);
     }
     case GpuMethodWait: return gDevice->wait(connection_,in,in_bytes);
-    default: {
+    case GpuMethodClose: {
         GpuHandle object;
         request(&object);
         return gDevice->closeHandle(connection_,object.handle);
     }
+    case GpuMethodBoSparseBind: return gDevice->bindSparse(connection_,in,in_bytes);
+    default: return kIOReturnUnsupported;
     }
 }
 

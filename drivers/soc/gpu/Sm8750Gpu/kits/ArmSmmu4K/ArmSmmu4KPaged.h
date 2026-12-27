@@ -123,6 +123,10 @@ void ArmSmmu4KPagedCancel(ArmSmmu4KPagedSpace *,ArmSmmu4KPagedReservation *);
  * Capacity (the reservation is short). After writes started: BadRange with plan->rolled_back, IoError (poisoned). */
 ArmSmmu4KStatus ArmSmmu4KPagedMap(ArmSmmu4KPagedSpace *,ArmSmmu4KPagedReservation *,uint64_t iova,uint64_t bytes,
     const ArmSmmu4KPagedRuns *,const ArmSmmu4KPagedAttrs *,ArmSmmu4KPagedPlan *);
+/* Replace leaves of an already-mapped range [iova, iova + bytes) in place (no table allocation; StateMismatch before any write
+ * when any target leaf is invalid). Publishes each changed L3 table and returns the TLB plan (Pages or Asid). */
+ArmSmmu4KStatus ArmSmmu4KPagedRemap(ArmSmmu4KPagedSpace *,uint64_t iova,uint64_t bytes,
+    const ArmSmmu4KPagedRuns *,const ArmSmmu4KPagedAttrs *,ArmSmmu4KPagedPlan *);
 /* Unmap an exactly mapped range (StateMismatch before any write when a leaf is invalid or, with expect, has other attribute bits).
  * Up to capacity emptied tables are unlinked into retired (physical addresses). */
 ArmSmmu4KStatus ArmSmmu4KPagedUnmap(ArmSmmu4KPagedSpace *,uint64_t iova,uint64_t bytes,const ArmSmmu4KPagedAttrs *expect,
