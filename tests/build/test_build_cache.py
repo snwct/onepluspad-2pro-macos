@@ -534,9 +534,19 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         board_path.write_text(original)
         base_digests = recipe_digests()
-        modes = plistlib.loads((self.root / 'display-override.plist').read_bytes())['scale-resolutions']
+        override = plistlib.loads((self.root / 'display-override.plist').read_bytes())
+        modes = override['scale-resolutions']
         self.assertEqual([struct.unpack('>II', m) for m in modes],
                          [(3816, 2700), (3392, 2400), (2968, 2100), (2544, 1800), (2120, 1500)])
+        self.assertAlmostEqual(override['DisplayRedPointX'], 0.680)
+        self.assertAlmostEqual(override['DisplayRedPointY'], 0.320)
+        self.assertAlmostEqual(override['DisplayGreenPointX'], 0.265)
+        self.assertAlmostEqual(override['DisplayGreenPointY'], 0.690)
+        self.assertAlmostEqual(override['DisplayBluePointX'], 0.150)
+        self.assertAlmostEqual(override['DisplayBluePointY'], 0.060)
+        self.assertAlmostEqual(override['DisplayWhitePointX'], 0.3127)
+        self.assertAlmostEqual(override['DisplayWhitePointY'], 0.3290)
+        self.assertAlmostEqual(override['DisplayWhiteGamma'], 2.2)
         board_path.write_text(original.replace('[1908, 1350], ', ''))
         s = snap()
         digests = recipe_digests()

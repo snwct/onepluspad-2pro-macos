@@ -4069,7 +4069,9 @@ bool NativeGopDisplay::createDisplayAttributes()
         // QuartzCore (AppleDisplay::update_display_limits) defaults IOMFBSupportsICC to true when absent;
         // neither NativeGopDisplay nor Sm8750Dpu implements IOMFB per-layer ICC LUT/matrix hooks yet.
         setProperty("IOMFBSupportsICC", kOSBooleanFalse);
-        char uuid[37] = "4E474F50-4449-5350-0000-000000008750";
+        // Group-3 segment encodes kColorProfileRevision (0000 = legacy sRGB, 0001 = IORegistry P3 only,
+        // 0002 = DisplayProductID-8750 P3 chromaticity keys) to invalidate stale Color LCD-<IOMFBUUID>.icc caches.
+        char uuid[37] = "4E474F50-4449-5350-0002-000000008750";
         if (isExternal())
             gopexternal::uuid(fExternal, uuid);
         setProperty("IOMFBUUID", uuid);

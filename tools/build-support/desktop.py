@@ -143,14 +143,30 @@ def driver_firmware():
 
 
 def display_override(work):
-    """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
-    driver publishes. Each mode is the 2x backing of one size, two big-endian 32-bit numbers."""
-    hidpi = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG']['display']['hidpi']
+    """The built-in panel's HiDPI modes and Display P3 chromaticity from board.toml, in the override file macOS reads
+    for the display identity the driver publishes. Each mode is the 2x backing of one size, two big-endian 32-bit numbers.
+    CoreDisplay/ColorSync reads Display*Point{X,Y} from this override when synthesizing the factory Color LCD ICC profile."""
+    display = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG']['display']
+    panel = display['panel']
+    hidpi = display['hidpi']
     vendor, product = hidpi['vendor_id'], hidpi['product_id']
     modes = [struct.pack('>II', 2 * w, 2 * h) for w, h in hidpi['logical_sizes']]
+    override = {'DisplayVendorID': vendor, 'DisplayProductID': product, 'IOGFlags': 4, 'scale-resolutions': modes}
+    chroma = panel.get('chromaticity')
+    if chroma:
+        override.update({
+            'DisplayRedPointX': float(chroma['red'][0]),
+            'DisplayRedPointY': float(chroma['red'][1]),
+            'DisplayGreenPointX': float(chroma['green'][0]),
+            'DisplayGreenPointY': float(chroma['green'][1]),
+            'DisplayBluePointX': float(chroma['blue'][0]),
+            'DisplayBluePointY': float(chroma['blue'][1]),
+            'DisplayWhitePointX': float(chroma['white'][0]),
+            'DisplayWhitePointY': float(chroma['white'][1]),
+            'DisplayWhiteGamma': 2.2,
+        })
     source = work / 'display-override.plist'
-    source.write_bytes(plistlib.dumps({'DisplayVendorID': vendor, 'DisplayProductID': product, 'IOGFlags': 4,
-                                       'scale-resolutions': modes}))
+    source.write_bytes(plistlib.dumps(override))
     return source, f'Library/Displays/Contents/Resources/Overrides/DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}'
 
 
