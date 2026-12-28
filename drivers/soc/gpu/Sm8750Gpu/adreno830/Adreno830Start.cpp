@@ -68,6 +68,11 @@ static A830IdleConfig gIdle;   /* sm8750-gpu-idle and its knobs (the board's), f
 /* The kernel-wide secure-call lock (UniXNU-piano package/include/Sm8750ScmLock.h): the board takes (1) and gives (0) one hold; a
  * no-op without the board (the host tests). Held around every yielding SCM request and once around the ZAP's PAS sequence. */
 extern "C" __attribute__((weak)) void adreno830_board_scm_hold(int) {}
+/* CPU exit-latency QoS hooks (board/Sm8750GpuCpuQos.h): no-op without the board (host tests). */
+extern "C" __attribute__((weak)) void adreno830_board_gpu_submitted(void) {}
+extern "C" __attribute__((weak)) void adreno830_board_gpu_retired(void) {}
+extern "C" __attribute__((weak)) void adreno830_board_gpu_quiesce(void) {}
+extern "C" __attribute__((weak)) void adreno830_board_gpu_resume(void) {}
 
 /* An A830Irq window the bring-up trace forwards to (A830Trace.h): the window as bound, and its id for the lines. */
 struct A830TraceMmio {A830Mmio raw;unsigned window;};
@@ -1657,7 +1662,11 @@ void hookGmuFault(void *,uint16_t reason,uint32_t info,uint32_t ao)
     const uint8_t cause=(ao&1u) && reason!=A830ReasonF2hError?A830FaultGmuWatchdog:A830FaultGmu;
     g830.recovery.report(cause,uint64_t(info)|uint64_t(ao)<<32);
 }
-void irqRetire(void *,uint32_t) {g830.gpu.retired();}
+void irqRetire(void *,uint32_t)
+{
+    g830.gpu.retired();
+    adreno830_board_gpu_retired();
+}
 void irqSmmuSnapshot(void *,uint32_t *fsr,uint64_t *far)
 {
     const uint64_t cb=g830.smmu.contextOffset(g830.board->cb_gpu);
@@ -1756,6 +1765,7 @@ void gpuPlaced(void *)
 {
     adreno830_status_add64(&adreno830_status.submits,1);
     adreno830_dcvs_submit();
+    adreno830_board_gpu_submitted();
 }
 bool gpuPolled(void *) {return g830.fence.polling();}
 void gpuRingFailed(void *)
@@ -2056,6 +2066,7 @@ IOReturn opPrepareCxCollapse(void *)
 IOReturn opRsccSleep(void *)
 {
     TraceScope scope("rsccSleep");
+    adreno830_board_gpu_quiesce();
     return scope.end(g830.gmu.rsccSleep());
 }
 IOReturn opOobSet(void *) {uint32_t ack=0;return g830.gmu.oobSet(&ack);}
@@ -2076,6 +2087,7 @@ IOReturn opCpStart(void *,uint16_t *step)
         return scope.end(r);
     }
     g830.fence.wakeAll();
+    adreno830_board_gpu_resume();
     return scope.end(kIOReturnSuccess);
 }
 IOReturn opSecureResume(void *,uint16_t *step)
@@ -2110,7 +2122,7 @@ uint32_t opRetired(void *) {return g830.rings.retired();}
 void ropGate(void *,uint8_t gate)
 {
     if(gate==A830GateRecovering) {traceRecoveryGate(gate);g830.gpu.halt(true);return;}
-    if(gate==A830GateLost)g830.gpu.lose();
+    if(gate==A830GateLost) {g830.gpu.lose();adreno830_board_gpu_quiesce();}
     else {g830.gpu.halt(false);g830.irq.kickRetire();}
     traceRecoveryGate(gate);
 }
@@ -2397,6 +2409,7 @@ uint32_t adreno830_ddr_kbps(unsigned level)
 }
 const Adreno830Failure *adreno830_last_failure(void) {return &g830.failure;}
 bool adreno830_running(void) {return __atomic_load_n(&g830.running,__ATOMIC_ACQUIRE);}
+extern "C" bool adreno830_gpu_busy(void) {return g830.rings.submitted()!=g830.rings.retired();}
 
 /* ===== UniXNU-piano: the system suspend (A830Suspend.h, sm8750-gpu-suspend=1) ================================================= */
 namespace {
@@ -2440,6 +2453,7 @@ extern "C" int32_t adreno830_suspend_gpu(A830SuspendReport *report)
     r->alreadyAsleep=info.alreadyAsleep;
     r->cxCollapsed=result==kIOReturnSuccess && !g830.power_state.cxOn() && !(info.warnings&Sm8750GpuOffCxStillOn);
     r->powerPhase=g830.power_state.phase();
+    if(result==kIOReturnSuccess)adreno830_board_gpu_quiesce();
     reportVotes(r,false);reportVotes(r,true);
     return result;
 }
@@ -2505,6 +2519,7 @@ extern "C" int32_t adreno830_resume_gpu(bool wake,A830SuspendReport *report)
     if(!g830.power_bound) {r->result=kIOReturnNotReady;return r->result;}
     uint32_t us=0;
     r->result=g830.power_state.resume(wake,&us);
+    if(r->result==kIOReturnSuccess)adreno830_board_gpu_resume();
     g830.irq.kickRetire();     /* what was submitted while the gate was shut */
     r->wakeUs=us;
     r->cx=gCxWake;

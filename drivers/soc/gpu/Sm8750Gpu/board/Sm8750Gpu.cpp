@@ -75,8 +75,13 @@ ErhaiTraceRing erhai_trace_gpu={0,32768,0,nullptr};
 #include "A830RsccSnap.h"
 #include "A830PowerState.h"
 #include "Sm8750GpuCeiling.h"
+#include "Sm8750GpuCpuQos.h"
 #include "Sm8750GpuIdle.h"
 #include "Sm8750GpuSysctl.h"
+
+extern "C" int sm8750_cpuidle_latency_hold(uint32_t max_exit_us);
+extern "C" void sm8750_cpuidle_latency_release(int handle);
+extern "C" bool adreno830_gpu_busy(void);
 
 extern "C" uint64_t gPhysBase,gPhysSize,gDramBase;
 #include <Sm8750DisplayFollow.h>
@@ -544,6 +549,59 @@ extern "C" void adreno830_board_scm_hold(int take)
 {
   if (take) sm8750_scm_kernel_take(&gScmLock);
   else sm8750_scm_kernel_give(&gScmLock);
+}
+
+// CPU exit-latency QoS hold while GPU submissions are in flight (Sm8750GpuCpuQos.h; matches NativeUfs.cpp).
+namespace {
+sm8750gpu::GpuCpuQos gCpuQos;
+IOLock *gCpuQosLock;
+thread_call_t gCpuQosCall;
+
+struct XnuGpuCpuQosPort {
+  uint64_t now() { return mach_absolute_time(); }
+  uint64_t ticks(uint32_t us)
+  {
+    uint64_t abs = 0;
+    clock_interval_to_absolutetime_interval(us, kMicrosecondScale, &abs);
+    return abs;
+  }
+  int hold(uint32_t limitUs) { return sm8750_cpuidle_latency_hold(limitUs); }
+  void release(int handle) { sm8750_cpuidle_latency_release(handle); }
+  bool busy() { return adreno830_gpu_busy(); }
+  void arm(uint64_t delayTicks)
+  {
+    if (gCpuQosCall) thread_call_enter_delayed(gCpuQosCall, mach_absolute_time() + delayTicks);
+  }
+  void cancel()
+  {
+    if (gCpuQosCall) thread_call_cancel(gCpuQosCall);
+  }
+  void lock() { IOLockLock(gCpuQosLock); }
+  void unlock() { IOLockUnlock(gCpuQosLock); }
+};
+XnuGpuCpuQosPort gCpuQosPort;
+
+void gpuCpuQosTimerFn(thread_call_param_t, thread_call_param_t)
+{
+  if (gCpuQosLock) sm8750gpu::gpuCpuQosTimer(gCpuQosPort, gCpuQos);
+}
+}  // namespace
+
+extern "C" void adreno830_board_gpu_submitted(void)
+{
+  if (gCpuQosLock && gCpuQosCall) sm8750gpu::gpuCpuQosSubmit(gCpuQosPort, gCpuQos);
+}
+extern "C" void adreno830_board_gpu_retired(void)
+{
+  if (gCpuQosLock && gCpuQosCall) sm8750gpu::gpuCpuQosRetired(gCpuQosPort, gCpuQos);
+}
+extern "C" void adreno830_board_gpu_quiesce(void)
+{
+  if (gCpuQosLock && gCpuQosCall) sm8750gpu::gpuCpuQosQuiesce(gCpuQosPort, gCpuQos);
+}
+extern "C" void adreno830_board_gpu_resume(void)
+{
+  if (gCpuQosLock && gCpuQosCall) sm8750gpu::gpuCpuQosResume(gCpuQosPort, gCpuQos);
 }
 
 // The WCN7860 PMU's shared rails (package/include/Sm8750WcnRails.h, docs/drivers/bluetooth.md §7.1): the state and lock words of the
@@ -1327,6 +1385,8 @@ bool Sm8750Gpu::start(IOService *provider)
     sm8750_a830_note("fault test: machdep.sm8750_gpu_fault_test (root, test only) reports a hang to the recovery");
   }
   gCeilingLock = IOLockAlloc();
+  gCpuQosLock = IOLockAlloc();
+  gCpuQosCall = thread_call_allocate_with_priority(gpuCpuQosTimerFn, nullptr, THREAD_CALL_PRIORITY_KERNEL);
   registerGpuControls();
   setProperty("sm8750-gpu-ceiling-clients", sm8750gpu::kCeilingClients, 32);   // docs/policy.md §5.3: one slot per caller
   suspendConfigure(gLevel);

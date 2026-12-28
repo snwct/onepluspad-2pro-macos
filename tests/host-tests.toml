@@ -631,6 +631,11 @@ paths = ["drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuCeiling.h", "drivers/soc/gpu/
 run = 'c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_ceiling.cpp -o "$OUT/t" && "$OUT/t"'
 
 [[test]]
+name = "gpu-cpu-qos"
+paths = ["drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuCpuQos.h", "drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_cpu_qos.cpp", "drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp", "drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp"]
+run = 'c++ -std=c++20 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_cpu_qos.cpp -o "$OUT/t" && "$OUT/t"'
+
+[[test]]
 name = "gpu-a830-zap"
 paths = ["drivers/soc/gpu/", "pins/turnipmetal.lock.toml", "drivers/common/scm/"]
 needs = ["TURNIPMETAL"]
