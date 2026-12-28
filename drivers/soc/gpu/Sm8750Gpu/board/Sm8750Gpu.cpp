@@ -1455,7 +1455,7 @@ bool AGXAccelerator::start(IOService *provider)
 {
   if (!IOAccelerator::start(provider)) return false;
   registerService();
-  sm8750_a830_note("Metal accelerator AGXAccelerator on %s (MetalPluginName TurnipMetal)", provider->getName());
+  sm8750_a830_note("Metal accelerator AGXAccelerator on %s (MetalPluginName NativeAdrenoMetal)", provider->getName());
   return true;
 }
 

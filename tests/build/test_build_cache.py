@@ -400,24 +400,23 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def test_graphics_are_built_again_for_another_container_or_turnipmetal(self):
+    def test_graphics_are_built_again_for_another_container_or_nativemetal(self):
         repo = cloned_repo(self.root, ['pins', 'tools'])
         build = runpy.run_path(str(repo / 'tools/build'))
         out, inputs, built = self.root / 'out', self.root / 'inputs', []
 
-        def turnipmetal_build(program, _, work, *arguments):
-            built.append(program)
-            (work / 'TurnipMetal.bundle').mkdir(parents=True, exist_ok=True)
-
-        def graphics_compile(output, *_):
+        def graphics_compile(output, inputs_, script, image, *, extra_docker_args=()):
+            built.append((script, image, extra_docker_args))
+            (output / 'graphics/NativeAdrenoMetal.bundle').mkdir(parents=True, exist_ok=True)
             for name in ('adreno-firmware', 'erhai-metal-probe'):
                 (output / 'graphics' / name).write_bytes(b'linked')
 
         def graphics():
-            with patch.dict(build['graphics'].__globals__, run=turnipmetal_build, graphics_compile=graphics_compile,
-                            graphics_image=lambda *_, **__: 'sha256:' + '1' * 64, ensure_mac_sdk=lambda *_: self.root,
-                            turnipmetal_source=lambda *_: self.root), patch.dict(os.environ):
-                os.environ.pop('TURNIPMETAL_DIR', None)
+            with patch.dict(build['graphics'].__globals__, graphics_compile=graphics_compile,
+                            graphics_image=lambda *_, **__: 'sha256:' + '1' * 64,
+                            nativemetal_sources=lambda *_: None,
+                            ensure_nativemetal_rust=lambda *_: self.root / 'rust-cache'), patch.dict(os.environ):
+                os.environ.pop('ERHAI_NATIVEMETAL_REPO', None)
                 build['graphics'](out, inputs)
             return len(built)
 
@@ -427,8 +426,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(graphics(), 1)
         with patch.dict(build['PIN']['container'], image='erhai-macos-build:' + 'a' * 16):
             self.assertEqual([graphics(), graphics()], [2, 2])
-        pin = repo / 'pins/turnipmetal.lock.toml'
-        pin.write_text(re.sub('commit = ".*"', f'commit = "{"2" * 40}"', pin.read_text()))
+        pin = repo / 'pins/nativemetal.lock.toml'
+        pin.write_text(re.sub('commit = ".*"', f'commit = "{"2" * 40}"', pin.read_text(), count=1))
         self.assertEqual([graphics(), graphics()], [3, 3])
 
     def test_a_local_turnipmetal_stands_in_keys_as_its_content(self):
@@ -442,7 +441,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         def versions():
             with patch.dict(os.environ, TURNIPMETAL_DIR=str(local)):
                 build = runpy.run_path(str(REPO / 'tools/build'))
-                return build['graphics_version'](), build['gpu_version'](), build['display_version']()
+                return build['gpu_version'](), build['display_version']()
 
         before = versions()
         (local / 'build').mkdir()
@@ -1113,13 +1112,13 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         # LaunchAgent plist is staged into the Project volume and invalidates project_cache_key.
         fake_out = self.root / 'desk-out'
-        for sub in ('wifi/install', 'rotate/install', 'utilities/install', 'graphics/TurnipMetal.bundle'):
+        for sub in ('wifi/install', 'rotate/install', 'utilities/install', 'graphics/NativeAdrenoMetal.bundle'):
             (fake_out / sub).mkdir(parents=True)
         for mod_name, sub in (('wifi.py', 'wifi/install'), ('rotate.py', 'rotate/install')):
             for entry_path, _ in runpy.run_path(str(repo / 'tools/build-support' / mod_name))['install_entries'](fake_out / sub):
                 entry_path.parent.mkdir(parents=True, exist_ok=True)
                 entry_path.write_bytes(b'stub')
-        (fake_out / 'graphics/TurnipMetal.bundle/Info.plist').write_bytes(b'plist')
+        (fake_out / 'graphics/NativeAdrenoMetal.bundle/Info.plist').write_bytes(b'plist')
         for helper in ('adreno-firmware', 'erhai-metal-probe'):
             (fake_out / 'graphics' / helper).write_bytes(b'bin')
         tools_lock = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())

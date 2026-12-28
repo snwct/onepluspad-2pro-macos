@@ -29,9 +29,8 @@
       "IOClass": "AGXAccelerator",
       "IOProviderClass": "NativeAdrenoGpuPublished",
       "IOMatchCategory": "IOAccelerator",
-      "MetalPluginName": "TurnipMetal",
-      "MetalPluginClassName": "TurnipMetalDevice",
-      "IOGLBundleName": "AppleMetalOpenGLRenderer",
+      "MetalPluginName": "NativeAdrenoMetal",
+      "MetalPluginClassName": "NativeAdrenoMetalDevice",
       "gpu-core-count": 6
     }
   },

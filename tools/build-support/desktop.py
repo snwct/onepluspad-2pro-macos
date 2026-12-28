@@ -20,7 +20,7 @@ SUPPORT = PROJECT / 'tools/build-support'
 sys.path.insert(0, str(PROJECT / 'image'))
 import macos_release
 import root_inputs
-BUNDLE = 'TurnipMetal.bundle'
+BUNDLE = 'NativeAdrenoMetal.bundle'
 # Directories of the project image shown read-only over the same path at boot (System/... over the system, others over the Data
 # volume); a view makes the whole directory read-only, so only the project's own or the sealed system's are listed. The directory of
 # project_identity.py is one more.

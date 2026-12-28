@@ -4,6 +4,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 USERLAND = Path(__file__).resolve().parents[2] / 'userland'
 GFX = Path('/build/graphics')
@@ -32,6 +33,8 @@ def frameworks(*names):
 
 
 def main():
+    run(sys.executable, Path(__file__).resolve().parent / 'nativemetal.py',
+        '--output', GFX / 'NativeAdrenoMetal.bundle')
     program('adreno-firmware', 'org.unixnu.adreno-firmware', [USERLAND / 'firmware-loader/main.c'],
             frameworks('CoreFoundation', 'IOKit'))
     program('erhai-metal-probe', 'org.erhai.metal-probe', [USERLAND / 'metal-probe/main.m', USERLAND / 'metal-probe/registry.m'],
