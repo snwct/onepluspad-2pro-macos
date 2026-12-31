@@ -835,6 +835,16 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             self.assertNotEqual(build_mod['video_version'](), v0, f'{rel} did not invalidate video_version()')
             p.write_text(orig)
 
+    def test_utility_objects_have_distinct_paths(self):
+        util = runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))
+        # Flattening directories and appending a disambiguator on collision
+        # can itself collide with an existing source name.
+        sources = ('2-a__b.c', 'a/b.c', 'a__b.c', 'b/b.c', 'b.c', 'b.m')
+        objects = util['_object_paths'](self.root, 'multi', sources)
+        self.assertEqual(len(objects), len(sources))
+        self.assertEqual(len(set(objects)), len(sources))
+        self.assertTrue(set(objects).isdisjoint(util['_object_paths'](self.root, 'other', sources)))
+
     def test_userland_keys_track_their_inputs(self):
         repo = cloned_repo(self.root, ['boards', 'tools', 'userland', 'drivers', 'VERSION'])
         self.assertFalse((repo / 'tools/build-support/bluetooth.py').exists())

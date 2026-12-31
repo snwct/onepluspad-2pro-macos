@@ -124,6 +124,11 @@ def version():
     return state.hexdigest()
 
 
+def _object_paths(work, name, src_files):
+    # A source index stays unique even for identical names in different directories.
+    return [work / f'{name}-{index}.o' for index in range(len(src_files))]
+
+
 def _container_compile():
     work = Path('/build/utilities')
     root = work / 'install'
@@ -143,7 +148,7 @@ def _container_compile():
         ('erhai-cover', 'cover', ('erhai-cover.m',), ('CoreBluetooth', 'CoreFoundation', 'Foundation', 'IOKit')),
     ]:
         source = PROJECT / 'userland' / folder
-        objects = [work / (name + Path(src).suffix + '.o') for src in src_files]
+        objects = _object_paths(work, name, src_files)
         for src, obj in zip(src_files, objects):
             subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-std=c11',
                             *(['-fobjc-arc'] if src.endswith('.m') else []),
