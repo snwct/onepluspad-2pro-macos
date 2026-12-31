@@ -19,7 +19,7 @@ values = {'soccp_sdam_offset': 0, **config['adsp'], 'sdam_ppid': config['boot'][
     '#pragma once',
     *(f'#define ERHAI_ADSP_{key.upper()} {value:#x}ULL' for key, value in values.items()),
     '']))
-sources = ['Sm8750Adsp.cpp', 'Sm8750AdspFirmware.c', 'QcomGlink.c', 'QcomQmp.c', 'QcomSmem.c', 'QcomSmp2p.c',
+sources = ['Sm8750Adsp.cpp', 'Sm8750Cdsp.cpp', 'Sm8750AdspFirmware.c', 'QcomGlink.c', 'QcomQmp.c', 'QcomSmem.c', 'QcomSmp2p.c',
            'Sm8750Qrtr.c', 'QcomQrtr.c', 'QrtrPorts.c']
 drivers['compile_driver']('ErhaiAdsp', [here / 'ErhaiAdsp.cpp', *(adsp / n for n in sources), common / 'fat/FatVolume.c',
                                         common / 'mdt/QcomMdt.c', common / 'scm/Sm8750Scm.c'],

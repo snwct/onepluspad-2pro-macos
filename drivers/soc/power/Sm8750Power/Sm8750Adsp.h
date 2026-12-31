@@ -21,6 +21,8 @@ void sm8750_adsp_slow_callback(const char *who, uint32_t ms);
 void sm8750_adsp_wake(void);
 /* Milliseconds since boot (mach_absolute_time). */
 uint64_t sm8750_adsp_now_ms(void);
+/* True once IPCC SPI 229 is attached and ready to dispatch remoteproc doorbells. */
+int sm8750_adsp_ipcc_ready(void);
 
 /* In a thread of its own, loads the DSP's images from modem_a and starts it (PAS), then GLINK and the IPC router's service locator.
  * Returns at once; sm8750_adsp_health has the stage. */

@@ -1017,6 +1017,23 @@ paths = ["drivers/common/smmu/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/smmu drivers/common/smmu/tests/stage1_window.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "cdsp-host"
+paths = [
+  "drivers/soc/power/Sm8750Power/Sm8750Cdsp",
+  "drivers/soc/power/Sm8750Power/tests/cdsp_host.cpp",
+  "drivers/soc/power/Sm8750Power/QcomSmp2p",
+  "drivers/common/include/Sm8750CdspContract.h",
+  "drivers/common/smmu/SmmuStage1Window.h",
+]
+run = '''
+d=drivers/soc/power/Sm8750Power
+flags="-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
+cc -std=c11 $flags -c "$d/QcomSmp2p.c" -o "$OUT/smp2p.o"
+c++ -std=c++20 $flags -I"$d" -Idrivers/common/include -Idrivers/common/smmu "$d/tests/cdsp_host.cpp" "$OUT/smp2p.o" -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "common-log-line"
 paths = ["drivers/common/log/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/log drivers/common/log/tests/log_line.cpp -o $OUT/t && $OUT/t"

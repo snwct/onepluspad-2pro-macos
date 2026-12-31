@@ -70,6 +70,18 @@ struct WindowConfig {
     }
 };
 
+struct DynamicWindowConfig {
+    uint32_t iovaBase = 0x40000000u;   // 2 MiB aligned, inside one 1 GiB L1 entry
+    uint32_t l3Tables = 128u;          // 1..kMaxL3Tables (each covers 2 MiB; 128 => 256 MiB)
+
+    constexpr uint32_t rootTablePages() const { return 2u; }
+    constexpr uint32_t rootTableBytes() const { return 2u * kPage; }
+    constexpr WindowConfig geometry() const { return {iovaBase, l3Tables}; }
+    constexpr uint32_t totalPages() const { return geometry().totalPages(); }
+    constexpr uint32_t windowBytes() const { return geometry().windowBytes(); }
+    constexpr bool valid() const { return geometry().valid(); }
+};
+
 struct Match {
     unsigned slot = 0;
     uint32_t oldSmr = 0, oldS2cr = 0, desired = 0;
@@ -151,6 +163,72 @@ inline uint64_t walk(const WindowConfig &cfg, const uint64_t *tables, uint64_t t
     const uint64_t *l3 = readPage(d2 & kOutMask);
     if (!l3) return 0;
     const uint64_t d3 = l3[(iova >> 12) & 511u];
+    if ((d3 & 3u) != 3u) return 0;
+    return (d3 & kOutMask) | (iova & (kPage - 1u));
+}
+
+// On-demand L3 page table helpers (rootTables holds only 2 contiguous pages: L1 + L2).
+inline bool initDynamicRootTables(const DynamicWindowConfig &cfg, uint64_t *rootTables, uint64_t rootPa,
+                                  unsigned pasize = 1u)
+{
+    if (!cfg.valid() || !rootTables || !rootPa || (rootPa & (kPage - 1u))) return false;
+    const unsigned bits = paBitsFor(pasize);
+    if (((rootPa + uint64_t(cfg.rootTableBytes()) - 1u) >> bits) != 0u) return false;
+    memset(rootTables, 0, cfg.rootTableBytes());
+    rootTables[cfg.iovaBase >> 30] = ((rootPa + kPage) & kOutMask) | kDescTable;
+    return true;
+}
+
+inline bool installDynamicL3(const DynamicWindowConfig &cfg, uint64_t *rootTables, uint32_t l3Index, uint64_t l3Pa,
+                             unsigned pasize = 1u)
+{
+    if (!cfg.valid() || !rootTables || l3Index >= cfg.l3Tables || !l3Pa || (l3Pa & (kPage - 1u))) return false;
+    const unsigned bits = paBitsFor(pasize);
+    if (((l3Pa + kPage - 1u) >> bits) != 0u) return false;
+    uint64_t *l2 = rootTables + 512u;
+    const uint32_t l2Base = (cfg.iovaBase >> 21) & 511u;
+    l2[l2Base + l3Index] = (l3Pa & kOutMask) | kDescTable;
+    return true;
+}
+
+inline void clearDynamicL3(const DynamicWindowConfig &cfg, uint64_t *rootTables, uint32_t l3Index)
+{
+    if (!cfg.valid() || !rootTables || l3Index >= cfg.l3Tables) return;
+    uint64_t *l2 = rootTables + 512u;
+    const uint32_t l2Base = (cfg.iovaBase >> 21) & 511u;
+    l2[l2Base + l3Index] = 0;
+}
+
+inline bool mapDynamicPage(uint64_t *l3Table, uint32_t entryIndex, uint64_t physAddr, unsigned pasize = 1u)
+{
+    if (!l3Table || entryIndex >= kL3Entries) return false;
+    const unsigned bits = paBitsFor(pasize);
+    if (!physAddr || (physAddr & (kPage - 1u)) || (((physAddr + kPage - 1u) >> bits) != 0u)) return false;
+    l3Table[entryIndex] = (physAddr & kOutMask) | kDescPageCoherent;
+    return true;
+}
+
+inline void unmapDynamicPage(uint64_t *l3Table, uint32_t entryIndex)
+{
+    if (!l3Table || entryIndex >= kL3Entries) return;
+    l3Table[entryIndex] = 0;
+}
+
+inline uint64_t walkDynamic(const DynamicWindowConfig &cfg, const uint64_t *rootTables, uint64_t rootPa,
+                            const uint64_t *const *l3Vas, const uint64_t *l3Pas, uint32_t iova)
+{
+    if (!cfg.valid() || !rootTables || !l3Vas || !l3Pas) return 0;
+    const uint64_t d1 = rootTables[(iova >> 30) & 3u];
+    if ((d1 & 3u) != kDescTable || (d1 & kOutMask) != (rootPa + kPage)) return 0;
+    const uint64_t *l2 = rootTables + 512u;
+    const uint32_t l2Idx = (iova >> 21) & 511u;
+    const uint32_t l2Base = (cfg.iovaBase >> 21) & 511u;
+    if (l2Idx < l2Base || l2Idx >= l2Base + cfg.l3Tables) return 0;
+    const uint64_t d2 = l2[l2Idx];
+    if ((d2 & 3u) != kDescTable) return 0;
+    const uint32_t slot = l2Idx - l2Base;
+    if (!l3Vas[slot] || (d2 & kOutMask) != l3Pas[slot]) return 0;
+    const uint64_t d3 = l3Vas[slot][(iova >> 12) & 511u];
     if ((d3 & 3u) != 3u) return 0;
     return (d3 & kOutMask) | (iova & (kPage - 1u));
 }
@@ -394,23 +472,39 @@ struct IovaPool {
         else bits[page / 32u] &= ~(1u << (page % 32u));
     }
 
-    bool alloc(uint32_t pageCount, uint32_t *firstPageOut, uint32_t startSearch = 0u) {
-        if (!pageCount || !firstPageOut || pageCount >= TotalPages || startSearch >= TotalPages) return false;
+    bool allocAligned(uint32_t pageCount, uint32_t alignPages, uint32_t *firstPageOut,
+                      uint32_t startSearch = 0u, uint32_t endLimit = TotalPages) {
+        if (!pageCount || !firstPageOut || pageCount >= TotalPages || endLimit > TotalPages ||
+            startSearch >= endLimit || pageCount + 1u > endLimit - startSearch)
+            return false;
+        if (!alignPages || (alignPages & (alignPages - 1u)) != 0u) return false;
         const uint32_t need = pageCount + 1u;   // +1 unmapped trailing guard page
-        uint32_t run = 0u;
-        for (uint32_t i = startSearch; i < TotalPages; ++i) {
-            if (!used(i)) {
-                if (++run == need) {
-                    const uint32_t first = i + 1u - need;
-                    for (uint32_t j = 0; j < need; ++j) set(first + j, true);
-                    *firstPageOut = first;
-                    return true;
+        const uint32_t start = (startSearch + alignPages - 1u) & ~(alignPages - 1u);
+        if (start > endLimit || endLimit - start < need) return false;
+        for (uint32_t first = start; first <= endLimit - need; first += alignPages) {
+            bool freeRun = true;
+            for (uint32_t j = 0; j < need; ++j) {
+                if (used(first + j)) {
+                    // Advance past the occupied page to the next aligned boundary.
+                    const uint32_t next = ((first + j + 1u) + alignPages - 1u) & ~(alignPages - 1u);
+                    if (next > endLimit || next < alignPages) return false;
+                    first = next - alignPages;
+                    freeRun = false;
+                    break;
                 }
-            } else {
-                run = 0u;
+            }
+            if (freeRun) {
+                for (uint32_t j = 0; j < need; ++j) set(first + j, true);
+                *firstPageOut = first;
+                return true;
             }
         }
         return false;
+    }
+
+    bool alloc(uint32_t pageCount, uint32_t *firstPageOut,
+               uint32_t startSearch = 0u, uint32_t endLimit = TotalPages) {
+        return allocAligned(pageCount, 1u, firstPageOut, startSearch, endLimit);
     }
 
     bool release(uint32_t firstPage, uint32_t pageCount) {

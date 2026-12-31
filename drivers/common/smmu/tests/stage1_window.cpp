@@ -225,6 +225,73 @@ void testIovaPool()
     assert(pool.release(b, 3u));
     assert(pool.release(c, 4u));
     assert(!pool.alloc(64u, &c));                // needs +1 guard page
+
+    // Aligned allocation (e.g. 1 MiB alignment inside a 256 MiB pool).
+    IovaPool<1024u> bigPool;
+    uint32_t p0 = 99u, p1 = 99u, p2 = 99u;
+    assert(bigPool.alloc(5u, &p0) && p0 == 0u);                  // pages 0..4 + guard 5
+    assert(bigPool.allocAligned(10u, 256u, &p1) && p1 == 256u);  // aligned to 256
+    assert(bigPool.allocAligned(300u, 256u, &p2) && p2 == 512u); // skips occupied 256..266 -> 512
+    assert(!bigPool.allocAligned(10u, 3u, &p0));                 // non-power-of-two rejected
+    assert(bigPool.release(p0, 5u));
+    assert(bigPool.release(p1, 10u));
+    assert(bigPool.release(p2, 300u));
+
+    // Bounded sub-range partitioning (e.g., DMA pool [0..512) vs dedicated packet pool [512..1024)).
+    uint32_t d0 = 0u, d1 = 0u, k0 = 0u;
+    assert(bigPool.allocAligned(255u, 256u, &d0, 0u, 512u) && d0 == 0u);
+    assert(bigPool.allocAligned(255u, 256u, &d1, 256u, 512u) && d1 == 256u);
+    assert(!bigPool.allocAligned(1u, 1u, &k0, 0u, 512u));                // lower partition full
+    assert(bigPool.alloc(1u, &k0, 512u, 1024u) && k0 == 512u);           // upper partition isolated
+    assert(bigPool.release(d0, 255u));
+    assert(bigPool.release(d1, 255u));
+    assert(bigPool.release(k0, 1u));
+}
+
+void testDynamicOnDemandL3Window()
+{
+    const DynamicWindowConfig cfg{0x40000000u, 128u};   // 256 MiB dynamic window
+    assert(cfg.valid());
+    assert(cfg.rootTablePages() == 2u && cfg.rootTableBytes() == 8192u);
+    assert(cfg.totalPages() == 65536u && cfg.windowBytes() == 0x10000000u);
+    const DynamicWindowConfig badCross{0x3fe00000u, 2u};
+    assert(!badCross.valid());
+
+    std::vector<uint64_t> root(cfg.rootTableBytes() / sizeof(uint64_t), 0xdeadbeefull);
+    const uint64_t rootPa = 0x8c1000000ull;
+    assert(initDynamicRootTables(cfg, root.data(), rootPa, 1u));
+
+    std::vector<const uint64_t *> l3Vas(cfg.l3Tables, nullptr);
+    std::vector<uint64_t> l3Pas(cfg.l3Tables, 0ull);
+    // Initially all 256 MiB unmapped (0 L3 tables allocated).
+    assert(walkDynamic(cfg, root.data(), rootPa, l3Vas.data(), l3Pas.data(), 0x40000000u) == 0ull);
+    assert(walkDynamic(cfg, root.data(), rootPa, l3Vas.data(), l3Pas.data(), 0x4ffff000u) == 0ull);
+
+    // Allocate two L3 tables spanning a 2 MiB boundary (slots 0 and 1) and one near the top (slot 127).
+    std::vector<uint64_t> t0(kL3Entries, 0ull), t1(kL3Entries, 0ull), t127(kL3Entries, 0ull);
+    const uint64_t pa0 = 0x8c2001000ull, pa1 = 0x8c2002000ull, pa127 = 0x8c207f000ull;
+    assert(installDynamicL3(cfg, root.data(), 0u, pa0, 1u));
+    assert(installDynamicL3(cfg, root.data(), 1u, pa1, 1u));
+    assert(installDynamicL3(cfg, root.data(), 127u, pa127, 1u));
+    l3Vas[0] = t0.data(); l3Pas[0] = pa0;
+    l3Vas[1] = t1.data(); l3Pas[1] = pa1;
+    l3Vas[127] = t127.data(); l3Pas[127] = pa127;
+
+    assert(mapDynamicPage(t0.data(), 511u, 0x910000000ull, 1u));
+    assert(mapDynamicPage(t1.data(), 0u, 0x910001000ull, 1u));
+    assert(mapDynamicPage(t127.data(), 511u, 0x9100ff000ull, 1u));
+    assert((t0[511u] & ((1ull << 54) | (1ull << 53))) == ((1ull << 54) | (1ull << 53)));
+    assert((t1[0u] & ((1ull << 54) | (1ull << 53))) == ((1ull << 54) | (1ull << 53)));
+    assert(walkDynamic(cfg, root.data(), rootPa, l3Vas.data(), l3Pas.data(), 0x401ff123u) == 0x910000123ull);
+    assert(walkDynamic(cfg, root.data(), rootPa, l3Vas.data(), l3Pas.data(), 0x40200456u) == 0x910001456ull);
+    assert(walkDynamic(cfg, root.data(), rootPa, l3Vas.data(), l3Pas.data(), 0x4ffff789u) == 0x9100ff789ull);
+    assert(walkDynamic(cfg, root.data(), rootPa, l3Vas.data(), l3Pas.data(), 0x50000000u) == 0ull);
+
+    // Unmap and clear slot 127 -> returns to unmapped.
+    unmapDynamicPage(t127.data(), 511u);
+    clearDynamicL3(cfg, root.data(), 127u);
+    l3Vas[127] = nullptr; l3Pas[127] = 0ull;
+    assert(walkDynamic(cfg, root.data(), rootPa, l3Vas.data(), l3Pas.data(), 0x4ffff000u) == 0ull);
 }
 
 }  // namespace
@@ -235,6 +302,7 @@ int main()
     testPlanApplyTeardownAndMaskedSmr();
     testForeignMaskRejectedAndPartialRollback();
     testIovaPool();
+    testDynamicOnDemandL3Window();
     std::printf("PASS SmmuStage1Window host tests\n");
     return 0;
 }

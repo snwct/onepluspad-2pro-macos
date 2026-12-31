@@ -31,6 +31,9 @@ void qcom_smp2p_init_out(QcomSmp2p *s, volatile uint32_t *out, uint16_t local_pi
 /* Adds a named outbound entry and returns its index, or -1 when full. */
 int qcom_smp2p_add_entry(QcomSmp2p *s, const char *name);
 
+/* Sets the bits in mask of outbound entry index to value; returns 1 when the value changed (ring the doorbell). */
+int qcom_smp2p_update(QcomSmp2p *s, int index, uint32_t mask, uint32_t value);
+
 /* Validates an inbound item (magic, version, the pids seen from the other side); 0 when usable. */
 int qcom_smp2p_check_in(const volatile uint32_t *in, uint16_t local_pid, uint16_t remote_pid);
 /* Index of the named inbound entry, -1 when the remote has not added it. */

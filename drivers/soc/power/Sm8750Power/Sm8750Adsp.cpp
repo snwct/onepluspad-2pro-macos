@@ -58,6 +58,7 @@ kern_return_t sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t leve
 #include "QcomSmp2p.h"
 #include "Sm8750Scm.h"
 #include "Sm8750Adsp.h"
+#include "Sm8750Cdsp.h"
 #include "AdspHealth.h"
 #include "ErhaiAdspBoard.h"
 }
@@ -70,7 +71,7 @@ constexpr uint32_t kIpccRecvEnable = 0x14, kIpccRecvDisable = 0x18, kIpccRecvCle
 constexpr uint32_t kIpccNone = 0xffffffffu;
 // sm8750.dtsi ipcc: mailbox@406000, interrupts = <GIC_SPI 229 IRQ_TYPE_LEVEL_HIGH> (INTID 261).
 constexpr uint32_t kIpccSpi = 229u, kIpccIntid = kIpccSpi + 32u;
-constexpr uint32_t kClientAop = 0, kClientLpass = 3, kSignalGlinkQmp = 0, kSignalSmp2p = 2;
+constexpr uint32_t kClientAop = 0, kClientLpass = 3, kClientCdsp = 6, kSignalGlinkQmp = 0, kSignalSmp2p = 2;
 constexpr uint32_t ipccId(uint32_t client, uint32_t signal) { return client << 16 | (signal & 0xffff); }
 
 constexpr uint64_t kSmem = ERHAI_ADSP_SMEM, kSmemSize = ERHAI_ADSP_SMEM_SIZE, kMutex = ERHAI_ADSP_MUTEX;
@@ -293,6 +294,7 @@ void ipccPrimaryIrq(void *) {
         if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
         else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
         else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
+        else if (id == ipccId(kClientCdsp, kSignalGlinkQmp) || id == ipccId(kClientCdsp, kSignalSmp2p)) sm8750_cdsp_ipcc_irq(id);
         else wr(gIpcc, kIpccRecvDisable, id); // mask unexpected firmware-enabled signal
         wr(gIpcc, kIpccRecvClear, id);
     }
@@ -307,7 +309,7 @@ bool glinkRxPending() {
 // Fallback hardware check used only when a bounded deadline expires without an interrupt.
 uint32_t pollHardware() {
     uint32_t bits = 0;
-    if (gDoorbellsOn) {
+    if (__atomic_load_n(&gDoorbellsOn, __ATOMIC_ACQUIRE)) {
         for (unsigned n = 0; n < 32; ++n) {
             const uint32_t id = rd(gIpcc, kIpccRecvId);
             if (id == kIpccNone) break;
@@ -315,6 +317,7 @@ uint32_t pollHardware() {
             if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
             else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
             else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
+            else if (id == ipccId(kClientCdsp, kSignalGlinkQmp) || id == ipccId(kClientCdsp, kSignalSmp2p)) sm8750_cdsp_ipcc_irq(id);
         }
         if (glinkRxPending()) bits |= kEvGlink;
     }
@@ -864,7 +867,7 @@ bool enableDoorbells() {
         return false;
     }
     for (unsigned i = 0; i < 3; ++i) wr(gIpcc, kIpccRecvEnable, enable[i]);
-    gDoorbellsOn = true;
+    __atomic_store_n(&gDoorbellsOn, true, __ATOMIC_RELEASE);
     erhai_adsp_publish_irq(true, kIpccSpi);
     return true;
 }
@@ -1307,6 +1310,10 @@ extern "C" void sm8750_adsp_health(Sm8750AdspHealth *out) {
         strlcpy(out->crash, gCrash, sizeof out->crash);
         IOLockUnlock(lock);
     }
+}
+
+extern "C" int sm8750_adsp_ipcc_ready(void) {
+    return __atomic_load_n(&gDoorbellsOn, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
 
 // Unconditionally wake the ADSP thread on system resume to drain any GLINK FIFO

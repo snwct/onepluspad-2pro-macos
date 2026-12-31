@@ -39,6 +39,7 @@ enum {
     Sm8750ScmTagA830 = 0x41383330u,    // "A830"
     Sm8750ScmTagPower = 0x504f5752u,   // "POWR"
     Sm8750ScmTagVideo = 0x56494445u,   // "VIDE"
+    Sm8750ScmTagCdsp = 0x43445350u,    // "CDSP"
     Sm8750ScmLockDefaultBoundMs = 30000,
     Sm8750ScmLockReportMs = 1000,
 };

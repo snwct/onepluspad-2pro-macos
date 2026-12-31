@@ -42,7 +42,8 @@ enum {
     Sm8750ScmSvcWaitq = 0x24, Sm8750ScmSvcGpu = 0x28,
     Sm8750ScmBootSetRemoteStateCmd = 0x0a,
     Sm8750ScmPasInitImageCmd = 0x01, Sm8750ScmPasMemSetupCmd = 0x02, Sm8750ScmPasAuthAndResetCmd = 0x05,
-    Sm8750ScmPasIsSupportedCmd = 0x07, Sm8750ScmIsCallAvailCmd = 0x01, Sm8750ScmCpSmmuApertureCmd = 0x1b,
+    Sm8750ScmPasShutdownCmd = 0x06, Sm8750ScmPasIsSupportedCmd = 0x07, Sm8750ScmIsCallAvailCmd = 0x01,
+    Sm8750ScmMpAssignCmd = 0x16, Sm8750ScmCpSmmuApertureCmd = 0x1b,
     Sm8750ScmWaitqResumeCmd = 0x02, Sm8750ScmWaitqGetWqCtxCmd = 0x03, Sm8750ScmWaitqGetInfoCmd = 0x04,
     Sm8750ScmGpuInitRegsCmd = 0x01,
     Sm8750ScmGpuPasId = 13,                                   /* GPU_PAS_ID (the ZAP shader) */
@@ -53,10 +54,12 @@ enum {
 };
 #define SM8750_SCM_GPU_INIT_REGS SM8750_SCM_FID(0, Sm8750ScmSvcGpu, Sm8750ScmGpuInitRegsCmd)          /* 0x42002801 */
 #define SM8750_SCM_IS_CALL_AVAIL SM8750_SCM_FID(0, Sm8750ScmSvcInfo, Sm8750ScmIsCallAvailCmd)         /* 0x42000601 */
+#define SM8750_SCM_MP_ASSIGN SM8750_SCM_FID(0, Sm8750ScmSvcMp, Sm8750ScmMpAssignCmd)                  /* 0x42000c16 */
 #define SM8750_SCM_CP_SMMU_APERTURE SM8750_SCM_FID(0, Sm8750ScmSvcMp, Sm8750ScmCpSmmuApertureCmd)     /* 0x42000c1b */
 #define SM8750_SCM_PAS_INIT_IMAGE SM8750_SCM_FID(0, Sm8750ScmSvcPil, Sm8750ScmPasInitImageCmd)        /* 0x42000201 */
 #define SM8750_SCM_PAS_MEM_SETUP SM8750_SCM_FID(0, Sm8750ScmSvcPil, Sm8750ScmPasMemSetupCmd)          /* 0x42000202 */
 #define SM8750_SCM_PAS_AUTH_AND_RESET SM8750_SCM_FID(0, Sm8750ScmSvcPil, Sm8750ScmPasAuthAndResetCmd) /* 0x42000205 */
+#define SM8750_SCM_PAS_SHUTDOWN SM8750_SCM_FID(0, Sm8750ScmSvcPil, Sm8750ScmPasShutdownCmd)           /* 0x42000206 */
 #define SM8750_SCM_PAS_IS_SUPPORTED SM8750_SCM_FID(0, Sm8750ScmSvcPil, Sm8750ScmPasIsSupportedCmd)    /* 0x42000207 */
 #define SM8750_SCM_SET_REMOTE_STATE SM8750_SCM_FID(0, Sm8750ScmSvcBoot, Sm8750ScmBootSetRemoteStateCmd) /* 0x4200010a */
 #define SM8750_SCM_WAITQ_RESUME SM8750_SCM_FID(0, Sm8750ScmSvcWaitq, Sm8750ScmWaitqResumeCmd)         /* 0x42002402 */
@@ -169,6 +172,10 @@ void Sm8750ScmSetIrqAttached(Sm8750Scm *scm, int attached);
  * Busy: x0[31:0] is EBUSY after the retries; Error: any other nonzero x0. */
 Sm8750ScmStatus Sm8750ScmCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
                               Sm8750SmcResult *out);
+/* A yielding call with >4 arguments (Linux __scm_smc_call extended args): reg_args[0..2] hold args[0..2]
+ * and reg_args[3] holds the physical address of the 64-bit extended argument buffer (args[3..]). */
+Sm8750ScmStatus Sm8750ScmCallExt(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t reg_args[4],
+                                 int need_x1_zero, Sm8750SmcResult *out);
 /* A fast (atomic) call: fid bit 31 set. No lock, no sleep, not recorded in the history. */
 Sm8750ScmStatus Sm8750ScmFastCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
                                   Sm8750SmcResult *out);
@@ -195,6 +202,7 @@ Sm8750ScmStatus Sm8750ScmPasInitImage(Sm8750Scm *scm, uint32_t pas_id, uint64_t 
 Sm8750ScmStatus Sm8750ScmPasMemSetup(Sm8750Scm *scm, uint32_t pas_id, uint64_t phys, uint64_t bytes,
                                      Sm8750SmcResult *out);
 Sm8750ScmStatus Sm8750ScmPasAuthAndReset(Sm8750Scm *scm, uint32_t pas_id, Sm8750SmcResult *out);
+Sm8750ScmStatus Sm8750ScmPasShutdown(Sm8750Scm *scm, uint32_t pas_id, Sm8750SmcResult *out);
 /* qcom_scm_set_remote_state(state, pas_id): BOOT_SET_REMOTE_STATE, ARGS(2) = {state, pas_id}; Ok only for x0 == 0 &&
  * x1[31:0] == 0 (Linux "ret ? : res.result[0]"). State Sm8750ScmZapShaderResume (0) re-initialises an already
  * authenticated ZAP shader (Linux a5xx_zap_shader_resume); the A830 driver uses it only to resume the ZAP after a
