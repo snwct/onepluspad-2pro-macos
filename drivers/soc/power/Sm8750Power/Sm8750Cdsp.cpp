@@ -1356,7 +1356,7 @@ bool bringUpLocked() {
 
     releaseImage(gDtbImg);
     releaseImage(gCdspImg);
-    if (!openImage(gDtbImg, "modem:cdsp_dtb") || !openImage(gCdspImg, "modem:cdsp")) {
+    if (!openImage(gDtbImg, "cdsp_dtb") || !openImage(gCdspImg, "cdsp")) {
         gError = -4;
         strlcpy(gText, "CDSP firmware not found", sizeof gText);
         releaseImage(gDtbImg); releaseImage(gCdspImg);
