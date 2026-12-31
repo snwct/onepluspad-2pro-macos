@@ -15,7 +15,7 @@ import tomllib
 import zipfile
 
 PROJECT = Path(__file__).resolve().parents[2]
-BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bin/erhai-pen',
+BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bin/erhai-pen', 'usr/local/bin/erhai-npu',
             'usr/local/bin/erhai-camera', 'Applications/ErhaiCamera.app/Contents/MacOS/ErhaiCamera',
             'Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', 'Applications/ErhaiPen.app/Contents/MacOS/ErhaiPen',
             'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
@@ -111,9 +111,10 @@ def version():
         PROJECT / 'boot/guard/boot_guard.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service', 'aop-audio-plugin')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'npu', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service', 'aop-audio-plugin')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
         PROJECT / 'drivers/common/include/Sm8750BoardServices.h',
+        PROJECT / 'drivers/common/include/Sm8750CdspContract.h',
         *pc['sources'](PROJECT / 'drivers/soc/camera', '*.h', recursive=False),
         files['DRIVERS'] / 'camera',
         # The video service's Info.plist is the video driver's decoder list, built from its sources.
@@ -136,6 +137,7 @@ def _container_compile():
          ('CoreFoundation', 'CoreGraphics', 'ImageIO', 'Foundation', 'Metal')),
         ('erhai-torch', 'torch', ('erhai-torch.c',), ('CoreFoundation', 'IOKit')),
         ('erhai-pen', 'stylus', ('erhai-pen.c',), ('CoreFoundation', 'IOKit')),
+        ('erhai-npu', 'npu', ('erhai-npu.c',), ('CoreFoundation', 'IOKit')),
         ('erhai-bench', 'bench', ('erhai-bench.c',), ('CoreFoundation', 'CoreGraphics', 'IOKit')),
         ('erhai-panel-rate', 'panel-rate', ('erhai-panel-rate.c',), ('CoreFoundation', 'CoreGraphics', 'ColorSync', 'IOKit')),
         ('erhai-cover', 'cover', ('erhai-cover.m',), ('CoreBluetooth', 'CoreFoundation', 'Foundation', 'IOKit')),
