@@ -400,6 +400,7 @@ IOReturn Sm8750NpuUserClient::externalMethod(uint32_t selector, IOExternalMethod
         return mapErr(rc);
     }
     case SM8750_NPU_SEL_SESSION_RELEASE: {
+        if (a->structureInputSize || a->structureInputDescriptor) return kIOReturnBadArgument;
         if (!sessionId_) return kIOReturnNotOpen;
         int32_t remote = 0;
         const int rc = sm8750_cdsp_session_release(sessionId_, &remote);
