@@ -392,6 +392,7 @@ SHARED_DRIVERS = {
     'virt': (lambda: extra_version('virt'), ['Sm8750Gunyah']),
     'dp': (lambda: extra_version('dp'), ['Sm8750Dp']),
     'camera': (lambda: extra_version('camera'), ['Sm8750Camera']),
+    'npu': (lambda: extra_version('npu'), ['Sm8750Npu']),
 }
 
 
@@ -1475,7 +1476,7 @@ def main():
     layouts = layout_mod['LAYOUTS']
     presets = sorted(layout_mod['DISK_PRESETS'])
     parser = argparse.ArgumentParser(description=__doc__, parents=[selection])
-    parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'graphics', 'desktop', 'wifi', 'rotate', 'krunkit', 'kernel-update', 'utilities', 'torch', 'virt', 'dp', 'camera', 'bundle', 'prebuilt'])
+    parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'graphics', 'desktop', 'wifi', 'rotate', 'krunkit', 'kernel-update', 'utilities', 'torch', 'virt', 'dp', 'camera', 'npu', 'bundle', 'prebuilt'])
     parser.add_argument('--output', type=Path, required=True, help='new or empty build directory')
     parser.add_argument('--inputs', type=Path, required=True, help='local Apple inputs and optional download cache')
     parser.add_argument('--reset-after', type=int, metavar='SECONDS',
@@ -1612,9 +1613,9 @@ def _dispatch(args, output, inputs, mode, data_size):
     if args.target == 'kernel-update':
         update_kernel(output, inputs)
         return
-    if args.target in ('torch', 'virt', 'dp', 'camera'):
-        ensure_driver_groups(output, inputs, ('torch', 'virt', 'dp', 'camera'),
-                             {name: extra_version(name) for name in ('torch', 'virt', 'dp', 'camera')})
+    if args.target in ('torch', 'virt', 'dp', 'camera', 'npu'):
+        ensure_driver_groups(output, inputs, ('torch', 'virt', 'dp', 'camera', 'npu'),
+                             {name: extra_version(name) for name in ('torch', 'virt', 'dp', 'camera', 'npu')})
         return
     if args.target in ('utilities', 'desktop'):
         output.mkdir(parents=True, exist_ok=True)

@@ -1034,6 +1034,11 @@ c++ -std=c++20 $flags -I"$d" -Idrivers/common/include -Idrivers/common/smmu "$d/
 '''
 
 [[test]]
+name = "npu-policy"
+paths = ["drivers/soc/npu/", "drivers/common/include/Sm8750CdspContract.h"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/npu -Idrivers/common/include drivers/soc/npu/tests/npu_policy_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "common-log-line"
 paths = ["drivers/common/log/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/log drivers/common/log/tests/log_line.cpp -o $OUT/t && $OUT/t"

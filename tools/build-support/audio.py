@@ -29,6 +29,7 @@ DRIVER_GROUP_FUNCTIONS = {
     'thermal': ('thermal_driver',),
     'torch': ('extra_driver',),
     'virt': ('extra_driver',),
+    'npu': ('extra_driver',),
     'dp': ('extra_driver',),
     'camera': ('extra_driver',),
     'wifi': (),

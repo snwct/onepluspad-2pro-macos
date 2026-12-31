@@ -1,0 +1,24 @@
+{
+  "copyright": "Copyright © 2026 Erhai Contributors",
+  "name": "Sm8750Npu",
+  "bundle": "org.erhai.driver.Sm8750Npu",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/Sm8750Npu/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "org.erhai.driver.ErhaiAdsp": "1.0.0"
+  },
+  "personalities": {
+    "Sm8750Npu": {
+      "CFBundleIdentifier": "org.erhai.driver.Sm8750Npu",
+      "IOClass": "Sm8750Npu",
+      "IOProviderClass": "ErhaiAdsp",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "Sm8750Npu"
+    }
+  }
+}
