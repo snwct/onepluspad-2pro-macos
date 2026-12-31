@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IOKitLib.h>
+#include <mach/mach_time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include "../../drivers/common/include/Sm8750CdspContract.h"
+#include "mobilenetv2_ref.h"
 
 static const char *attr_name(uint32_t id)
 {
@@ -146,12 +149,160 @@ static int run_stress(io_connect_t conn, unsigned iters)
     return pass ? 0 : 1;
 }
 
+static double now_ms(void)
+{
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom / 1e6;
+}
+
+static int cmp_double(const void *a, const void *b)
+{
+    const double x = *(const double *)a;
+    const double y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static uint8_t *read_whole_file(const char *path, size_t max_bytes, size_t *len_out)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        perror(path);
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0) {
+        perror(path);
+        fclose(f);
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)max_bytes) {
+        fprintf(stderr, "erhai-npu: invalid regular file or size for %s: %lld (max %zu)\n",
+                path, (long long)st.st_size, max_bytes);
+        fclose(f);
+        return NULL;
+    }
+    const size_t sz = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc(sz);
+    if (!buf) {
+        fprintf(stderr, "erhai-npu: out of memory reading %s\n", path);
+        fclose(f);
+        return NULL;
+    }
+    const size_t got = fread(buf, 1u, sz, f);
+    const int extra = got == sz ? fgetc(f) : EOF;
+    const int err = ferror(f);
+    fclose(f);
+    if (err || got != sz || extra != EOF) {
+        fprintf(stderr, "erhai-npu: unexpected read length on %s\n", path);
+        free(buf);
+        return NULL;
+    }
+    *len_out = sz;
+    return buf;
+}
+
+static int run_cpu_ref(int argc, char **argv)
+{
+    if (argc != 4 && argc != 6) {
+        fprintf(stderr, "usage: %s cpu-ref <model.bin> <rgb224.bin> [--iters N]\n", argv[0]);
+        return 2;
+    }
+    unsigned long iters = 1u;
+    if (argc == 6) {
+        if (strcmp(argv[4], "--iters") != 0) {
+            fprintf(stderr, "usage: %s cpu-ref <model.bin> <rgb224.bin> [--iters N]\n", argv[0]);
+            return 2;
+        }
+        char *end = NULL;
+        if (argv[5][0] < '0' || argv[5][0] > '9') {
+            fprintf(stderr, "usage: %s cpu-ref <model.bin> <rgb224.bin> [--iters N]\n", argv[0]);
+            return 2;
+        }
+        iters = strtoul(argv[5], &end, 10);
+        if (*end != '\0' || iters == 0u || iters > 1000u) {
+            fprintf(stderr, "usage: %s cpu-ref <model.bin> <rgb224.bin> [--iters N]\n", argv[0]);
+            return 2;
+        }
+    }
+
+    const size_t expected_rgb = (size_t)SM8750_HTP_MODEL_INPUT_C * SM8750_HTP_MODEL_INPUT_H * SM8750_HTP_MODEL_INPUT_W;
+    size_t model_bytes = 0u, rgb_bytes = 0u;
+    uint8_t *model_blob = read_whole_file(argv[2], SM8750_HTP_MODEL_MAX_BYTES, &model_bytes);
+    uint8_t *rgb_blob = model_blob ? read_whole_file(argv[3], expected_rgb, &rgb_bytes) : NULL;
+    if (!model_blob || !rgb_blob) {
+        free(model_blob);
+        free(rgb_blob);
+        return 1;
+    }
+
+    if (rgb_bytes != expected_rgb) {
+        fprintf(stderr, "erhai-npu: rgb224 input size %zu != expected %zu\n", rgb_bytes, expected_rgb);
+        free(model_blob);
+        free(rgb_blob);
+        return 1;
+    }
+
+    MobilenetRefModel model;
+    if (mobilenet_ref_init(&model, model_blob, model_bytes) != 0) {
+        fprintf(stderr, "erhai-npu: invalid model binary %s\n", argv[2]);
+        free(model_blob);
+        free(rgb_blob);
+        return 1;
+    }
+
+    float *logits = (float *)calloc(model.hdr.num_classes, sizeof(float));
+    double *times_ms = (double *)calloc(iters, sizeof(double));
+    if (!logits || !times_ms) {
+        fprintf(stderr, "erhai-npu: out of memory\n");
+        free(logits);
+        free(times_ms);
+        mobilenet_ref_destroy(&model);
+        free(model_blob);
+        free(rgb_blob);
+        return 1;
+    }
+
+    int top1 = -1;
+    for (unsigned long i = 0; i < iters; ++i) {
+        const double t0 = now_ms();
+        top1 = mobilenet_ref_infer(&model, rgb_blob, logits);
+        times_ms[i] = now_ms() - t0;
+        if (top1 < 0) {
+            fprintf(stderr, "erhai-npu: cpu-ref inference failed at iter %lu/%lu\n", i + 1u, iters);
+            free(logits);
+            free(times_ms);
+            mobilenet_ref_destroy(&model);
+            free(model_blob);
+            free(rgb_blob);
+            return 1;
+        }
+    }
+
+    qsort(times_ms, iters, sizeof(double), cmp_double);
+    const double min_ms = times_ms[0];
+    const double max_ms = times_ms[iters - 1u];
+    const double med_ms = (iters % 2u) ? times_ms[iters / 2u]
+                                       : 0.5 * (times_ms[iters / 2u - 1u] + times_ms[iters / 2u]);
+    printf("cpu_ref iters=%lu top1=%d logit=%.6f median_ms=%.3f min_ms=%.3f max_ms=%.3f\n",
+           iters, top1, logits[top1], med_ms, min_ms, max_ms);
+
+    free(logits);
+    free(times_ms);
+    mobilenet_ref_destroy(&model);
+    free(model_blob);
+    free(rgb_blob);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *cmd = argc > 1 ? argv[1] : "status";
+    if (!strcmp(cmd, "cpu-ref"))
+        return run_cpu_ref(argc, argv);
     if (strcmp(cmd, "status") && strcmp(cmd, "probe") && strcmp(cmd, "info") &&
         strcmp(cmd, "stress") && strcmp(cmd, "recover")) {
-        fprintf(stderr, "usage: %s [status|probe|info|stress [N]|recover 1]\n", argv[0]);
+        fprintf(stderr, "usage: %s [status|probe|info|stress [N]|recover 1|cpu-ref <model.bin> <rgb224.bin> [--iters N]]\n", argv[0]);
         return 2;
     }
 

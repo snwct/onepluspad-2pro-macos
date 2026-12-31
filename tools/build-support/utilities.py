@@ -142,7 +142,7 @@ def _container_compile():
          ('CoreFoundation', 'CoreGraphics', 'ImageIO', 'Foundation', 'Metal')),
         ('erhai-torch', 'torch', ('erhai-torch.c',), ('CoreFoundation', 'IOKit')),
         ('erhai-pen', 'stylus', ('erhai-pen.c',), ('CoreFoundation', 'IOKit')),
-        ('erhai-npu', 'npu', ('erhai-npu.c',), ('CoreFoundation', 'IOKit')),
+        ('erhai-npu', 'npu', ('erhai-npu.c', 'mobilenetv2_ref.c'), ('CoreFoundation', 'IOKit')),
         ('erhai-bench', 'bench', ('erhai-bench.c',), ('CoreFoundation', 'CoreGraphics', 'IOKit')),
         ('erhai-panel-rate', 'panel-rate', ('erhai-panel-rate.c',), ('CoreFoundation', 'CoreGraphics', 'ColorSync', 'IOKit')),
         ('erhai-cover', 'cover', ('erhai-cover.m',), ('CoreBluetooth', 'CoreFoundation', 'Foundation', 'IOKit')),

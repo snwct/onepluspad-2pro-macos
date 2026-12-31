@@ -886,6 +886,11 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         # driver's decoder list, and VERSION.
         for rel in (
             'userland/torch/erhai-torch.c',
+            'userland/npu/erhai-npu.c',
+            'userland/npu/mobilenetv2_ref.c',
+            'userland/npu/mobilenetv2_ref.h',
+            'userland/npu/hexagon/sm8750_htp_model.h',
+            'drivers/common/include/Sm8750CdspContract.h',
             'userland/usb-shell/sm8750-usb-shell.c',
             'userland/osk/erhai-osk.m',
             'userland/osk/TouchKeyboard.m',
